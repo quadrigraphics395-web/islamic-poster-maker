@@ -35,7 +35,9 @@ async function drawOnPasteboard(page) {
   const wrapBox = await page.locator(".canvas-wrap").boundingBox();
   const leftMargin = pageBox.x - wrapBox.x;
   expect(leftMargin).toBeGreaterThan(12);
-  const start = { x: pageBox.x - Math.min(20, leftMargin * 0.65), y: pageBox.y + pageBox.height * 0.5 };
+  const usableLeftMargin = Math.max(0, leftMargin - 22);
+  const start = { x: pageBox.x - Math.min(20, usableLeftMargin * 0.65), y: pageBox.y + pageBox.height * 0.5 };
+  expect(start.x).toBeGreaterThan(wrapBox.x + 22);
   const end = { x: pageBox.x - 3, y: start.y + 16 };
   await page.mouse.move(start.x, start.y);
   await page.mouse.down();
@@ -56,18 +58,18 @@ test("desktop and mobile expose a centered page on an editable pasteboard", asyn
   const pageSurface = page.locator(".poster-canvas");
   await expect(plane).toHaveAttribute("data-workspace-extent", "5");
   await expect(plane).toHaveAttribute("aria-label", "Pasteboard workspace");
-  await expect.poll(() => wrap.evaluate((element) => getComputedStyle(element).backgroundColor)).toBe("rgb(116, 124, 119)");
+  await expect.poll(() => wrap.evaluate((element) => getComputedStyle(element).backgroundColor)).toBe("rgb(255, 255, 255)");
 
   const wrapBox = await wrap.boundingBox();
   const pageBox = await pageSurface.boundingBox();
-  const rulerBox = await page.locator(".page-ruler-layer").boundingBox();
+  const rulerBox = await page.locator(".workspace-ruler-layout").boundingBox();
   expect(pageBox.x).toBeGreaterThan(wrapBox.x);
   expect(pageBox.y).toBeGreaterThan(wrapBox.y);
   expect(pageBox.x + pageBox.width).toBeLessThan(wrapBox.x + wrapBox.width);
   expect(pageBox.y + pageBox.height).toBeLessThan(wrapBox.y + wrapBox.height);
   expect(Math.abs(pageBox.width / pageBox.height - 794 / 1123)).toBeLessThan(0.01);
-  expect(Math.abs(rulerBox.x - pageBox.x)).toBeLessThan(1);
-  expect(Math.abs(rulerBox.y - pageBox.y)).toBeLessThan(1);
+  expect(Math.abs(rulerBox.x - wrapBox.x)).toBeLessThan(1);
+  expect(Math.abs(rulerBox.y - wrapBox.y)).toBeLessThan(1);
 
   const { object } = await drawOnPasteboard(page);
   const beforeResize = await object.evaluate((element) => Number.parseFloat(element.style.width));

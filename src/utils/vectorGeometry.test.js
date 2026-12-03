@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyBooleanGeometry, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createVectorFromGeometry, deformVectorPaths, flattenVectorPath, offsetPolygonGeometry, pathToSvg, simplifyPolyline, splitGeometryByLine } from "./vectorGeometry.js";
+import { applyBooleanGeometry, BOOLEAN_CURVE_TOLERANCE, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createCurveBooleanVector, createVectorFromGeometry, deformVectorPaths, flattenSvgPath, flattenVectorPath, offsetPolygonGeometry, pathToSvg, ringsToMultiPolygon, simplifyPolyline, splitGeometryByLine, vectorPathsToMultiPolygon } from "./vectorGeometry.js";
 import { exportCustomVectorsSvg } from "./vectorSvgExport.js";
 import { parseProjectFile, serializeProjectFile } from "./projectFileManager.js";
 
@@ -43,6 +43,51 @@ test("creates editable weld, trim, and intersect paths", () => {
   assert.equal(weld.paths[0].nodes[0].type, "corner");
 });
 
+test("curve-preserving Weld retains an exposed circle arc against a rectangle", async () => {
+  const welded = await createCurveBooleanVector([
+    { pathData: "M 70 20 A 20 20 0 1 0 30 20 A 20 20 0 1 0 70 20 Z" },
+    { pathData: "M 0 30 H 100 V 80 H 0 Z" },
+  ], { canvasWidth: 100, canvasHeight: 100 });
+  const nodes = welded.paths.flatMap((path) => path.nodes);
+  const curvedNodes = nodes.filter((node) => node.in.x || node.in.y || node.out.x || node.out.y);
+  assert.equal(welded.width, 100);
+  assert.equal(welded.height, 80);
+  assert.ok(curvedNodes.length >= 2, "the exposed circular boundary should retain cubic curve handles");
+  assert.match(pathToSvg(welded.paths), / C /);
+  const flattened = flattenVectorPath(welded.paths, { tolerance: 0.01 })[0];
+  const localArea = Math.abs(flattened.reduce((sum, point, index) => {
+    const next = flattened[(index + 1) % flattened.length];
+    return sum + point.x * next.y - next.x * point.y;
+  }, 0)) / 2;
+  const documentArea = localArea * welded.width * welded.height / 10_000;
+  const circleCap = 20 ** 2 * Math.acos(-0.5) + 10 * Math.sqrt(300);
+  assert.ok(Math.abs(documentArea - (5_000 + circleCap)) < 1.5, `unexpected Weld area ${documentArea}`);
+});
+
+test("curve-preserving Weld handles ellipses, overlapping circles, and transformed curves", async () => {
+  const ellipse = await createCurveBooleanVector([
+    { pathData: "M 50 15 A 35 15 0 1 0 50 45 A 35 15 0 1 0 50 15 Z" },
+    { pathData: "M 0 25 H 100 V 75 H 0 Z" },
+  ], { canvasWidth: 100, canvasHeight: 100 });
+  const circles = await createCurveBooleanVector([
+    { pathData: "M 30 50 A 20 20 0 1 0 70 50 A 20 20 0 1 0 30 50 Z" },
+    { pathData: "M 50 50 A 15 15 0 1 0 80 50 A 15 15 0 1 0 50 50 Z" },
+  ], { canvasWidth: 100, canvasHeight: 100 });
+  const transformed = await createCurveBooleanVector([
+    { pathData: "M 50 30 A 25 10 0 1 0 50 50 A 25 10 0 1 0 50 30 Z", matrix: [0, 1, -1, 0, 100, 0] },
+    { pathData: "M 0 40 H 100 V 60 H 0 Z" },
+  ], { canvasWidth: 100, canvasHeight: 100 });
+  const polygon = await createCurveBooleanVector([
+    { pathData: "M 50 10 A 25 25 0 1 0 50 60 A 25 25 0 1 0 50 10 Z" },
+    { pathData: "M 20 35 L 80 35 L 90 90 L 10 90 Z" },
+  ], { canvasWidth: 100, canvasHeight: 100 });
+  for (const result of [ellipse, circles, transformed, polygon]) {
+    assert.ok(result.paths.flatMap((path) => path.nodes).some((node) => node.in.x || node.in.y || node.out.x || node.out.y));
+    assert.match(pathToSvg(result.paths), / C /);
+  }
+  assert.equal(circles.paths.length, 1);
+});
+
 test("supports multi-shape intersections and rejects empty results", () => {
   const result = createBooleanVector("intersection", [
     rectangle(0, 0, 10, 10),
@@ -65,6 +110,45 @@ test("flattens closed Bezier contours to polygon points", () => {
   }], 8);
   assert.equal(flattened.length, 1);
   assert.equal(flattened[0].length, 10);
+});
+
+test("adaptively flattens SVG Bezier curves and arcs to the requested document tolerance", () => {
+  const path = "M 0 0 C 0 100 100 100 100 0 Z";
+  const coarse = flattenSvgPath(path, { tolerance: 5 });
+  const fine = flattenSvgPath(path, { tolerance: BOOLEAN_CURVE_TOLERANCE });
+  assert.ok(fine[0].length > coarse[0].length);
+  assert.ok(Math.abs(Math.max(...fine[0].map((point) => point.y)) - 75) < 0.1);
+
+  const arc = flattenSvgPath("M 0 0 A 50 30 0 0 1 100 0 Z", { tolerance: 0.1 });
+  assert.ok(arc[0].length > 10);
+  assert.ok(arc[0].every((point) => Number.isFinite(point.x) && Number.isFinite(point.y)));
+});
+
+test("constructs compound SVG fill geometry according to even-odd and nonzero rules", () => {
+  const outer = [{ x: 0, y: 0 }, { x: 20, y: 0 }, { x: 20, y: 20 }, { x: 0, y: 20 }];
+  const inner = [{ x: 5, y: 5 }, { x: 15, y: 5 }, { x: 15, y: 15 }, { x: 5, y: 15 }];
+  const evenOdd = ringsToMultiPolygon([outer, inner], "evenodd");
+  const nonzeroSameDirection = ringsToMultiPolygon([outer, inner], "nonzero");
+  const nonzeroHole = ringsToMultiPolygon([outer, [...inner].reverse()], "nonzero");
+  assert.equal(evenOdd[0].length, 2);
+  assert.equal(nonzeroSameDirection[0].length, 1);
+  assert.equal(nonzeroHole[0].length, 2);
+});
+
+test("maps editable vector paths into document coordinates before Boolean conversion", () => {
+  const geometry = vectorPathsToMultiPolygon([{
+    closed: true,
+    nodes: [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 100, y: 100 },
+      { x: 0, y: 100 },
+    ],
+  }], {
+    transformPoint: ({ x, y }) => ({ x: x + 120, y: y - 45 }),
+    tolerance: 0.1,
+  });
+  assert.deepEqual(geometry, [[[[120, -45], [220, -45], [220, 55], [120, 55], [120, -45]]]]);
 });
 
 test("keeps Boolean holes as editable contours", () => {
@@ -114,13 +198,26 @@ test("compound vectors survive QPM round trip and export as editable multi-conto
   const compound = createCompoundVector([
     rectangle(0, 0, 20, 20),
     rectangle(10, 10, 30, 30),
-  ], { canvasWidth: 100, canvasHeight: 100, fillRule: "nonzero" });
+  ], {
+    canvasWidth: 100,
+    canvasHeight: 100,
+    fillRule: "nonzero",
+    fillOpacity: 35,
+    strokeOpacity: 70,
+    strokeLineJoin: "sharp",
+  });
   compound.id = "compound-roundtrip";
   const reopened = parseProjectFile(serializeProjectFile({ objects: [compound] }));
   assert.deepEqual(reopened.objects[0].paths, compound.paths);
   assert.equal(reopened.objects[0].fillRule, "nonzero");
+  assert.equal(reopened.objects[0].fillOpacity, 35);
+  assert.equal(reopened.objects[0].strokeOpacity, 70);
+  assert.equal(reopened.objects[0].strokeLineJoin, "sharp");
   const svg = exportCustomVectorsSvg(reopened.objects, { width: 100, height: 100 });
   assert.match(svg, /fill-rule="nonzero"/);
+  assert.match(svg, /fill-opacity="0\.35"/);
+  assert.match(svg, /stroke-opacity="0\.7"/);
+  assert.match(svg, /stroke-linejoin="miter"/);
   assert.match(svg, /<path data-object-id="compound-roundtrip"[^>]+d="[^"]*M[^M]+M/);
 });
 

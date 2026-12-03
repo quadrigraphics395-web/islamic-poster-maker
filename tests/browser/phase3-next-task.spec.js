@@ -191,7 +191,7 @@ test("startup opens the editable A4 portrait editor and the landing page remains
   await expect(page.locator(".editor-page")).toBeVisible();
   await expect(page.locator(".poster-canvas")).toBeVisible();
   await expect(page.locator(".stage-heading")).toContainText("210 × 297 mm");
-  await expect(page.locator(".page-ruler-layer")).toHaveAttribute("aria-label", "Page rulers in mm");
+  await expect(page.locator(".workspace-ruler-layout")).toHaveAttribute("aria-label", "Workspace rulers in mm");
   if (page.viewportSize().width <= 600) {
     const vectorMenu = page.locator("#editor-menu-vector");
     if (!(await vectorMenu.evaluate((element) => element.open))) await vectorMenu.locator("summary").click();
@@ -249,7 +249,7 @@ test("page size converts through mm, cm, inches and feet, with orientation and c
   await expect(settings.getByLabel("Custom width in mm")).toHaveValue("300");
   await settings.locator("#page-orientation").selectOption("portrait");
   await expect(settings.locator(".size-picker-physical")).toHaveText("210 × 300 mm");
-  await expect(page.locator(".page-ruler-layer")).toHaveAttribute("aria-label", "Page rulers in mm");
+  await expect(page.locator(".workspace-ruler-layout")).toHaveAttribute("aria-label", "Workspace rulers in mm");
   await settings.getByRole("button", { name: "Apply & Close" }).click();
 });
 
@@ -280,7 +280,7 @@ test("saved custom page measurements survive a new document and reopening the br
   const savedProject = page.locator(".project-card").filter({ hasText: "Phase 3 measurement fixture" });
   await savedProject.getByRole("button", { name: "Open" }).click();
   await expect(page.locator(".stage-heading")).toContainText("300 × 210 mm");
-  await expect(page.locator(".page-ruler-layer")).toHaveAttribute("aria-label", "Page rulers in mm");
+  await expect(page.locator(".workspace-ruler-layout")).toHaveAttribute("aria-label", "Workspace rulers in mm");
 });
 
 test("resizing keeps the opposite corner fixed and transformed handles aligned through zoom, pan and rotation", async ({ page }, info) => {

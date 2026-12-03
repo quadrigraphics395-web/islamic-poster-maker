@@ -41,6 +41,24 @@ test("SVG export skips non-vector objects and safely escapes identifiers", () =>
   assert.match(svg, / Z/);
 });
 
+test("SVG export preserves vector fill and stroke opacity and corner style", () => {
+  const svg = exportCustomVectorsSvg([{
+    id: "styled-vector",
+    type: "shape",
+    shape: "custom",
+    fillOpacity: 25,
+    strokeOpacity: 60,
+    strokeEnabled: true,
+    strokeLineCap: "square",
+    strokeLineJoin: "sharp",
+    paths: [{ closed: true, nodes: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: 100 }] }],
+  }]);
+  assert.match(svg, /fill-opacity="0\.25"/);
+  assert.match(svg, /stroke-opacity="0\.6"/);
+  assert.match(svg, /stroke-linecap="square"/);
+  assert.match(svg, /stroke-linejoin="miter"/);
+});
+
 test("project file save and reopen preserves editable path nodes and handles", () => {
   const project = { objects: [{
     id: "vector-roundtrip",

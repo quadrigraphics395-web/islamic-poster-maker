@@ -60,21 +60,25 @@ test("Text Tool creates and edits Urdu text at the clicked pasteboard position",
 
   await activateTextTool(page);
   await tapWorkspace(page, point);
+  const editor = page.locator("[data-canvas-text-editor]");
+  await expect(editor).toBeVisible();
+  const editorContainer = page.locator(".canvas-text-editor-container");
+  await expect.poll(() => editorContainer.evaluate((element) => Number.parseFloat(element.style.left))).toBeCloseTo(expectedX, 1);
+  await expect.poll(() => editorContainer.evaluate((element) => Number.parseFloat(element.style.top))).toBeCloseTo(expectedY, 1);
+  await expect(editor).toBeVisible();
+  await editor.fill("خوبصورت اردو خطاطی");
+  await editor.press("Escape");
   const object = page.locator('.canvas-control-object[data-object-id^="text-"]').last();
   await expect(object).toBeVisible();
   await expect.poll(() => object.evaluate((element) => Number.parseFloat(element.style.left))).toBeCloseTo(expectedX, 1);
   await expect.poll(() => object.evaluate((element) => Number.parseFloat(element.style.top))).toBeCloseTo(expectedY, 1);
-
-  const editor = page.locator("#poster-text");
-  await expect(editor).toBeVisible();
-  await editor.fill("خوبصورت اردو خطاطی");
   await openTextAccordion(page, "Font");
   await page.locator("#font-family").selectOption({ label: "Noto Nastaliq Urdu" });
   await expect(object.locator(".canvas-text-fill")).toHaveText("خوبصورت اردو خطاطی");
   await expect.poll(() => object.locator(".canvas-text-fill").evaluate((element) => getComputedStyle(element).direction)).toBe("rtl");
 
   await openTextAccordion(page, "Text");
-  await editor.fill("English pasteboard text");
+  await page.locator("#poster-text").fill("English pasteboard text");
   await expect(object.locator(".canvas-text-fill")).toHaveText("English pasteboard text");
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
 });
@@ -176,7 +180,9 @@ test("QPM save and reopen keep pasteboard text editable", async ({ page }, testI
   const point = { x: pageBox.x - Math.min(18, (pageBox.x - wrapBox.x) * 0.6), y: pageBox.y + pageBox.height * 0.6 };
   await activateTextTool(page);
   await tapWorkspace(page, point);
-  await page.locator("#poster-text").fill("QPM pasteboard text");
+  const editor = page.locator("[data-canvas-text-editor]");
+  await editor.fill("QPM pasteboard text");
+  await editor.press("Escape");
 
   const downloadPromise = page.waitForEvent("download");
   await page.locator('.editor-command-bar button[title="Save project file"]').click();
@@ -208,7 +214,9 @@ test("local recovery restores an editable off-page object after refresh", async 
   const point = { x: pageBox.x - Math.min(18, (pageBox.x - wrapBox.x) * 0.6), y: pageBox.y + pageBox.height * 0.6 };
   await activateTextTool(page);
   await tapWorkspace(page, point);
-  await page.locator("#poster-text").fill("Recovered pasteboard text");
+  const editor = page.locator("[data-canvas-text-editor]");
+  await editor.fill("Recovered pasteboard text");
+  await editor.press("Escape");
   await expect.poll(() => page.evaluate(() => {
     const record = JSON.parse(localStorage.getItem("qadri-poster-maker.recovery.v1") ?? "null");
     const hasText = (objects = []) => objects.some((object) => object.type === "text" && object.text === "Recovered pasteboard text");

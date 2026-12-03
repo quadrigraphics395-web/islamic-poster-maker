@@ -58,8 +58,10 @@ test("multilingual pasteboard text and formatting survive QPM save and reopen", 
   };
   await activateTextTool(page);
   await clickWorkspace(page, point);
-  const editor = page.locator("#poster-text");
+  const editor = page.locator("[data-canvas-text-editor]");
+  await expect(editor).toBeVisible();
   await editor.fill("بِسْمِ اللَّهِ — हिंदी — English");
+  await editor.press("Escape");
   await page.getByLabel("Selected object X position").fill("-18");
   await page.getByLabel("Selected object X position").blur();
   const fontSection = page.locator(".properties-panel details.text-section").filter({
