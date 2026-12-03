@@ -5,11 +5,12 @@ import ExportSettings from "./components/ExportSettings.jsx";
 import FlowerPanel from "./components/FlowerPanel.jsx";
 import ImageCropEditor from "./components/ImageCropEditor.jsx";
 import ProjectManager from "./components/ProjectManager.jsx";
+import ToolIcon from "./components/ToolIcon.jsx";
 import TemplateGallery from "./components/TemplateGallery.jsx";
 import TemplateManager from "./components/TemplateManager.jsx";
 import TemplateSaveDialog from "./components/TemplateSaveDialog.jsx";
 import { resizeObjectFromCorner } from "./utils/objectGeometry.js";
-import { clientPointToCanvas } from "./utils/canvasCoordinates.js";
+import { clientPointToCanvas, clientPointToPagePercent } from "./utils/canvasCoordinates.js";
 import { createProjectRecord, readProjects, writeProjects } from "./utils/projectStorage.js";
 import { createTemplateRecord, deleteTemplate, readTemplates, writeTemplate } from "./utils/templateStorage.js";
 import svgPathParser from "svg-path-parser";
@@ -22,10 +23,11 @@ import { removeObjectsById, transformEffectOffset } from "./utils/objectOperatio
 import { adminSignIn, adminSignOut, checkAdminSession, cleanupOnlineAssets, deleteOnlineTemplate, getOnlineTemplate, listOnlineTemplates, onlineTemplatesConfigured, saveOnlineTemplate, updateOnlineTemplate } from "./utils/onlineTemplates.js";
 import { cropRectToSource, getCroppedImageAspectRatio, normalizeCropRect } from "./utils/imageCrop.js";
 import { CSS_PIXELS_PER_INCH, DEFAULT_PRINT_DPI, createRulerTicks, formatUnitValue, getExportBackgroundMode, getJpegQuality, getPrintExportDimensions, getPresetPhysicalSize, readProjectDocumentMeta, toCssPixels } from "./utils/documentUnits.js";
+import { getWorkspaceExportDimensions } from "./utils/workspaceExport.js";
 import { createSinglePageJpegPdf } from "./utils/pdfExport.js";
 import { restoreObjectSnapshot, serializeObjectSnapshot } from "./utils/objectHistory.js";
 import { DEFAULT_IMAGE_FILTERS, IMAGE_FILTER_PRESETS, imageFiltersToCss, normalizeImageFilters } from "./utils/imageFilters.js";
-import { clampCanvasPan, clampCanvasPanWithMargins, clampCanvasZoom, fitBoundsInViewport, fitCanvasToViewport, mobilePropertiesWidth, zoomOffsetAtPoint } from "./utils/canvasViewport.js";
+import { clampCanvasPan, clampCanvasPanWithMargins, clampCanvasZoom, fitBoundsInViewport, fitWorkspacePageToViewport, fitWorkspaceZoom, mobilePropertiesWidth, workspaceDimensions, WORKSPACE_EXTENT, zoomOffsetAtPoint } from "./utils/canvasViewport.js";
 import { QADRI_COLOR_PALETTE } from "./utils/colorPalette.js";
 import { importSvgDocument } from "./utils/svgImport.js";
 import { isEditableKeyboardTarget } from "./utils/editorKeyboard.js";
@@ -229,9 +231,13 @@ const islamicShapes = [
 
 const resizeCorners = [
   { id: "top-left", label: "top left", opposite: "bottom-right" },
+  { id: "top-center", label: "top", opposite: "bottom-center" },
   { id: "top-right", label: "top right", opposite: "bottom-left" },
+  { id: "right-center", label: "right", opposite: "left-center" },
   { id: "bottom-left", label: "bottom left", opposite: "top-right" },
+  { id: "bottom-center", label: "bottom", opposite: "top-center" },
   { id: "bottom-right", label: "bottom right", opposite: "top-left" },
+  { id: "left-center", label: "left", opposite: "right-center" },
 ];
 const primitiveVectorShapes = ["rectangle", "ellipse", "polygon"];
 
@@ -755,6 +761,7 @@ const personalFontInputRef = useRef(null);
 ]);
 
 const [currentPageId, setCurrentPageId] = useState(1);
+const [projectRecoveryReady, setProjectRecoveryReady] = useState(false);
 useEffect(() => {
   let active = true;
   listPersonalFonts().then(async (fonts) => {
@@ -778,6 +785,7 @@ useEffect(() => {
 }, []);
 
 useEffect(() => {
+  if (!projectRecoveryReady) return;
 
   const currentPage = pages.find(
     (page) => page.id === currentPageId
@@ -787,9 +795,10 @@ useEffect(() => {
     setObjects(currentPage.objects || []);
   }
 
-}, [currentPageId]);
+}, [currentPageId, projectRecoveryReady]);
 
 useEffect(() => {
+  if (!projectRecoveryReady) return;
 
   setPages((current) =>
     current.map((page) =>
@@ -802,7 +811,7 @@ useEffect(() => {
     )
   );
 
-}, [objects]);
+}, [objects, projectRecoveryReady]);
 
   const [selectedId, setSelectedId] = useState(null);
   const [editingImageId, setEditingImageId] = useState(null);
@@ -840,15 +849,14 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   const [projectFileBaseline, setProjectFileBaseline] = useState(undefined);
   const [projectFileMessage, setProjectFileMessage] = useState("");
   const [projectRecoveryStatus, setProjectRecoveryStatus] = useState("Checking local recovery…");
-  const [projectRecoveryReady, setProjectRecoveryReady] = useState(false);
   const [adminLoginEntryVisible, setAdminLoginEntryVisible] = useState(false);
   const logoClickSequenceRef = useRef({ count: 0, startedAt: 0 });
   const recoveryPromptHandledRef = useRef(false);
   const baselinePendingRef = useRef(true);
   const skipRecoveryWriteRef = useRef(false);
 
-  function copySelected() {
-    const selected = selectedIds.map((id) => {
+  function getSelectedObjectCopies() {
+    return selectedIds.map((id) => {
       const object = findObject(objects, id);
       if (!object) return null;
       const parent = findParentGroup(objects, id);
@@ -857,6 +865,20 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
       delete transformed.groupId;
       return transformed;
     }).filter(Boolean);
+  }
+
+  function cloneObjectWithNewIds(object, prefix = "copy", offset = 5) {
+    return {
+      ...object,
+      ...(object.type === "group" ? { children: object.children.map((child) => cloneObjectWithNewIds(child, prefix, 0)) } : {}),
+      id: nextObjectId(prefix),
+      x: object.x + offset,
+      y: object.y + offset,
+    };
+  }
+
+  function copySelected() {
+    const selected = getSelectedObjectCopies();
     if (!selected.length) return;
     objectClipboardRef.current = JSON.parse(JSON.stringify(selected));
     setClipboardReady(true);
@@ -873,14 +895,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   function pasteObjects() {
     const copies = objectClipboardRef.current;
     if (!copies.length) return;
-    const cloneWithNewIds = (object) => ({
-      ...object,
-      ...(object.type === "group" ? { children: object.children.map(cloneWithNewIds) } : {}),
-      id: nextObjectId("paste"),
-      x: Math.min(96, object.x + 5),
-      y: Math.min(96, object.y + 5),
-    });
-    const pasted = copies.map(cloneWithNewIds);
+    const pasted = copies.map((object) => cloneObjectWithNewIds(object, "paste"));
     saveHistory();
     setObjects((current) => [...current, ...pasted]);
     setSelectedIds(pasted.map((object) => object.id));
@@ -926,6 +941,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   const objectClipboardRef = useRef([]);
   const projectExtrasRef = useRef({});
   const dragRef = useRef(null);
+  const lastWorkspacePointRef = useRef(null);
   const canvasPointersRef = useRef(new Map());
   const pinchRef = useRef(null);
   const shapeIdRef = useRef(0);
@@ -1004,12 +1020,17 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   ]);
   const hasUnsavedProjectChanges = projectFileBaseline !== undefined && projectSnapshot !== projectFileBaseline;
   const publicGalleryTemplates = publishedGalleryTemplates(savedTemplates);
-  const fittedCanvas = fitCanvasToViewport(
+  const fittedCanvas = fitWorkspacePageToViewport(
     dimensions.width,
     dimensions.height,
     canvasViewportSize.width || dimensions.width,
     canvasViewportSize.height || dimensions.height,
   );
+  const workspaceCanvas = workspaceDimensions(fittedCanvas.width, fittedCanvas.height);
+  const workspacePageOffset = {
+    x: (workspaceCanvas.width - fittedCanvas.width) / 2,
+    y: (workspaceCanvas.height - fittedCanvas.height) / 2,
+  };
   useEffect(() => {
     if (blendStepsRef.current === blendSteps) return undefined;
     blendStepsRef.current = blendSteps;
@@ -1039,12 +1060,12 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
       setCanvasZoom(nextZoom);
       setCanvasViewOffset((current) => zoomOffsetAtPoint(
         current, canvasZoom, nextZoom, event.clientX - bounds.left, event.clientY - bounds.top,
-        bounds.width, bounds.height, fittedCanvas.width, fittedCanvas.height, true,
+        bounds.width, bounds.height, fittedCanvas.width, fittedCanvas.height, true, workspaceCanvas.width, workspaceCanvas.height,
       ));
     };
     workspace.addEventListener("wheel", onWheel, { passive: false });
     return () => workspace.removeEventListener("wheel", onWheel);
-  }, [editor, canvasZoom, fittedCanvas.width, fittedCanvas.height]);
+  }, [editor, canvasZoom, fittedCanvas.width, fittedCanvas.height, workspaceCanvas.width, workspaceCanvas.height]);
 
   useEffect(() => {
     if (!editor) return undefined;
@@ -1067,8 +1088,9 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
           ? current
           : { width: bounds.width, height: bounds.height }
       ));
-      const nextFit = fitCanvasToViewport(dimensions.width, dimensions.height, bounds.width, bounds.height);
-      setCanvasViewOffset((current) => clampCanvasPanWithMargins(current, nextFit.width, nextFit.height, bounds.width, bounds.height, canvasZoom));
+      const nextFit = fitWorkspacePageToViewport(dimensions.width, dimensions.height, bounds.width, bounds.height);
+      const nextWorkspace = workspaceDimensions(nextFit.width, nextFit.height);
+      setCanvasViewOffset((current) => clampCanvasPanWithMargins(current, nextWorkspace.width, nextWorkspace.height, bounds.width, bounds.height, canvasZoom));
     };
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     observer?.observe(element);
@@ -1248,8 +1270,8 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     const viewportWidth = canvasViewportSize.width || wrap?.clientWidth || fittedCanvas.width;
     const viewportHeight = canvasViewportSize.height || wrap?.clientHeight || fittedCanvas.height;
     return preserveAnchor
-      ? clampCanvasPanWithMargins(offset, fittedCanvas.width, fittedCanvas.height, viewportWidth, viewportHeight, zoom)
-      : clampCanvasPan(offset, fittedCanvas.width, fittedCanvas.height, viewportWidth, viewportHeight, zoom);
+      ? clampCanvasPanWithMargins(offset, workspaceCanvas.width, workspaceCanvas.height, viewportWidth, viewportHeight, zoom)
+      : clampCanvasPan(offset, workspaceCanvas.width, workspaceCanvas.height, viewportWidth, viewportHeight, zoom);
   }
 
   function changeCanvasZoom(multiplier, anchorPoint = null) {
@@ -1263,13 +1285,25 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     }
     const point = anchorPoint ?? { x: bounds.width / 2, y: bounds.height / 2 };
     setCanvasViewOffset((current) => zoomOffsetAtPoint(current, canvasZoom, nextZoom, point.x, point.y,
-      bounds.width, bounds.height, fittedCanvas.width, fittedCanvas.height, true));
+      bounds.width, bounds.height, fittedCanvas.width, fittedCanvas.height, true, workspaceCanvas.width, workspaceCanvas.height));
   }
 
   function zoomCanvasToActualSize() {
     const nextZoom = clampCanvasZoom(1 / Math.max(fittedCanvas.scale, 0.001));
     setCanvasZoom(nextZoom);
     setCanvasViewOffset((current) => clampCanvasViewOffset(current, nextZoom));
+  }
+
+  function fitWorkspaceInView() {
+    const zoom = fitWorkspaceZoom(
+      dimensions.width,
+      dimensions.height,
+      canvasViewportSize.width || canvasWrapRef.current?.clientWidth || 0,
+      canvasViewportSize.height || canvasWrapRef.current?.clientHeight || 0,
+    );
+    if (!zoom) return;
+    setCanvasViewOffset({ x: 0, y: 0 });
+    setCanvasZoom(zoom);
   }
 
   function fitObjectsInView(ids) {
@@ -1294,7 +1328,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     const right = Math.max(...boxes.map((box) => box.right));
     const bottom = Math.max(...boxes.map((box) => box.bottom));
     const fit = fitBoundsInViewport({ x: left, y: top, width: Math.max(0.01, right - left), height: Math.max(0.01, bottom - top) },
-      fittedCanvas.width, fittedCanvas.height, canvasViewportSize.width, canvasViewportSize.height);
+      fittedCanvas.width, fittedCanvas.height, canvasViewportSize.width, canvasViewportSize.height, workspaceCanvas.width, workspaceCanvas.height);
     if (!fit) return;
     setCanvasZoom(fit.zoom);
     setCanvasViewOffset(fit.offset);
@@ -1908,7 +1942,18 @@ function deletePage(pageId) {
     });
   }
 
-  function addText() {
+  function focusTextEditor() {
+    window.setTimeout(() => {
+      const textSection = [...document.querySelectorAll(".properties-panel details.text-section")]
+        .find((section) => section.querySelector("summary")?.textContent.trim() === "Text");
+      if (textSection) textSection.open = true;
+      const editorInput = document.getElementById("poster-text");
+      editorInput?.focus();
+      editorInput?.select();
+    }, 0);
+  }
+
+  function addTextAt(point, focus = false) {
     saveHistory();
     const id = nextObjectId("text");
     setObjects((current) => [...current, {
@@ -1916,8 +1961,8 @@ function deletePage(pageId) {
       type: "text",
       locked: false,
       text: "اپنا متن یہاں لکھیں",
-      x: 50,
-      y: 50,
+      x: point?.x ?? 50,
+      y: point?.y ?? 50,
       fontSize: 36,
       ...textEffectDefaults,
       bold: false,
@@ -1929,6 +1974,11 @@ function deletePage(pageId) {
       fontFamily: fontOptions[0].value,
     }]);
     selectObject(id);
+    if (focus) focusTextEditor();
+  }
+
+  function addText() {
+    addTextAt(lastWorkspacePointRef.current);
   }
 
   function addShape(shapeType = "divider") {
@@ -1940,8 +1990,8 @@ function deletePage(pageId) {
       type: "shape",
       shape: shapeType,
       locked: false,
-      x: 50,
-      y: 50,
+      x: lastWorkspacePointRef.current?.x ?? 50,
+      y: lastWorkspacePointRef.current?.y ?? 50,
       width: isDivider ? 58 : 38,
       height: isDivider ? 14 : 38,
       color: "#d5ad62",
@@ -2002,6 +2052,13 @@ function deletePage(pageId) {
     const next = [...objects, vector];
     commitVectorOperation(next, selectedIds, [vector.id]);
     setVectorMessage(`${draft.tool[0].toUpperCase()}${draft.tool.slice(1)} created as an editable vector object.`);
+  }
+
+  function createPageRectangle() {
+    const rectangle = createPrimitiveObject("rectangle", { x: 0, y: 0 }, { x: 100, y: 100 }, false);
+    if (!rectangle) return;
+    commitVectorOperation([...objects, rectangle], selectedIds, [rectangle.id]);
+    setActiveTool("select");
   }
 
   function convertSelectedToCurves() {
@@ -2172,8 +2229,8 @@ function deletePage(pageId) {
       type: "image",
       locked: false,
       src,
-      x: 50,
-      y: 50,
+      x: lastWorkspacePointRef.current?.x ?? 50,
+      y: lastWorkspacePointRef.current?.y ?? 50,
       width: 36,
     }]);
 
@@ -2968,18 +3025,19 @@ function deletePage(pageId) {
 
   function getCanvasPoint(event) {
     const bounds = canvasRef.current.getBoundingClientRect();
-    return {
-      x: ((event.clientX - bounds.left) / bounds.width) * 100,
-      y: ((event.clientY - bounds.top) / bounds.height) * 100,
-    };
+    const point = clientPointToPagePercent(event.clientX, event.clientY, bounds);
+    if (point) lastWorkspacePointRef.current = point;
+    return point;
   }
 
-  function beginCanvasPointer(event) {
+  function beginCanvasPointer(event, fromPasteboard = false) {
     if (event.pointerType === "touch") {
+      if (event.currentTarget === canvasRef.current) return;
       const points = canvasPointersRef.current;
       points.set(event.pointerId, { x: event.clientX, y: event.clientY });
       if (points.size === 2 && activeTool === "select") {
         event.preventDefault();
+        event.stopPropagation();
         dragRef.current = null;
         const [first, second] = [...points.values()];
         const bounds = canvasWrapRef.current?.getBoundingClientRect();
@@ -2993,17 +3051,15 @@ function deletePage(pageId) {
         event.currentTarget.setPointerCapture(event.pointerId);
         return;
       }
+    } else if (event.currentTarget === canvasWrapRef.current && !fromPasteboard) {
+      return;
     }
     if (event.button !== 0 || event.target.closest(".resize-handle, .vector-node-overlay, .group-selection-outline")) return;
+    if (activeTool === "zoom") return;
     event.preventDefault();
     if (activeTool === "pan") {
       event.currentTarget.setPointerCapture(event.pointerId);
       dragRef.current = { type: "view-pan", pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, offset: canvasViewOffset };
-      return;
-    }
-    if (activeTool === "zoom") {
-      const bounds = canvasWrapRef.current?.getBoundingClientRect();
-      changeCanvasZoom(event.shiftKey ? 1 / 1.2 : 1.2, bounds ? { x: event.clientX - bounds.left, y: event.clientY - bounds.top } : null);
       return;
     }
     if (activeTool === "select" && canvasZoom > 1 && !event.target.closest(".canvas-object")) {
@@ -3012,6 +3068,18 @@ function deletePage(pageId) {
       return;
     }
     const point = getCanvasPoint(event);
+    if (!point) return;
+    if (activeTool === "text") {
+      const targetId = event.target.closest(".canvas-control-object")?.dataset.objectId;
+      const targetObject = targetId ? findObject(objects, targetId) : null;
+      if (targetObject?.type === "text" && !targetObject.locked) {
+        selectObject(targetObject.id);
+        focusTextEditor();
+      } else {
+        addTextAt(point, true);
+      }
+      return;
+    }
     if (["rectangle", "ellipse", "polygon", "knife"].includes(activeTool)) {
       event.currentTarget.setPointerCapture(event.pointerId);
       setShapeDraftState({ tool: activeTool, start: point, point, keepSquare: event.shiftKey });
@@ -3047,10 +3115,38 @@ function deletePage(pageId) {
     }
     if (activeTool === "multi") {
       event.currentTarget.setPointerCapture(event.pointerId);
-      setSelectionMarquee({ startX: point.x, startY: point.y, x: point.x, y: point.y, pointerId: event.pointerId });
+      setSelectionMarquee({ startX: point.x, startY: point.y, x: point.x, y: point.y, pointerId: event.pointerId, additive: event.shiftKey });
       return;
     }
-    if (activeTool === "select" && !event.target.closest(".canvas-object")) selectObject(null);
+    if (activeTool === "select" && !event.target.closest(".canvas-object")) {
+      if (event.pointerType !== "touch") {
+        event.currentTarget.setPointerCapture(event.pointerId);
+        setSelectionMarquee({ startX: point.x, startY: point.y, x: point.x, y: point.y, pointerId: event.pointerId, additive: event.shiftKey });
+      } else {
+        selectObject(null);
+      }
+    }
+  }
+
+  function zoomCanvasClick(event) {
+    if (activeTool !== "zoom") return;
+    const bounds = canvasWrapRef.current?.getBoundingClientRect();
+    if (!bounds?.width || !bounds?.height) return;
+    changeCanvasZoom(event.shiftKey ? 1 / 1.2 : 1.2, { x: event.clientX - bounds.left, y: event.clientY - bounds.top });
+  }
+
+  function beginPasteboardPointer(event) {
+    if (event.target !== event.currentTarget) return;
+    if (event.pointerType === "touch" || (event.button !== 0 && event.pointerType !== "touch")) return;
+    beginCanvasPointer(event, true);
+  }
+
+  function updatePasteboardInteraction(event) {
+    if (event.target === event.currentTarget) updateCanvasInteraction(event);
+  }
+
+  function endPasteboardInteraction(event) {
+    if (event.target === event.currentTarget) endCanvasInteraction(event);
   }
 
   function updateCanvasInteraction(event) {
@@ -3066,7 +3162,7 @@ function deletePage(pageId) {
         const { bounds, center: startCenter } = pinchRef.current;
         const anchored = bounds && startCenter
           ? zoomOffsetAtPoint(pinchRef.current.offset, pinchRef.current.zoom, nextZoom,
-            startCenter.x - bounds.left, startCenter.y - bounds.top, bounds.width, bounds.height, fittedCanvas.width, fittedCanvas.height, true)
+            startCenter.x - bounds.left, startCenter.y - bounds.top, bounds.width, bounds.height, fittedCanvas.width, fittedCanvas.height, true, workspaceCanvas.width, workspaceCanvas.height)
           : pinchRef.current.offset;
         setCanvasViewOffset(clampCanvasViewOffset({ x: anchored.x + center.x - startCenter.x, y: anchored.y + center.y - startCenter.y }, nextZoom, true));
       }
@@ -3191,6 +3287,7 @@ function deletePage(pageId) {
       return;
     }
     if (selectionMarquee?.pointerId === event.pointerId) {
+      const leftToRight = selectionMarquee.x >= selectionMarquee.startX;
       const startX = Math.min(selectionMarquee.startX, selectionMarquee.x);
       const endX = Math.max(selectionMarquee.startX, selectionMarquee.x);
       const startY = Math.min(selectionMarquee.startY, selectionMarquee.y);
@@ -3205,10 +3302,13 @@ function deletePage(pageId) {
         const right = (bounds.right - rect.left) / rect.width * 100;
         const top = (bounds.top - rect.top) / rect.height * 100;
         const bottom = (bounds.bottom - rect.top) / rect.height * 100;
-        return right >= startX && left <= endX && bottom >= startY && top <= endY;
+        const enclosed = left >= startX && right <= endX && top >= startY && bottom <= endY;
+        const intersects = right >= startX && left <= endX && bottom >= startY && top <= endY;
+        return leftToRight ? enclosed : intersects;
       }).map((object) => object.id);
-      setSelectedIds(hits);
-      setSelectedId(hits.at(-1) ?? null);
+      const nextHits = selectionMarquee.additive ? [...new Set([...selectedIds, ...hits])] : hits;
+      setSelectedIds(nextHits);
+      setSelectedId(nextHits.at(-1) ?? null);
       setSelectionMarquee(null);
     }
     if (dragRef.current?.type === "pen-handle") dragRef.current = null;
@@ -3259,6 +3359,7 @@ function deletePage(pageId) {
         if (key === "f10" && selectedObject?.shape === "custom" && !selectedObject.svgPathData) { setActiveTool("node"); setSelectedNodeIndex(null); setSelectedNodeIndices([]); return; }
         if (key === "f5") { setActiveTool("freehand"); changePathDraft(null); return; }
         if (key === "h") { setActiveTool((current) => current === "pan" ? "select" : "pan"); return; }
+        if (key === "t") { setActiveTool("text"); return; }
       }
       if (event.key === "Delete" && selectedIds.length) {
         event.preventDefault();
@@ -3288,18 +3389,13 @@ function deletePage(pageId) {
   });
 
   function duplicateSelected() {
+    const selected = getSelectedObjectCopies();
+    if (!selected.length) return;
     saveHistory();
-    if (!selectedObject) return;
-    const cloneWithNewIds = (object) => ({
-      ...object,
-      ...(object.type === "group" ? { children: object.children.map(cloneWithNewIds) } : {}),
-      id: nextObjectId("copy"),
-      x: Math.min(96, object.x + 5),
-      y: Math.min(96, object.y + 5),
-    });
-    const duplicate = cloneWithNewIds(selectedObject);
-    setObjects((current) => [...current, duplicate]);
-    selectObject(duplicate.id);
+    const duplicates = selected.map((object) => cloneObjectWithNewIds(object));
+    setObjects((current) => [...current, ...duplicates]);
+    setSelectedIds(duplicates.map((object) => object.id));
+    setSelectedId(duplicates.at(-1)?.id ?? null);
   }
 
   function moveSelectedLayer(direction) {
@@ -3321,14 +3417,22 @@ function deletePage(pageId) {
     });
   }
 
-  function uploadImage(event) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    const id = nextObjectId("image");
+  function insertImageFile(file, point, replaceId = null) {
+    const extension = file.name.split(".").pop()?.toLowerCase();
+    if (!file.type.startsWith("image/") && !["jpg", "jpeg", "png", "gif", "webp", "svg"].includes(extension)) {
+      setProjectFileMessage("Choose an image file.");
+      return;
+    }
+    const id = replaceId ?? nextObjectId("image");
     const reader = new FileReader();
     reader.onload = () => {
-      if (selectedObject?.type === "image") {
-        setObjects((current) => updateObjectById(current, selectedObject.id, { src: reader.result }));
+      if (typeof reader.result !== "string") {
+        setProjectFileMessage("The selected image could not be read.");
+        return;
+      }
+      saveHistory();
+      if (replaceId) {
+        setObjects((current) => updateObjectById(current, replaceId, { src: reader.result }));
         return;
       }
       setObjects((current) => [...current, {
@@ -3336,20 +3440,25 @@ function deletePage(pageId) {
         type: "image",
         locked: false,
         src: reader.result,
-        x: 50,
-        y: 50,
+        x: point?.x ?? 50,
+        y: point?.y ?? 50,
         width: 36,
       }]);
       selectObject(id);
     };
+    reader.onerror = () => setProjectFileMessage("The selected image could not be read.");
     reader.readAsDataURL(file);
-    event.target.value = "";
   }
 
-  async function uploadSvg(event) {
+  function uploadImage(event) {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
+    const replaceId = selectedObject?.type === "image" ? selectedObject.id : null;
+    insertImageFile(file, lastWorkspacePointRef.current, replaceId);
+  }
+
+  async function importSvgFile(file, point) {
     if (!file.name.toLowerCase().endsWith(".svg") && file.type !== "image/svg+xml") {
       setSvgImportNotice("Choose an SVG file.");
       return;
@@ -3359,14 +3468,51 @@ function deletePage(pageId) {
     try {
       const source = await file.text();
       const imported = importSvgDocument(source, { width: dimensions.width, height: dimensions.height, createId: () => nextObjectId("svg") });
+      const sourceObject = imported.objects[0];
+      const target = point ?? { x: sourceObject.x, y: sourceObject.y };
+      const offsetX = target.x - sourceObject.x;
+      const offsetY = target.y - sourceObject.y;
+      const positionedObjects = imported.objects.map((object) => ({ ...object, x: object.x + offsetX, y: object.y + offsetY }));
       saveHistory();
-      setObjects((current) => [...current, ...imported.objects]);
-      selectObject(imported.objects[0].id);
+      setObjects((current) => [...current, ...positionedObjects]);
+      selectObject(positionedObjects[0].id);
       setSvgImportNotice(imported.warnings.length ? imported.warnings.join(" ") : `Imported ${imported.objects.length} editable SVG object${imported.objects.length === 1 ? "" : "s"}.`);
     } catch (error) {
       setSvgImportNotice(error.message || "The SVG could not be imported.");
     } finally {
       setSvgImportBusy(false);
+    }
+  }
+
+  async function uploadSvg(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    await importSvgFile(file, lastWorkspacePointRef.current ?? { x: 50, y: 50 });
+  }
+
+  function handleWorkspaceDragOver(event) {
+    if (Array.from(event.dataTransfer?.types ?? []).includes("Files")) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+    }
+  }
+
+  function handleWorkspaceDrop(event) {
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (!files.length) return;
+    event.preventDefault();
+    const point = getCanvasPoint(event);
+    if (!point) {
+      setProjectFileMessage("The drop position could not be mapped to the workspace.");
+      return;
+    }
+    for (const file of files) {
+      if (file.type === "image/svg+xml" || file.name.toLowerCase().endsWith(".svg")) {
+        void importSvgFile(file, point);
+      } else {
+        insertImageFile(file, point);
+      }
     }
   }
 
@@ -3518,6 +3664,7 @@ function deletePage(pageId) {
       startFontSize: object.fontSize,
       startWidth: object.width ?? 36,
       rotation: object.rotation ?? 0,
+      axis: corner.id.includes("center") ? (corner.id === "left-center" || corner.id === "right-center" ? "x" : "y") : null,
     };
     selectObject(object.id);
   }
@@ -3603,10 +3750,13 @@ function deletePage(pageId) {
       const scale = Math.max(0.05, (
         pointerVectorX * drag.startVectorX + pointerVectorY * drag.startVectorY
       ) / drag.startVectorLengthSquared);
+      const centerFactor = drag.axis ? 0.5 : 1;
+      const centerX = drag.anchorX + drag.startVectorX * scale * centerFactor;
+      const centerY = drag.anchorY + drag.startVectorY * scale * centerFactor;
       setObjects((current) => current.map((object) => {
         if (object.id !== drag.id) return object;
-        const x = ((drag.anchorX + (drag.startCenterX - drag.anchorX) * scale) / drag.canvasWidth) * 100;
-        const y = ((drag.anchorY + (drag.startCenterY - drag.anchorY) * scale) / drag.canvasHeight) * 100;
+        const x = (centerX / drag.canvasWidth) * 100;
+        const y = (centerY / drag.canvasHeight) * 100;
         if (object.type === "text") {
           return { ...object, x, y, fontSize: Math.min(200, Math.max(8, Math.round(drag.startFontSize * scale))) };
         }
@@ -4217,7 +4367,9 @@ function deletePage(pageId) {
       } else if (!recoveryReadFailed) {
         setProjectRecoveryStatus("Recovery will save on this device.");
       }
-      if (active) setProjectRecoveryReady(true);
+      if (active) {
+        setProjectRecoveryReady(true);
+      }
     };
     void checkRecovery();
     return () => { active = false; };
@@ -4262,33 +4414,68 @@ function deletePage(pageId) {
   function downloadPoster(format, exportBackground, onRendered = null, onError = null) {
     const outputObjects = flattenGroups(objects);
     const printSize = getPrintExportDimensions(dimensions.width, dimensions.height, printDpi);
+    const workspaceExport = exportBackground.scope === "workspace" && ["png", "jpg"].includes(format);
+    const workspaceSize = workspaceExport ? getWorkspaceExportDimensions(printSize.width, printSize.height) : null;
+    const pageOutputWidth = workspaceSize?.pageWidth ?? printSize.width;
+    const pageOutputHeight = workspaceSize?.pageHeight ?? printSize.height;
+    const pageOffsetX = workspaceSize?.pageOffsetX ?? 0;
+    const pageOffsetY = workspaceSize?.pageOffsetY ?? 0;
     const output = document.createElement("canvas");
-    output.width = printSize.width;
-    output.height = printSize.height;
+    output.width = workspaceSize?.width ?? printSize.width;
+    output.height = workspaceSize?.height ?? printSize.height;
     const context = output.getContext("2d");
     const exportBackgroundMode = getExportBackgroundMode(format, exportBackground.mode);
-    if (exportBackgroundMode === "poster") {
+    if (workspaceExport) {
+      if (exportBackgroundMode === "poster") {
+        context.fillStyle = "#747c77";
+        context.fillRect(0, 0, output.width, output.height);
+        context.save();
+        context.shadowColor = "rgba(0, 0, 0, 0.3)";
+        context.shadowBlur = Math.max(4, pageOutputWidth * 0.006);
+        context.fillStyle = "#ffffff";
+        context.fillRect(pageOffsetX, pageOffsetY, pageOutputWidth, pageOutputHeight);
+        context.restore();
+        if (backgroundMode === "gradient") {
+          const angle = (backgroundGradientAngle * Math.PI) / 180;
+          const radius = Math.hypot(pageOutputWidth, pageOutputHeight) / 2;
+          const gradient = context.createLinearGradient(
+            pageOffsetX + pageOutputWidth / 2 - Math.cos(angle) * radius,
+            pageOffsetY + pageOutputHeight / 2 - Math.sin(angle) * radius,
+            pageOffsetX + pageOutputWidth / 2 + Math.cos(angle) * radius,
+            pageOffsetY + pageOutputHeight / 2 + Math.sin(angle) * radius,
+          );
+          activeGradientColors.forEach((color, index) => gradient.addColorStop(index / (activeGradientColors.length - 1), color));
+          context.fillStyle = gradient;
+        } else {
+          context.fillStyle = background;
+        }
+        context.fillRect(pageOffsetX, pageOffsetY, pageOutputWidth, pageOutputHeight);
+      } else if (exportBackgroundMode === "white" || exportBackgroundMode === "custom") {
+        context.fillStyle = exportBackgroundMode === "custom" ? exportBackground.color : "#ffffff";
+        context.fillRect(0, 0, output.width, output.height);
+      }
+    } else if (exportBackgroundMode === "poster") {
       if (backgroundMode === "gradient") {
         const angle = (backgroundGradientAngle * Math.PI) / 180;
-        const radius = Math.hypot(output.width, output.height) / 2;
+        const radius = Math.hypot(pageOutputWidth, pageOutputHeight) / 2;
         const gradient = context.createLinearGradient(
-          output.width / 2 - Math.cos(angle) * radius,
-          output.height / 2 - Math.sin(angle) * radius,
-          output.width / 2 + Math.cos(angle) * radius,
-          output.height / 2 + Math.sin(angle) * radius,
+          pageOffsetX + pageOutputWidth / 2 - Math.cos(angle) * radius,
+          pageOffsetY + pageOutputHeight / 2 - Math.sin(angle) * radius,
+          pageOffsetX + pageOutputWidth / 2 + Math.cos(angle) * radius,
+          pageOffsetY + pageOutputHeight / 2 + Math.sin(angle) * radius,
         );
         activeGradientColors.forEach((color, index) => gradient.addColorStop(index / (activeGradientColors.length - 1), color));
         context.fillStyle = gradient;
       } else {
         context.fillStyle = background;
       }
-      context.fillRect(0, 0, output.width, output.height);
+      context.fillRect(pageOffsetX, pageOffsetY, pageOutputWidth, pageOutputHeight);
     } else if (exportBackgroundMode === "white" || exportBackgroundMode === "custom") {
       context.fillStyle = exportBackgroundMode === "custom" ? exportBackground.color : "#ffffff";
       context.fillRect(0, 0, output.width, output.height);
     }
-    const scaleX = output.width / canvasRef.current.clientWidth;
-    const scaleY = output.height / canvasRef.current.clientHeight;
+    const scaleX = pageOutputWidth / canvasRef.current.clientWidth;
+    const scaleY = pageOutputHeight / canvasRef.current.clientHeight;
     const pendingBackground = exportBackgroundMode === "poster" && activeBackgroundImage
       ? new Promise((resolve) => {
           const image = new Image();
@@ -4325,19 +4512,24 @@ function deletePage(pageId) {
       const loadedImages = loadedAssets.slice(0, images.length);
       const loadedTextFillImages = loadedAssets.slice(images.length, images.length + textFillImages.length);
       if (loadedBackground) {
-        const coverScale = Math.max(output.width / loadedBackground.width, output.height / loadedBackground.height);
+        const coverScale = Math.max(pageOutputWidth / loadedBackground.width, pageOutputHeight / loadedBackground.height);
         const width = loadedBackground.width * coverScale;
         const height = loadedBackground.height * coverScale;
-        context.drawImage(loadedBackground, (output.width - width) / 2, (output.height - height) / 2, width, height);
+        context.save();
+        context.beginPath();
+        context.rect(pageOffsetX, pageOffsetY, pageOutputWidth, pageOutputHeight);
+        context.clip();
+        context.drawImage(loadedBackground, pageOffsetX + (pageOutputWidth - width) / 2, pageOffsetY + (pageOutputHeight - height) / 2, width, height);
+        context.restore();
       }
       if (exportBackgroundMode === "poster" && backgroundOverlayEnabled) {
         context.fillStyle = `rgba(0, 0, 0, ${backgroundOverlayOpacity / 100})`;
-        context.fillRect(0, 0, output.width, output.height);
+        context.fillRect(pageOffsetX, pageOffsetY, pageOutputWidth, pageOutputHeight);
       }
       const posterContext = context;
       context.save();
       context.beginPath();
-      context.rect(0, 0, output.width, output.height);
+      context.rect(workspaceExport ? 0 : pageOffsetX, workspaceExport ? 0 : pageOffsetY, workspaceExport ? output.width : pageOutputWidth, workspaceExport ? output.height : pageOutputHeight);
       context.clip();
       outputObjects.forEach((object) => {
         const masks = [...(object.transparencyMasks ?? []), ...(object.transparencyMask ? [object.transparencyMask] : [])];
@@ -4349,8 +4541,8 @@ function deletePage(pageId) {
           objectLayer.height = output.height;
         }
         const context = objectLayer ? objectLayer.getContext("2d") : posterContext;
-        const x = (object.x / 100) * output.width;
-        const y = (object.y / 100) * output.height;
+        const x = pageOffsetX + (object.x / 100) * pageOutputWidth;
+        const y = pageOffsetY + (object.y / 100) * pageOutputHeight;
         if (object.type === "text") {
           const previewText = [...canvasRef.current.querySelectorAll(".canvas-text")]
             .find((element) => element.dataset.objectId === String(object.id));
@@ -4366,8 +4558,8 @@ function deletePage(pageId) {
           context.scale(object.flipHorizontal ? -1 : 1, object.flipVertical ? -1 : 1);
           const vectorShape = islamicShapes.some((shape) => shape.id === object.shape);
           if (object.shape === "custom") {
-            const width = ((object.width ?? 38) / 100) * output.width;
-            const height = ((object.height ?? 38) / 100) * output.height;
+            const width = ((object.width ?? 38) / 100) * pageOutputWidth;
+            const height = ((object.height ?? 38) / 100) * pageOutputHeight;
             let path;
             if (object.svgPathData) {
               const [viewX, viewY, viewWidth, viewHeight] = object.svgViewBox;
@@ -4395,8 +4587,8 @@ function deletePage(pageId) {
               context.stroke(path);
             }
           } else if (primitiveVectorShapes.includes(object.shape)) {
-            const width = ((object.width ?? 38) / 100) * output.width;
-            const height = ((object.height ?? 38) / 100) * output.height;
+            const width = ((object.width ?? 38) / 100) * pageOutputWidth;
+            const height = ((object.height ?? 38) / 100) * pageOutputHeight;
             context.translate(-width / 2, -height / 2);
             context.scale(width / 100, height / 100);
             let path;
@@ -4417,8 +4609,8 @@ function deletePage(pageId) {
           } else if (vectorShape) {
             const loaded = loadedImages.find((item) => item?.object.id === object.id);
             if (loaded) {
-              const width = ((object.width ?? 38) / 100) * output.width;
-              const height = ((object.height ?? 38) / 100) * output.height;
+              const width = ((object.width ?? 38) / 100) * pageOutputWidth;
+              const height = ((object.height ?? 38) / 100) * pageOutputHeight;
               context.drawImage(loaded.image, -width / 2, -height / 2, width, height);
             }
           } else {
@@ -4444,7 +4636,7 @@ function deletePage(pageId) {
         } else {
           const loaded = loadedImages.find((item) => item?.object.id === object.id);
           if (loaded) {
-            const width = ((object.width ?? 36) / 100) * output.width;
+            const width = ((object.width ?? 36) / 100) * pageOutputWidth;
             const crop = object.crop ? cropRectToSource(object.crop, loaded.image.naturalWidth, loaded.image.naturalHeight) : null;
             const aspectRatio = object.crop
               ? getCroppedImageAspectRatio(object.crop, loaded.image.naturalWidth, loaded.image.naturalHeight)
@@ -4461,7 +4653,7 @@ function deletePage(pageId) {
           }
         }
         if (object.type === "image" && object.alphaMask?.paths?.length) {
-          const width = ((object.width ?? 36) / 100) * output.width;
+          const width = ((object.width ?? 36) / 100) * pageOutputWidth;
           const loaded = loadedImages.find((item) => item?.object.id === object.id);
           const height = loaded
             ? width / (object.crop ? getCroppedImageAspectRatio(object.crop, loaded.image.naturalWidth, loaded.image.naturalHeight) : loaded.image.height / loaded.image.width)
@@ -4482,12 +4674,12 @@ function deletePage(pageId) {
           let maskWidth = (content?.offsetWidth ?? canvasRef.current.clientWidth * 0.4) * scaleX;
           let maskHeight = (content?.offsetHeight ?? canvasRef.current.clientHeight * 0.2) * scaleY;
           if (object.type === "image") {
-            maskWidth = ((object.width ?? 36) / 100) * output.width;
+            maskWidth = ((object.width ?? 36) / 100) * pageOutputWidth;
             const loaded = loadedImages.find((item) => item?.object.id === object.id);
             if (loaded) maskHeight = maskWidth / (object.crop ? getCroppedImageAspectRatio(object.crop, loaded.image.naturalWidth, loaded.image.naturalHeight) : loaded.image.height / loaded.image.width);
           } else if (object.type === "shape" && object.shape === "custom") {
-            maskWidth = ((object.width ?? 38) / 100) * output.width;
-            maskHeight = ((object.height ?? 38) / 100) * output.height;
+            maskWidth = ((object.width ?? 38) / 100) * pageOutputWidth;
+            maskHeight = ((object.height ?? 38) / 100) * pageOutputHeight;
           }
           context.save();
           context.globalCompositeOperation = "destination-in";
@@ -4534,7 +4726,7 @@ function deletePage(pageId) {
         if (hasImageEffects && objectLayer) {
           const loaded = loadedImages.find((item) => item?.object.id === object.id);
           if (loaded) {
-            const imageWidth = ((object.width ?? 36) / 100) * output.width;
+            const imageWidth = ((object.width ?? 36) / 100) * pageOutputWidth;
             const imageHeight = imageWidth / (object.crop ? getCroppedImageAspectRatio(object.crop, loaded.image.naturalWidth, loaded.image.naturalHeight) : loaded.image.height / loaded.image.width);
             const angle = (object.rotation ?? 0) * Math.PI / 180;
             const boundsWidth = Math.abs(imageWidth * Math.cos(angle)) + Math.abs(imageHeight * Math.sin(angle));
@@ -4559,6 +4751,13 @@ function deletePage(pageId) {
         }
       });
       posterContext.restore();
+      if (workspaceExport) {
+        context.save();
+        context.strokeStyle = "rgba(35, 44, 38, 0.28)";
+        context.lineWidth = Math.max(1, pageOutputWidth / 3000);
+        context.strokeRect(pageOffsetX, pageOffsetY, pageOutputWidth, pageOutputHeight);
+        context.restore();
+      }
       if (onRendered) {
         const preview = document.createElement("canvas");
         const previewScale = Math.min(1, 420 / output.width, 520 / output.height);
@@ -4636,6 +4835,19 @@ function deletePage(pageId) {
     const groupSelection = interactive && object.type === "group" && selectedIds.includes(object.id);
     const effectId = `${interactive ? "control" : "art"}-${String(object.id).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
     const hasImageEffects = object.type === "image" && (object.imageOutlineEnabled || object.imageShadowEnabled || object.imageInnerShadowEnabled);
+    const estimatedWidth = object.type === "text"
+      ? Math.max(16, String(object.text ?? "").length * (object.fontSize ?? 32) * 0.58)
+      : object.type === "image" || vectorShape || object.type === "group"
+        ? fittedCanvas.width * (object.width ?? 36) / 100
+        : object.width ?? 140;
+    const estimatedHeight = object.type === "text"
+      ? Math.max(16, (object.fontSize ?? 32) * 1.25)
+      : object.type === "image"
+        ? estimatedWidth * ((object.naturalHeight ?? 1) / Math.max(1, object.naturalWidth ?? 1))
+        : vectorShape || object.type === "group"
+          ? fittedCanvas.height * (object.height ?? 36) / 100
+          : object.height ?? 16;
+    const resizeHandleSize = Math.max(14, Math.min(44, estimatedWidth * canvasZoom * 0.28, estimatedHeight * canvasZoom * 0.28));
     return (
       <div
         key={`${interactive ? "control" : "art"}-${object.id}`}
@@ -4658,7 +4870,7 @@ function deletePage(pageId) {
           else if (selectedId !== targetId || selectedIds.length !== 1) selectObject(targetId);
         } : undefined}
       >
-        <div className={`canvas-object-content${object.type === "image" ? " canvas-object-content--image" : ""}`} style={{
+        <div className={`canvas-object-content${object.type === "image" ? " canvas-object-content--image" : ""}${vectorShape ? " canvas-object-content--vector" : ""}`} style={{
           transform: `scale(${object.flipHorizontal ? -1 : 1}, ${object.flipVertical ? -1 : 1})`,
           opacity: (object.opacity ?? 100) / 100,
           maskImage: maskImages,
@@ -4702,14 +4914,14 @@ function deletePage(pageId) {
             key={corner.id}
             type="button"
             className={`resize-handle resize-handle--${corner.id}`}
-            style={{ "--inverse-canvas-zoom": 1 / canvasZoom }}
+            style={{ "--inverse-canvas-zoom": 1 / canvasZoom, "--resize-handle-size": `${resizeHandleSize}px` }}
             data-resize-corner={corner.id}
             aria-label={`Resize selected ${object.type} from ${corner.label}`}
             onPointerDown={(event) => resizeObject(event, object, corner)}
           ><span className="resize-handle-visual" aria-hidden="true" /></button>
         ))}
         {interactive && object.type === "group" && groupSelection && <div className="group-selection-outline" data-group-id={object.id} onPointerDown={(event) => moveObject(event, object)}>
-          {resizeCorners.map((corner) => <button key={corner.id} type="button" className={`resize-handle resize-handle--${corner.id}`} style={{ "--inverse-canvas-zoom": 1 / canvasZoom }} data-resize-corner={corner.id} aria-label={`Resize group from ${corner.label}`} onPointerDown={(event) => resizeGroup(event, object, corner)}><span className="resize-handle-visual" aria-hidden="true" /></button>)}
+          {resizeCorners.map((corner) => <button key={corner.id} type="button" className={`resize-handle resize-handle--${corner.id}`} style={{ "--inverse-canvas-zoom": 1 / canvasZoom, "--resize-handle-size": `${resizeHandleSize}px` }} data-resize-corner={corner.id} aria-label={`Resize group from ${corner.label}`} onPointerDown={(event) => resizeGroup(event, object, corner)}><span className="resize-handle-visual" aria-hidden="true" /></button>)}
         </div>}
         {interactive && selected && object.shape === "custom" && activeTool === "node" && <svg className="vector-node-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" style={{ transform: `scale(${object.flipHorizontal ? -1 : 1}, ${object.flipVertical ? -1 : 1})` }}>
           {(object.paths ?? []).map((path, pathIndex) => path.nodes.map((node, nodeIndex) => <g key={`${pathIndex}-${nodeIndex}`}>
@@ -4741,12 +4953,13 @@ function deletePage(pageId) {
     return (
       <div className="editor-page" style={{ "--mobile-properties-width": `${mobilePropertiesWidth(viewportWidth)}px` }}>
         <header className="editor-topbar">
-          <button className="back-btn" onClick={() => setEditor(false)}>← Back</button>
+          <button className="back-btn" onClick={() => setEditor(false)}><ToolIcon name="back" />Back</button>
           <div className="editor-brand"><span className="logo"><img src="/logo.png" alt="" /></span><div><strong>Qadri Poster Maker</strong><small>{activeProjectName || templateName}</small></div></div>
           <nav className="editor-menu-bar" aria-label="Editor actions">
             <details id="editor-menu-add" className="editor-menu" open={openEditorMenuId === "editor-menu-add"} onClick={closeEditorMenuAfterAction}>
-              <summary title="Add text, images and shapes" onClick={toggleEditorMenu}><span>＋</span>Object</summary>
+              <summary title="Add text, images and shapes" onClick={toggleEditorMenu}><ToolIcon name="add" />Object</summary>
               <div className="editor-menu-panel">
+                <button type="button" onClick={() => setActiveTool("text")}>Text Tool</button>
                 <button type="button" onClick={addText}>Add Text</button>
                 <button type="button" onClick={() => uploadRef.current?.click()}>{selectedObject?.type === "image" ? "Replace Image" : "Upload Image"}</button>
                 <button type="button" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}>{svgImportBusy ? "Importing SVG…" : "Import Editable SVG"}</button>
@@ -4756,7 +4969,7 @@ function deletePage(pageId) {
               </div>
             </details>
             <details id="editor-menu-edit" className="editor-menu" open={openEditorMenuId === "editor-menu-edit"} onClick={closeEditorMenuAfterAction}>
-              <summary title="Edit and duplicate the selected object" onClick={toggleEditorMenu}><span>✎</span>Edit</summary>
+              <summary title="Edit and duplicate the selected object" onClick={toggleEditorMenu}><ToolIcon name="duplicate" />Edit</summary>
               <div className="editor-menu-panel">
                 <button type="button" disabled={!history.length} onClick={undo}>Undo</button>
                 <button type="button" disabled={!redoStack.length} onClick={redo}>Redo</button>
@@ -4777,7 +4990,7 @@ function deletePage(pageId) {
               </div>
             </details>
             <details id="editor-menu-vector" className="editor-menu" open={openEditorMenuId === "editor-menu-vector"} onClick={closeEditorMenuAfterAction}>
-              <summary title="Draw, edit nodes and combine vector shapes" onClick={toggleEditorMenu}><span>⌘</span>Vector</summary>
+              <summary title="Draw, edit nodes and combine vector shapes" onClick={toggleEditorMenu}><ToolIcon name="vector" />Vector</summary>
               <div className="editor-menu-panel editor-menu-panel-wide vector-menu-panel">
                 {renderColorPalette(true)}
                 <div className="vector-tool-row">
@@ -4859,7 +5072,7 @@ function deletePage(pageId) {
               </div>
             </details>
             <details id="editor-menu-arrange" className="editor-menu" open={openEditorMenuId === "editor-menu-arrange"} onClick={closeEditorMenuAfterAction}>
-              <summary title="Manage layers, position and alignment" onClick={toggleEditorMenu}><span>↕</span>Arrange</summary>
+              <summary title="Manage layers, position and alignment" onClick={toggleEditorMenu}><ToolIcon name="arrange" />Arrange</summary>
               <div className="editor-menu-panel editor-menu-panel-wide">
                 <label htmlFor="toolbar-canvas-layers">Layers</label>
                 <select id="toolbar-canvas-layers" multiple size={Math.min(5, Math.max(2, objects.length))} value={selectedIds.map(String)} onChange={selectLayersFromEvent}>
@@ -4913,7 +5126,7 @@ function deletePage(pageId) {
               </div>
             </details>
             <details id="editor-menu-project" className="editor-menu" open={openEditorMenuId === "editor-menu-project"} onClick={closeEditorMenuAfterAction}>
-              <summary title="Create, open, save and export projects" onClick={toggleEditorMenu}><span>▣</span>File</summary>
+              <summary title="Create, open, save and export projects" onClick={toggleEditorMenu}><ToolIcon name="file" />File</summary>
               <div className="editor-menu-panel editor-menu-panel-wide">
                 <button type="button" onClick={createNewProject}>New Project</button>
                 <button type="button" onClick={saveProjectFile}>Save</button>
@@ -4935,16 +5148,17 @@ function deletePage(pageId) {
                 {pages.map((page) => (
                   <div className="editor-page-row" key={page.id}>
                     <button type="button" className={currentPageId === page.id ? "is-current" : ""} onClick={() => setCurrentPageId(page.id)}>{page.name}</button>
-                    <button type="button" aria-label={`Rename ${page.name}`} onClick={() => renamePage(page.id)}>✎</button>
-                    <button type="button" aria-label={`Delete ${page.name}`} disabled={pages.length === 1} onClick={() => deletePage(page.id)}>×</button>
+                    <button type="button" aria-label={`Rename ${page.name}`} onClick={() => renamePage(page.id)}><ToolIcon name="edit" size={14} /></button>
+                    <button type="button" aria-label={`Delete ${page.name}`} disabled={pages.length === 1} onClick={() => deletePage(page.id)}><ToolIcon name="delete" size={14} /></button>
                   </div>
                 ))}
               </div>
             </details>
             <details id="editor-menu-more" className="editor-menu" open={openEditorMenuId === "editor-menu-more"} onClick={closeEditorMenuAfterAction}>
-              <summary title="Canvas view and editor options" onClick={toggleEditorMenu}><span>◉</span>View</summary>
+              <summary title="Canvas view and editor options" onClick={toggleEditorMenu}><ToolIcon name="view" />View</summary>
               <div className="editor-menu-panel">
                 <button type="button" onClick={() => openMobileProperty("background")}>Page Setup</button>
+                <button type="button" onClick={fitWorkspaceInView}>Fit Workspace</button>
                 <button type="button" className="mobile-only-action" onClick={() => setFlowerPickerOpen(true)}>Flower Gallery</button>
                 <button type="button" className="mobile-only-action" onClick={() => { window.setTimeout(() => setOpenEditorMenuId("editor-menu-vector"), 0); }}>Open Vector Drawing Tools</button>
                 {objects.length > 0 && <button type="button" onClick={() => openMobileProperty("arrange")}>Arrange & Layers</button>}
@@ -4955,7 +5169,7 @@ function deletePage(pageId) {
               </div>
             </details>
             <details id="editor-menu-text" className="editor-menu editor-menu-desktop-only" open={openEditorMenuId === "editor-menu-text"} onClick={closeEditorMenuAfterAction}>
-              <summary title="Text editing and direction" onClick={toggleEditorMenu}><span>T</span>Text</summary>
+              <summary title="Text editing and direction" onClick={toggleEditorMenu}><ToolIcon name="text" />Text</summary>
               <div className="editor-menu-panel">
                 {!selectedObject || selectedObject.type !== "text"
                   ? <button type="button" onClick={addText}>Add Text Object</button>
@@ -4972,7 +5186,7 @@ function deletePage(pageId) {
               </div>
             </details>
             <details id="editor-menu-effects" className="editor-menu editor-menu-desktop-only" open={openEditorMenuId === "editor-menu-effects"} onClick={closeEditorMenuAfterAction}>
-              <summary title="Image effects and filters" onClick={toggleEditorMenu}><span>✦</span>Effects</summary>
+              <summary title="Image effects and filters" onClick={toggleEditorMenu}><ToolIcon name="effects" />Effects</summary>
               <div className="editor-menu-panel">
                 {selectedObject?.type === "image" ? <>
                   <label className="editor-menu-label">Image filter preset</label>
@@ -4984,7 +5198,7 @@ function deletePage(pageId) {
               </div>
             </details>
             <details id="editor-menu-help" className="editor-menu editor-menu-desktop-only" open={openEditorMenuId === "editor-menu-help"} onClick={closeEditorMenuAfterAction}>
-              <summary title="Editor shortcuts and help" onClick={toggleEditorMenu}><span>?</span>Help</summary>
+              <summary title="Editor shortcuts and help" onClick={toggleEditorMenu}><ToolIcon name="help" />Help</summary>
               <div className="editor-menu-panel editor-menu-panel-wide">
                 <p className="editor-menu-help"><strong>Quick keys</strong><br />Ctrl/Cmd + Z: Undo<br />Ctrl/Cmd + Shift + Z: Redo<br />Delete: Remove selection<br />Esc: Cancel drawing or deselect</p>
                 <p className="editor-menu-help">Use the left toolbox for drawing and selection. Choose an object to edit its properties on the right.</p>
@@ -4995,12 +5209,12 @@ function deletePage(pageId) {
             }}>×</button>
           </nav>
           <div className="history-actions" aria-label="Edit history">
-            <button type="button" aria-label="Undo" title="Undo (Ctrl/Cmd+Z)" disabled={!history.length && !pathDraft?.length} onClick={undo}><span aria-hidden="true">↶</span><span className="history-action-label">Undo</span></button>
-            <button type="button" aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)" disabled={!redoStack.length} onClick={redo}><span aria-hidden="true">↷</span><span className="history-action-label">Redo</span></button>
+            <button type="button" aria-label="Undo" title="Undo (Ctrl/Cmd+Z)" disabled={!history.length && !pathDraft?.length} onClick={undo}><ToolIcon name="undo" /><span className="history-action-label">Undo</span></button>
+            <button type="button" aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /><span className="history-action-label">Redo</span></button>
             <button type="button" className="delete-selected-action" aria-label="Delete selected object" title="Delete selected object" disabled={!selectedIds.length} onClick={deleteSelectedObjects}><svg aria-hidden="true" viewBox="0 0 24 24" focusable="false"><path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 3v7m4-7v7" /></svg><span className="history-action-label">Delete</span></button>
           </div>
           <div className="export-actions" aria-label="Export options">
-            <button type="button" className="export-primary" title="Export as PNG, JPG or PDF" onClick={() => openExport("png")}>Export</button>
+            <button type="button" className="export-primary" title="Export as PNG, JPG or PDF" onClick={() => openExport("png")}><ToolIcon name="export" />Export</button>
           </div>
           <input ref={uploadRef} className="file-input" type="file" accept="image/*" onChange={uploadImage} />
           <input ref={svgUploadRef} className="file-input" type="file" accept=".svg,image/svg+xml" onChange={uploadSvg} />
@@ -5011,27 +5225,28 @@ function deletePage(pageId) {
 
         <div className="editor-command-bar" aria-label="Main toolbar">
           <div className="editor-command-actions" role="group" aria-label="Project and view commands">
-            <button type="button" title="New project" onClick={createNewProject}><span aria-hidden="true">＋</span><span className="command-label">New</span></button>
-            <button type="button" title="Open project file" onClick={openProjectFile}><span aria-hidden="true">↗</span><span className="command-label">Open</span></button>
-            <button type="button" title="Save project file" onClick={saveProjectFile}><span aria-hidden="true">▣</span><span className="command-label">Save</span></button>
+            <button type="button" title="New project" onClick={createNewProject}><ToolIcon name="new" /><span className="command-label">New</span></button>
+            <button type="button" title="Open project file" onClick={openProjectFile}><ToolIcon name="open" /><span className="command-label">Open</span></button>
+            <button type="button" title="Save project file" onClick={saveProjectFile}><ToolIcon name="save" /><span className="command-label">Save</span></button>
             <span className="command-divider" />
-            <button type="button" title="Undo" aria-label="Undo" disabled={!history.length && !pathDraft?.length} onClick={undo}><span aria-hidden="true">↶</span><span className="command-label">Undo</span></button>
-            <button type="button" title="Redo" aria-label="Redo" disabled={!redoStack.length} onClick={redo}><span aria-hidden="true">↷</span><span className="command-label">Redo</span></button>
+            <button type="button" title="Undo" aria-label="Undo" disabled={!history.length && !pathDraft?.length} onClick={undo}><ToolIcon name="undo" /><span className="command-label">Undo</span></button>
+            <button type="button" title="Redo" aria-label="Redo" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /><span className="command-label">Redo</span></button>
             <span className="command-divider" />
-            <button type="button" title="Import image" onClick={() => uploadRef.current?.click()}><span aria-hidden="true">▧</span><span className="command-label">Image</span></button>
-            <button type="button" title="Open flower collection" onClick={() => setFlowerPickerOpen(true)}><span aria-hidden="true">&#127800;</span><span className="command-label">Flowers</span></button>
-            <button type="button" title="Import editable SVG" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}><span aria-hidden="true">&#9671;</span><span className="command-label">SVG</span></button>
-            <button type="button" title="Export poster" onClick={() => openExport("png")}><span aria-hidden="true">⇧</span><span className="command-label">Export</span></button>
+            <button type="button" title="Import image" onClick={() => uploadRef.current?.click()}><ToolIcon name="image" /><span className="command-label">Image</span></button>
+            <button type="button" title="Open flower collection" onClick={() => setFlowerPickerOpen(true)}><ToolIcon name="flowers" /><span className="command-label">Flowers</span></button>
+            <button type="button" title="Import editable SVG" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}><ToolIcon name="vector" /><span className="command-label">SVG</span></button>
+            <button type="button" title="Export poster" onClick={() => openExport("png")}><ToolIcon name="export" /><span className="command-label">Export</span></button>
             <span className="command-divider" />
-            <button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}>−</button>
+            <button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /></button>
             <span className="command-zoom-value">{Math.round(canvasZoom * fittedCanvas.scale * 100)}%</span>
-            <button type="button" aria-label="Fit Selection" title="Fit selection (Ctrl+Shift+F)" disabled={!selectedIds.length} onClick={fitSelectionInView}><span className="command-label">Fit Sel.</span></button>
-            <button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => changeCanvasZoom(1.2)}>＋</button>
-            <button type="button" title="Fit page to workspace" onClick={resetCanvasView}><span aria-hidden="true">▣</span><span className="command-label">Fit</span></button>
-            <button type="button" title="Show document at actual pixel size" onClick={zoomCanvasToActualSize}><span aria-hidden="true">1:1</span><span className="command-label">Actual</span></button>
+            <button type="button" aria-label="Fit Selection" title="Fit selection (Ctrl+Shift+F)" disabled={!selectedIds.length} onClick={fitSelectionInView}><ToolIcon name="fitSelection" /><span className="command-label">Fit Sel.</span></button>
+            <button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /></button>
+            <button type="button" title="Fit page to workspace" aria-label="Fit page" onClick={resetCanvasView}><ToolIcon name="fit" /><span className="command-label">Fit Page</span></button>
+            <button type="button" title="Fit complete workspace" aria-label="Fit Workspace" onClick={fitWorkspaceInView}><ToolIcon name="workspace" /><span className="command-label">Workspace</span></button>
+            <button type="button" title="Show document at actual pixel size" aria-label="Actual size" onClick={zoomCanvasToActualSize}><span aria-hidden="true">1:1</span><span className="command-label">Actual</span></button>
             <span className="command-divider" />
-            <button type="button" title="Add a page" onClick={addPage}><span aria-hidden="true">＋▤</span><span className="command-label">Add Page</span></button>
-            <button type="button" className="page-setup-action" title="Document size, units, print resolution, and background" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}><span aria-hidden="true">⚙</span><span className="command-label">Page Setup</span><small>{pageSizeSummary} · {printDpi} DPI</small></button>
+            <button type="button" title="Add a page" onClick={addPage}><ToolIcon name="new" /><span className="command-label">Add Page</span></button>
+            <button type="button" className="page-setup-action" title="Document size, units, print resolution, and background" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}><ToolIcon name="settings" /><span className="command-label">Page Setup</span><small>{pageSizeSummary} · {printDpi} DPI</small></button>
           </div>
           <div className="editor-context-toolbar" role="group" aria-label="Contextual properties">
             {selectedIds.length > 1 && <>
@@ -5044,8 +5259,8 @@ function deletePage(pageId) {
             {canBreakApartSelectedVector && <button type="button" onClick={breakApartSelectedVector}>Break Apart</button>}
             {(["freehand", "pen", "bezier"].includes(activeTool)) && <>
               <span className="context-object-label">{activeTool === "bezier" ? "Bézier" : activeTool === "pen" ? "Pen" : "Freehand"}</span>
-              <label className="context-color" title="Vector fill"><span aria-hidden="true">◐</span><input type="color" aria-label="Vector fill color" value={vectorFill} onChange={(event) => setVectorFill(event.target.value)} /></label>
-              <label className="context-color" title="Vector outline"><span aria-hidden="true">◉</span><input type="color" aria-label="Vector outline color" value={vectorStroke} onChange={(event) => setVectorStroke(event.target.value)} /></label>
+              <label className="context-color" title="Vector fill"><ToolIcon name="fill" /><input type="color" aria-label="Vector fill color" value={vectorFill} onChange={(event) => setVectorFill(event.target.value)} /></label>
+              <label className="context-color" title="Vector outline"><ToolIcon name="outline" /><input type="color" aria-label="Vector outline color" value={vectorStroke} onChange={(event) => setVectorStroke(event.target.value)} /></label>
               <label title="Vector outline width">Outline<input aria-label="Vector outline width" type="number" min="0.5" max="12" step="0.5" value={vectorStrokeWidth} onChange={(event) => setVectorStrokeWidth(Number(event.target.value))} /><small>px</small></label>
               {pathDraft && <><button type="button" onClick={() => finishDrawing()}>Finish path</button><button type="button" onClick={() => { changePathDraft(null); setActiveTool("select"); }}>Cancel</button></>}
             </>}
@@ -5059,8 +5274,8 @@ function deletePage(pageId) {
             </>}
             {primitiveVectorShapes.includes(activeTool) && <>
               <span className="context-object-label">Draw {activeTool}</span>
-              <label className="context-color" title="Shape fill"><span aria-hidden="true">◐</span><input type="color" aria-label="Drawing fill color" value={vectorFill} onChange={(event) => setVectorFill(event.target.value)} /></label>
-              <label className="context-color" title="Shape outline"><span aria-hidden="true">◉</span><input type="color" aria-label="Drawing outline color" value={vectorStroke} onChange={(event) => setVectorStroke(event.target.value)} /></label>
+              <label className="context-color" title="Shape fill"><ToolIcon name="fill" /><input type="color" aria-label="Drawing fill color" value={vectorFill} onChange={(event) => setVectorFill(event.target.value)} /></label>
+              <label className="context-color" title="Shape outline"><ToolIcon name="outline" /><input type="color" aria-label="Drawing outline color" value={vectorStroke} onChange={(event) => setVectorStroke(event.target.value)} /></label>
               <label title="Outline width">Outline<input aria-label="Drawing outline width" type="number" min="0.5" max="12" step="0.5" value={vectorStrokeWidth} onChange={(event) => setVectorStrokeWidth(Number(event.target.value))} /><small>px</small></label>
               {activeTool === "polygon" && <label title="Regular polygon sides">Sides<input aria-label="Polygon sides" type="number" min="3" max="32" value={polygonSides} onChange={(event) => setPolygonSides(Math.max(3, Math.min(32, Number(event.target.value) || 3)))} /></label>}
             </>}
@@ -5086,19 +5301,19 @@ function deletePage(pageId) {
                 <label title="Vertical position">Y<input aria-label="Selected object Y position" type="number" step="0.1" value={selectedObject.y ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ y: Number(event.target.value) || 0 })} /><small>%</small></label>
                 {selectedObject.width != null && <label title="Object width">W<input aria-label="Selected object width" type="number" min="0.1" step="0.1" value={selectedObject.width} onFocus={saveHistory} onChange={(event) => updateSelected({ width: Math.max(0.1, Number(event.target.value) || 0.1) })} /><small>%</small></label>}
                 {selectedObject.height != null && <label title="Object height">H<input aria-label="Selected object height" type="number" min="0.1" step="0.1" value={selectedObject.height} onFocus={saveHistory} onChange={(event) => updateSelected({ height: Math.max(0.1, Number(event.target.value) || 0.1) })} /><small>%</small></label>}
-                <label title="Rotation">↻<input aria-label="Selected object rotation" type="number" step="1" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /><small>°</small></label>
-                <label title="Object opacity">α<input aria-label="Selected object opacity" type="number" min="0" max="100" value={selectedObject.opacity ?? 100} onFocus={saveHistory} onChange={(event) => updateSelected({ opacity: Math.max(0, Math.min(100, Number(event.target.value) || 0)) })} /><small>%</small></label>
+                <label title="Rotation"><ToolIcon name="rotate" /><input aria-label="Selected object rotation" type="number" step="1" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /><small>°</small></label>
+                <label title="Object opacity"><ToolIcon name="opacity" /><input aria-label="Selected object opacity" type="number" min="0" max="100" value={selectedObject.opacity ?? 100} onFocus={saveHistory} onChange={(event) => updateSelected({ opacity: Math.max(0, Math.min(100, Number(event.target.value) || 0)) })} /><small>%</small></label>
                 {selectedObject.type === "text" && <>
                   <select aria-label="Selected text font" title="Font family" value={selectedObject.fontFamily ?? fontOptions[0].value} onFocus={saveHistory} onChange={(event) => updateSelected({ fontFamily: event.target.value })}>{fontOptions.map((font) => <option key={font.value} value={font.value}>{font.label}</option>)}</select>
-                  <label title="Font size">T<input aria-label="Selected text font size" type="number" min="8" max="200" value={selectedObject.fontSize ?? 36} onFocus={saveHistory} onChange={(event) => updateSelected({ fontSize: Math.max(8, Math.min(200, Number(event.target.value) || 8)) })} /><small>px</small></label>
+                  <label title="Font size"><ToolIcon name="text" /><input aria-label="Selected text font size" type="number" min="8" max="200" value={selectedObject.fontSize ?? 36} onFocus={saveHistory} onChange={(event) => updateSelected({ fontSize: Math.max(8, Math.min(200, Number(event.target.value) || 8)) })} /><small>px</small></label>
                   <button type="button" title="Bold" aria-label="Bold" aria-pressed={Boolean(selectedObject.bold)} className={selectedObject.bold ? "is-current" : ""} onClick={() => updateSelectedFromToolbar({ bold: !selectedObject.bold })}><strong>B</strong></button>
                   <button type="button" title="Italic" aria-label="Italic" aria-pressed={Boolean(selectedObject.italic)} className={selectedObject.italic ? "is-current" : ""} onClick={() => updateSelectedFromToolbar({ italic: !selectedObject.italic })}><em>I</em></button>
                   <select aria-label="Selected text alignment" title="Text alignment" value={selectedObject.align ?? "left"} onFocus={saveHistory} onChange={(event) => updateSelected({ align: event.target.value })}><option value="left">Align left</option><option value="center">Align center</option><option value="right">Align right</option></select>
                   <select aria-label="Selected text direction" title="Text direction" value={selectedObject.direction ?? "auto"} onFocus={saveHistory} onChange={(event) => updateSelected({ direction: event.target.value })}><option value="auto">Auto</option><option value="ltr">LTR</option><option value="rtl">RTL</option></select>
-                  <label title="Text line spacing">↕<input aria-label="Selected text line spacing" type="number" min="0.5" max="3" step="0.05" value={selectedObject.lineHeight ?? 1.25} onFocus={saveHistory} onChange={(event) => updateSelected({ lineHeight: Math.max(0.5, Math.min(3, Number(event.target.value) || 0.5)) })} /><small>Line</small></label>
-                  <label title="Text letter spacing">↔<input aria-label="Selected text letter spacing" type="number" min="-20" max="50" step="0.1" value={selectedObject.letterSpacing ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ letterSpacing: Math.max(-20, Math.min(50, Number(event.target.value) || 0)) })} /><small>px</small></label>
+                  <label title="Text line spacing"><ToolIcon name="lineSpacing" /><input aria-label="Selected text line spacing" type="number" min="0.5" max="3" step="0.05" value={selectedObject.lineHeight ?? 1.25} onFocus={saveHistory} onChange={(event) => updateSelected({ lineHeight: Math.max(0.5, Math.min(3, Number(event.target.value) || 0.5)) })} /><small>Line</small></label>
+                  <label title="Text letter spacing"><ToolIcon name="letterSpacing" /><input aria-label="Selected text letter spacing" type="number" min="-20" max="50" step="0.1" value={selectedObject.letterSpacing ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ letterSpacing: Math.max(-20, Math.min(50, Number(event.target.value) || 0)) })} /><small>px</small></label>
                 </>}
-                {selectedObject.color && <label className="context-color" title="Object fill color"><span aria-hidden="true">◐</span><input type="color" aria-label="Selected object color" value={selectedObject.color} onFocus={saveHistory} onChange={(event) => updateSelected({ color: event.target.value })} /></label>}
+                {selectedObject.color && <label className="context-color" title="Object fill color"><ToolIcon name="fill" /><input type="color" aria-label="Selected object color" value={selectedObject.color} onFocus={saveHistory} onChange={(event) => updateSelected({ color: event.target.value })} /></label>}
                 {selectedObject.type === "image" && <>
                   <button type="button" title="Crop selected image" onClick={beginImageCrop}>Crop</button>
                   <button type="button" title="Remove selected image background" onClick={() => setEditingImageId(selectedObject.id)}>Remove BG</button>
@@ -5117,57 +5332,60 @@ function deletePage(pageId) {
         <div className={`editor-workspace${desktopPropertiesCollapsed ? " is-properties-collapsed" : ""}`}>
           <aside className="editor-toolbox" aria-label="Drawing and editing tools">
             <span className="toolbox-section-label">EDIT</span>
-            <button type="button" className={activeTool === "select" ? "is-current" : ""} title="Pick / Selection — select and transform objects" aria-label="Pick / Selection tool" aria-pressed={activeTool === "select"} onClick={() => { setActiveTool("select"); changePathDraft(null); }}><span>↖</span></button>
-            <button type="button" className={activeTool === "node" ? "is-current" : ""} title={selectedObject?.shape === "custom" ? "Shape / Node — edit selected vector nodes (F10)" : "Convert a rectangle, ellipse, or polygon to curves before node editing"} aria-label="Shape / Node editing tool" aria-pressed={activeTool === "node"} disabled={selectedObject?.shape !== "custom" || Boolean(selectedObject?.svgPathData)} onClick={() => { setActiveTool("node"); setSelectedNodeIndex(null); }}><span>◇</span></button>
-            <button type="button" title="Crop — edit the selected image crop" aria-label="Crop selected image" disabled={selectedObject?.type !== "image"} onClick={beginImageCrop}><span>◉</span></button>
-            <button type="button" className={activeTool === "pan" ? "is-current" : ""} title="Pan canvas — drag to reposition the page (H)" aria-label="Pan tool" aria-pressed={activeTool === "pan"} onClick={() => setActiveTool(activeTool === "pan" ? "select" : "pan")}><span>✋</span></button>
-            <button type="button" className={activeTool === "zoom" ? "is-current" : ""} title="Zoom tool — click canvas to zoom in; Shift-click to zoom out" aria-label="Zoom tool" aria-pressed={activeTool === "zoom"} onClick={() => setActiveTool(activeTool === "zoom" ? "select" : "zoom")}><span>⌕</span></button>
+            <button type="button" className={activeTool === "select" ? "is-current" : ""} title="Pick / Selection — select and transform objects" aria-label="Pick / Selection tool" aria-pressed={activeTool === "select"} onClick={() => { setActiveTool("select"); changePathDraft(null); }}><ToolIcon name="select" /></button>
+            <button type="button" className={activeTool === "node" ? "is-current" : ""} title={selectedObject?.shape === "custom" ? "Shape / Node — edit selected vector nodes (F10)" : "Convert a rectangle, ellipse, or polygon to curves before node editing"} aria-label="Shape / Node editing tool" aria-pressed={activeTool === "node"} disabled={selectedObject?.shape !== "custom" || Boolean(selectedObject?.svgPathData)} onClick={() => { setActiveTool("node"); setSelectedNodeIndex(null); }}><ToolIcon name="node" /></button>
+            <button type="button" title="Crop — edit the selected image crop" aria-label="Crop selected image" disabled={selectedObject?.type !== "image"} onClick={beginImageCrop}><ToolIcon name="crop" /></button>
+            <button type="button" className={activeTool === "pan" ? "is-current" : ""} title="Pan canvas — drag to reposition the page (H)" aria-label="Pan tool" aria-pressed={activeTool === "pan"} onClick={() => setActiveTool(activeTool === "pan" ? "select" : "pan")}><ToolIcon name="pan" /></button>
+            <button type="button" className={activeTool === "zoom" ? "is-current" : ""} title="Zoom tool — click canvas to zoom in; Shift-click to zoom out" aria-label="Zoom tool" aria-pressed={activeTool === "zoom"} onClick={() => setActiveTool(activeTool === "zoom" ? "select" : "zoom")}><ToolIcon name="zoomIn" /></button>
             <span className="toolbox-divider" />
             <span className="toolbox-section-label">CURVES</span>
-            <button type="button" className={activeTool === "freehand" ? "is-current" : ""} title="Freehand — draw a vector path by dragging (F5)" aria-label="Freehand tool" aria-pressed={activeTool === "freehand"} onClick={() => { setActiveTool("freehand"); changePathDraft(null); }}><span>〰</span></button>
-            <button type="button" className={activeTool === "pen" ? "is-current" : ""} title="Pen — click for corners or drag for handles" aria-label="Pen tool" aria-pressed={activeTool === "pen"} onClick={() => { setActiveTool("pen"); changePathDraft(null); }}><span>⌁</span></button>
-            <button type="button" className={activeTool === "bezier" ? "is-current" : ""} title="Bézier — draw smooth editable curve segments" aria-label="Bézier tool" aria-pressed={activeTool === "bezier"} onClick={() => { setActiveTool("bezier"); changePathDraft(null); }}><span>⌠</span></button>
+            <button type="button" className={activeTool === "freehand" ? "is-current" : ""} title="Freehand — draw a vector path by dragging (F5)" aria-label="Freehand tool" aria-pressed={activeTool === "freehand"} onClick={() => { setActiveTool("freehand"); changePathDraft(null); }}><ToolIcon name="freehand" /></button>
+            <button type="button" className={activeTool === "pen" ? "is-current" : ""} title="Pen — click for corners or drag for handles" aria-label="Pen tool" aria-pressed={activeTool === "pen"} onClick={() => { setActiveTool("pen"); changePathDraft(null); }}><ToolIcon name="pen" /></button>
+            <button type="button" className={activeTool === "bezier" ? "is-current" : ""} title="Bézier — draw smooth editable curve segments" aria-label="Bézier tool" aria-pressed={activeTool === "bezier"} onClick={() => { setActiveTool("bezier"); changePathDraft(null); }}><ToolIcon name="bezier" /></button>
             <span className="toolbox-divider" />
             <span className="toolbox-section-label">SHAPES</span>
-            {[{ id: "rectangle", label: "Rectangle", glyph: "▱" }, { id: "ellipse", label: "Ellipse", glyph: "◯" }, { id: "polygon", label: "Polygon", glyph: "⬡" }].map((tool) => <button key={tool.id} type="button" className={activeTool === tool.id ? "is-current" : ""} title={`${tool.label} — drag on canvas to draw`} aria-label={`${tool.label} tool`} aria-pressed={activeTool === tool.id} onClick={() => { setActiveTool(tool.id); setShapeDraftState(null); }}><span>{tool.glyph}</span></button>)}
+            {[{ id: "rectangle", label: "Rectangle", icon: "rectangle" }, { id: "ellipse", label: "Ellipse", icon: "ellipse" }, { id: "polygon", label: "Polygon", icon: "polygon" }].map((tool) => <button key={tool.id} type="button" className={activeTool === tool.id ? "is-current" : ""} title={`${tool.label} — drag on canvas to draw${tool.id === "rectangle" ? "; double-click to fit page" : ""}`} aria-label={`${tool.label} tool${tool.id === "rectangle" ? "; double-click to create page-sized rectangle" : ""}`} aria-pressed={activeTool === tool.id} onClick={() => { setActiveTool(tool.id); setShapeDraftState(null); }} onDoubleClick={tool.id === "rectangle" ? (event) => { event.preventDefault(); createPageRectangle(); } : undefined}><ToolIcon name={tool.icon} /></button>)}
             <span className="toolbox-divider" />
             <span className="toolbox-section-label">ADVANCED</span>
             <div className="toolbox-flyout-anchor">
-              <button type="button" className={["contour", "blend", "envelope", "knife"].includes(activeTool) ? "is-current" : ""} title="Advanced vector tools — contour, blend, envelope, knife" aria-label="Open advanced vector tools" aria-expanded={advancedFlyoutOpen} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setAdvancedFlyoutPosition({ top: Math.max(8, Math.min(rect.top, window.innerHeight - 180)), left: rect.right + 6 }); setAdvancedFlyoutOpen((open) => !open); }}><span>✣</span><i aria-hidden="true">▸</i></button>
+              <button type="button" className={["contour", "blend", "envelope", "knife"].includes(activeTool) ? "is-current" : ""} title="Advanced vector tools — contour, blend, envelope, knife" aria-label="Open advanced vector tools" aria-expanded={advancedFlyoutOpen} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setAdvancedFlyoutPosition({ top: Math.max(8, Math.min(rect.top, window.innerHeight - 180)), left: rect.right + 6 }); setAdvancedFlyoutOpen((open) => !open); }}><ToolIcon name="layers" /><ToolIcon name="chevronRight" size={11} /></button>
               {advancedFlyoutOpen && <div className="toolbox-flyout advanced-toolbox-flyout" style={advancedFlyoutPosition} role="group" aria-label="Advanced vector tools">
-                {[{ id: "contour", label: "Contour", tip: "Create editable inward or outward offset bands" }, { id: "blend", label: "Blend", tip: "Interpolate editable shapes with matching paths" }, { id: "envelope", label: "Envelope", tip: "Drag the four envelope corners to deform a custom vector" }, { id: "knife", label: "Knife", tip: "Drag a cut line through selected closed vectors" }].map((tool) => <button key={tool.id} type="button" className={activeTool === tool.id ? "is-current" : ""} title={tool.tip} aria-pressed={activeTool === tool.id} disabled={tool.id === "envelope" && selectedObject?.shape !== "custom"} onClick={() => { if (tool.id === "envelope") activateEnvelopeTool(); else setActiveTool(tool.id); setAdvancedFlyoutOpen(false); }}><span>{tool.label}</span></button>)}
+                {[{ id: "contour", label: "Contour", icon: "outline", tip: "Create editable inward or outward offset bands" }, { id: "blend", label: "Blend", icon: "blend", tip: "Interpolate editable shapes with matching paths" }, { id: "envelope", label: "Envelope", icon: "envelope", tip: "Drag the four envelope corners to deform a custom vector" }, { id: "knife", label: "Knife", icon: "knife", tip: "Drag a cut line through selected closed vectors" }].map((tool) => <button key={tool.id} type="button" className={activeTool === tool.id ? "is-current" : ""} title={tool.tip} aria-pressed={activeTool === tool.id} disabled={tool.id === "envelope" && selectedObject?.shape !== "custom"} onClick={() => { if (tool.id === "envelope") activateEnvelopeTool(); else setActiveTool(tool.id); setAdvancedFlyoutOpen(false); }}><ToolIcon name={tool.icon} /><span>{tool.label}</span></button>)}
               </div>}
             </div>
             <span className="toolbox-divider" />
             <span className="toolbox-section-label">ADD</span>
-            <button type="button" title="Add text" aria-label="Add text" onClick={addText}><span>T</span></button>
-            <button type="button" title="Add shape" aria-label="Add shape" onClick={() => setShapePickerOpen(true)}><span>□</span></button>
-            <button type="button" title="Import image" aria-label="Import image" onClick={() => uploadRef.current?.click()}><span>▧</span></button>
-            <button type="button" title="Open flower collection" aria-label="Open flower collection" onClick={() => setFlowerPickerOpen(true)}><span>&#127800;</span></button>
-            <button type="button" title="Import editable SVG" aria-label="Import editable SVG" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}><span>&#9671;</span></button>
-            <button type="button" title="Background remover" aria-label="Remove image background" disabled={selectedObject?.type !== "image"} onClick={() => setEditingImageId(selectedObject.id)}><span>✧</span></button>
+            <button type="button" className={activeTool === "text" ? "is-current" : ""} title="Text tool — click the workspace to place and edit text (T)" aria-label="Text tool" aria-pressed={activeTool === "text"} onClick={() => setActiveTool("text")}><ToolIcon name="text" /></button>
+            <button type="button" title="Add shape" aria-label="Add shape" onClick={() => setShapePickerOpen(true)}><ToolIcon name="shape" /></button>
+            <button type="button" title="Import image" aria-label="Import image" onClick={() => uploadRef.current?.click()}><ToolIcon name="image" /></button>
+            <button type="button" title="Open flower collection" aria-label="Open flower collection" onClick={() => setFlowerPickerOpen(true)}><ToolIcon name="flowers" /></button>
+            <button type="button" title="Import editable SVG" aria-label="Import editable SVG" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}><ToolIcon name="vector" /></button>
+            <button type="button" title="Background remover" aria-label="Remove image background" disabled={selectedObject?.type !== "image"} onClick={() => setEditingImageId(selectedObject.id)}><ToolIcon name="effects" /></button>
             <span className="toolbox-divider" />
             <span className="toolbox-section-label">VIEW</span>
-            <button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => changeCanvasZoom(1.2)}><span>＋</span></button>
-            <button type="button" title="Fit page" aria-label="Fit page to workspace" onClick={resetCanvasView}><span>⊡</span></button>
+            <button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /></button>
+            <button type="button" title="Fit page" aria-label="Fit page to workspace" onClick={resetCanvasView}><ToolIcon name="fit" /></button>
+            <button type="button" title="Fit complete workspace" aria-label="Fit Workspace" onClick={fitWorkspaceInView}><ToolIcon name="workspace" /></button>
           </aside>
           <main className="editor-stage">
-            <div className="stage-heading"><div><span>YOUR CANVAS</span><h1>{templateName}</h1></div><button type="button" className="document-size-trigger" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}>▱ <span>Page Setup</span><small>{pageSizeSummary} · {printDpi} DPI</small></button>
+            <div className="stage-heading"><div><span>YOUR CANVAS</span><h1>{templateName}</h1></div><button type="button" className="document-size-trigger" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}><ToolIcon name="settings" /><span>Page Setup</span><small>{pageSizeSummary} · {printDpi} DPI</small></button>
             </div>
             <div className="canvas-view-controls" role="group" aria-label="Canvas zoom controls">
-              <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}>−</button>
+              <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /></button>
               <span className="zoom-readout" title={`Up to ${Math.round(64 * fittedCanvas.scale * 100)}% document scale`}>{Math.round(canvasZoom * fittedCanvas.scale * 100)}%</span>
-              <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => changeCanvasZoom(1.2)}>＋</button>
-              <button type="button" aria-label="Fit Page" title="Fit page" onClick={resetCanvasView}>Fit Page</button>
-              <button type="button" aria-label="Fit Selection" title="Fit selection (Ctrl+Shift+F)" disabled={!selectedIds.length} onClick={fitSelectionInView}>Fit Selection</button>
-              <button type="button" aria-label="Fit Drawing" title="Fit all objects (Ctrl+Shift+A)" disabled={!objects.length} onClick={fitDrawingInView}>Fit All</button>
+              <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /></button>
+              <button type="button" aria-label="Fit Page" title="Fit page" onClick={resetCanvasView}><ToolIcon name="fit" />Fit Page</button>
+              <button type="button" aria-label="Fit Workspace" title="Fit complete workspace" onClick={fitWorkspaceInView}><ToolIcon name="workspace" />Workspace</button>
+              <button type="button" aria-label="Fit Selection" title="Fit selection (Ctrl+Shift+F)" disabled={!selectedIds.length} onClick={fitSelectionInView}><ToolIcon name="fitSelection" />Fit Selection</button>
+              <button type="button" aria-label="Fit Drawing" title="Fit all objects (Ctrl+Shift+A)" disabled={!objects.length} onClick={fitDrawingInView}><ToolIcon name="view" />Fit All</button>
             </div>
-            <div ref={canvasWrapRef} className="canvas-wrap">
-          <div className="page-ruler-layer" aria-label={`Page rulers in ${sizeUnit}`} style={{ left: "50%", top: "50%", width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, transform: `translate(calc(-50% + ${canvasViewOffset.x}px), calc(-50% + ${canvasViewOffset.y}px)) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }}>
+            <div ref={canvasWrapRef} className="canvas-wrap" onPointerDownCapture={beginCanvasPointer} onPointerDown={beginPasteboardPointer} onPointerMove={updatePasteboardInteraction} onPointerUp={endPasteboardInteraction} onPointerCancel={endPasteboardInteraction} onDragOver={handleWorkspaceDragOver} onDrop={handleWorkspaceDrop} onClick={zoomCanvasClick} onDoubleClick={() => { if (activeTool === "pen" && pathDraft) finishDrawing(false); }}>
+              <div className="workspace-plane" role="group" aria-label="Pasteboard workspace" data-workspace-extent={WORKSPACE_EXTENT} style={{ width: `${workspaceCanvas.width}px`, height: `${workspaceCanvas.height}px`, transform: "translate(-50%, -50%)" }}>
+          <div className="page-ruler-layer" aria-label={`Page rulers in ${sizeUnit}`} style={{ left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }}>
             <div className="page-ruler-horizontal" aria-hidden="true">{pageRulerXTicks.map((tick) => <span key={tick.value} className="page-ruler-tick page-ruler-tick--horizontal" style={{ left: `${tick.position}%` }}><i /><b>{tick.label}</b></span>)}</div>
             <div className="page-ruler-vertical" aria-hidden="true">{pageRulerYTicks.map((tick) => <span key={tick.value} className="page-ruler-tick page-ruler-tick--vertical" style={{ top: `${tick.position}%` }}><i /><b>{tick.label}</b></span>)}</div>
           </div>
-          <div ref={canvasRef} className={`poster-canvas tool-${activeTool}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: background, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center" }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) dragRef.current = null; setSelectionMarquee(null); setShapeDraftState(null); envelopeDragRef.current = null; }} onDoubleClick={() => { if (activeTool === "pen" && pathDraft) finishDrawing(false); }}>
+          <div ref={canvasRef} className={`poster-canvas tool-${activeTool}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: background, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center" }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) dragRef.current = null; setSelectionMarquee(null); setShapeDraftState(null); envelopeDragRef.current = null; }}>
                 <div className="poster-artwork">
                   {activeBackgroundImage && <img className="poster-background-image" src={activeBackgroundImage} alt="" draggable="false" />}
                   {backgroundOverlayEnabled && <div className="poster-background-overlay" style={{ opacity: backgroundOverlayOpacity / 100 }} />}
@@ -5184,6 +5402,7 @@ function deletePage(pageId) {
                     {shapeDraft.tool === "knife" && <line x1={shapeDraft.start.x} y1={shapeDraft.start.y} x2={shapeDraft.point.x} y2={shapeDraft.point.y} stroke="#da4936" strokeWidth="0.45" vectorEffect="non-scaling-stroke" />}
                   </svg>}
                   {selectionMarquee && <div className="selection-marquee" style={{ left: `${Math.min(selectionMarquee.startX, selectionMarquee.x)}%`, top: `${Math.min(selectionMarquee.startY, selectionMarquee.y)}%`, width: `${Math.abs(selectionMarquee.x - selectionMarquee.startX)}%`, height: `${Math.abs(selectionMarquee.y - selectionMarquee.startY)}%` }} />}
+                </div>
                 </div>
               </div>
             </div>
@@ -5323,7 +5542,7 @@ function deletePage(pageId) {
                   return available.map((weight) => <option key={weight} value={weight}>{({ 400: "Regular", 500: "Medium", 600: "SemiBold", 700: "Bold", 800: "ExtraBold", 900: "Black" })[weight]}</option>);
                 })()}</select>
                 <input ref={personalFontInputRef} className="file-input" type="file" accept=".ttf,.otf,font/ttf,font/otf" multiple onChange={importPersonalFont} />
-                <button type="button" className="font-import-button" onClick={() => personalFontInputRef.current?.click()} disabled={fontImportBusy}>{fontImportBusy ? "Processing font…" : "＋ Add My Font"}</button>
+                <button type="button" className="font-import-button" onClick={() => personalFontInputRef.current?.click()} disabled={fontImportBusy}>{fontImportBusy ? "Processing font…" : <><ToolIcon name="add" /> Add My Font</>}</button>
                 <p className="panel-hint">Personal fonts stay in this browser on this device. Clearing browser data removes them.</p>
                 {personalFonts.length > 0 && <div className="personal-font-list"><strong>My Fonts</strong>{personalFonts.map((font) => <div className="personal-font-row" key={font.id}><input aria-label={`Rename ${font.label}`} value={font.label} onChange={(event) => setPersonalFonts((current) => current.map((item) => item.id === font.id ? { ...item, label: event.target.value } : item))} onBlur={(event) => renamePersonalFont(font, event.target.value)} /><button type="button" onClick={() => removePersonalFont(font)} aria-label={`Delete ${font.label}`}>Delete</button>{font.unavailable && <small>Font data unavailable</small>}</div>)}</div>}
                 {fontNotice && <p role="status" className="panel-hint">{fontNotice}</p>}

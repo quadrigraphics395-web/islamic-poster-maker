@@ -1104,6 +1104,18 @@ footer {
   display: none;
 }
 
+.tool-icon {
+  display: block;
+  width: 1.15em;
+  height: 1.15em;
+  flex: 0 0 auto;
+}
+
+.editor-menu > summary > .tool-icon,
+.editor-context-toolbar .context-color > .tool-icon {
+  color: #176b4d;
+}
+
 .editor-menu > summary span {
   color: #176b4d;
   font-size: 15px;
@@ -1295,6 +1307,11 @@ footer {
 
 .editor-topbar .history-actions button > span:first-child {
   font-size: 20px;
+}
+
+.editor-topbar .history-actions button > .tool-icon {
+  width: 17px;
+  height: 17px;
 }
 
 .editor-topbar .history-actions button:disabled {
@@ -1530,6 +1547,32 @@ footer {
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
+  isolation: isolate;
+  touch-action: none;
+  background-color: #747c77;
+  background-image: radial-gradient(#8b928e 0.65px, transparent 0.65px);
+  background-size: 18px 18px;
+  box-shadow: inset 0 0 0 1px rgba(69, 84, 72, 0.12);
+}
+
+.workspace-plane {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  overflow: visible;
+  transform-origin: center center;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.workspace-plane > .poster-canvas {
+  position: absolute;
+  flex: none;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  pointer-events: auto;
 }
 
 .page-ruler-layer {
@@ -1620,7 +1663,8 @@ footer {
   margin: 0;
   overflow: visible;
   border-radius: 2px;
-  box-shadow: 0 12px 35px rgba(25, 42, 32, 0.2);
+  outline: 1px solid rgba(255, 255, 255, 0.88);
+  box-shadow: 0 12px 35px rgba(25, 42, 32, 0.28), 0 0 0 2px rgba(20, 27, 23, 0.2);
   touch-action: none;
 }
 
@@ -1628,7 +1672,7 @@ footer {
   position: absolute;
   z-index: 1;
   inset: 0;
-  overflow: hidden;
+  overflow: visible;
   border-radius: inherit;
   pointer-events: none;
 }
@@ -1695,6 +1739,13 @@ footer {
 
 .canvas-object-content {
   transform-origin: center;
+}
+
+.canvas-object-content--vector {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
 }
 
 .effect-filter-definitions {
@@ -1764,8 +1815,8 @@ footer {
 .resize-handle {
   position: absolute;
   z-index: 3;
-  width: 88px;
-  height: 88px;
+  width: var(--resize-handle-size, 44px);
+  height: var(--resize-handle-size, 44px);
   padding: 0;
   border: 0;
   border-radius: 0;
@@ -1773,7 +1824,7 @@ footer {
   box-shadow: none;
   cursor: nwse-resize;
   touch-action: none;
-  transform: scale(var(--inverse-canvas-zoom, 1));
+  transform: translate(-50%, -50%) scale(var(--inverse-canvas-zoom, 1));
   transform-origin: center;
 }
 
@@ -1817,19 +1868,22 @@ footer {
 }
 
 .resize-handle--top-left,
-.resize-handle--bottom-right {
+.resize-handle--bottom-right,
+.resize-handle--top-center,
+.resize-handle--bottom-center {
   cursor: nwse-resize;
 }
 
 .resize-handle--top-right,
-.resize-handle--bottom-left {
+.resize-handle--bottom-left,
+.resize-handle--left-center,
+.resize-handle--right-center {
   cursor: nesw-resize;
 }
 
 .resize-handle--top-left {
-  top: -44px;
-  left: -44px;
-  clip-path: polygon(0 0, 50% 0, 50% 50%, 0 50%);
+  top: 0;
+  left: 0;
 }
 
 .resize-handle--top-left .resize-handle-visual {
@@ -1839,9 +1893,8 @@ footer {
 }
 
 .resize-handle--top-right {
-  top: -44px;
-  right: -44px;
-  clip-path: polygon(50% 0, 100% 0, 100% 50%, 50% 50%);
+  top: 0;
+  left: 100%;
 }
 
 .resize-handle--top-right .resize-handle-visual {
@@ -1851,9 +1904,8 @@ footer {
 }
 
 .resize-handle--bottom-left {
-  bottom: -44px;
-  left: -44px;
-  clip-path: polygon(0 50%, 50% 50%, 50% 100%, 0 100%);
+  top: 100%;
+  left: 0;
 }
 
 .resize-handle--bottom-left .resize-handle-visual {
@@ -1863,9 +1915,8 @@ footer {
 }
 
 .resize-handle--bottom-right {
-  right: -44px;
-  bottom: -44px;
-  clip-path: polygon(50% 50%, 100% 50%, 100% 100%, 50% 100%);
+  top: 100%;
+  left: 100%;
 }
 
 .resize-handle--bottom-right .resize-handle-visual {
@@ -1873,6 +1924,20 @@ footer {
   left: 50%;
   transform: translate(-50%, -50%);
 }
+
+.resize-handle--top-center { top: 0; left: 50%; }
+.resize-handle--right-center { top: 50%; left: 100%; }
+.resize-handle--bottom-center { top: 100%; left: 50%; }
+.resize-handle--left-center { top: 50%; left: 0; }
+.resize-handle--top-center .resize-handle-visual,
+.resize-handle--right-center .resize-handle-visual,
+.resize-handle--bottom-center .resize-handle-visual,
+.resize-handle--left-center .resize-handle-visual { top: 50%; left: 50%; transform: translate(-50%, -50%); }
+
+.resize-handle--top-left,
+.resize-handle--top-right,
+.resize-handle--bottom-left,
+.resize-handle--bottom-right { z-index: 4; }
 
 .canvas-caption {
   position: relative;
@@ -2544,6 +2609,7 @@ footer {
 
 .poster-canvas.tool-pan { cursor: grab; }
 .poster-canvas.tool-pan:active { cursor: grabbing; }
+.poster-canvas.tool-text { cursor: text; }
 
 .vector-menu-panel {
   min-width: 275px;
@@ -4055,6 +4121,7 @@ body {
   .editor-context-toolbar button:hover { border-color: #b9cbbd; background: #f1f6f1; }
   .editor-command-bar button:disabled { opacity: .42; cursor: default; }
   .editor-command-actions button > span:first-child { color: #1c7653; font-size: 16px; font-weight: 700; }
+  .editor-command-actions > button > .tool-icon { width: 16px; height: 16px; color: #1c7653; }
   .editor-command-actions .page-setup-action { gap: 6px; }
   .page-setup-action small { max-width: 155px; overflow: hidden; color: #748177; font-size: 9px; font-weight: 500; text-overflow: ellipsis; }
   .command-divider { width: 1px; height: 25px; flex: 0 0 1px; margin-inline: 3px; background: #e1e6e1; }
@@ -4107,7 +4174,7 @@ body {
   .toolbox-flyout-anchor > button i { position: absolute; right: 1px; bottom: 2px; color: #78867b; font-size: 9px; font-style: normal; }
   .toolbox-flyout { position: fixed; z-index: 30; width: 176px; display: grid; gap: 3px; padding: 6px; border: 1px solid #dce4dc; border-radius: 9px; background: #fff; box-shadow: 0 8px 26px #1d332533; }
   .advanced-toolbox-flyout { width: 204px; }
-  .editor-toolbox .toolbox-flyout button { width: 100%; min-height: 34px; display: flex; justify-content: flex-start; padding: 0 9px; border: 1px solid transparent; border-radius: 6px; background: #fff; color: #334b3c; font-size: 11px; cursor: pointer; }
+  .editor-toolbox .toolbox-flyout button { width: 100%; min-height: 34px; display: flex; align-items: center; justify-content: flex-start; gap: 8px; padding: 0 9px; border: 1px solid transparent; border-radius: 6px; background: #fff; color: #334b3c; font-size: 11px; cursor: pointer; }
   .editor-toolbox .toolbox-flyout button:hover,
   .editor-toolbox .toolbox-flyout button.is-current { border-color: #b7d1bd; background: #e9f3ea; color: #12613e; }
   .editor-toolbox > button,
@@ -4129,6 +4196,7 @@ body {
   }
   .editor-toolbox > button > span,
   .toolbox-color > span { width: auto; color: inherit; font-size: 19px; font-weight: 600; text-align: center; }
+  .editor-toolbox > button > .tool-icon { width: 18px; height: 18px; }
   .editor-toolbox > button:hover,
   .toolbox-color:hover { border-color: #dce6dd; background: #f4f7f4; }
   .editor-toolbox > button.is-current,

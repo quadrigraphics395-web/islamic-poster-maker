@@ -69,6 +69,39 @@
   background: #eaf0eb;
 }
 
+.export-scope-options {
+  display: grid;
+  gap: 7px;
+  margin: 0 20px 14px;
+  padding: 0;
+  border: 0;
+}
+
+.export-scope-options legend {
+  margin-bottom: 7px;
+  color: #405248;
+  font-size: 12px;
+  font-weight: 750;
+}
+
+.export-scope-options > div {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.export-dialog .export-scope-options button.is-active {
+  border-color: #4a8d70;
+  background: #f2f8f3;
+  color: #176b4d;
+}
+
+.export-scope-options small {
+  color: #738077;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
 .export-quality-options {
   display: flex;
   flex-wrap: wrap;

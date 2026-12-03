@@ -7,10 +7,10 @@ function resize(overrides = {}) {
     corner: "bottom-right",
     anchorX: 100,
     anchorY: 100,
-    startPointerX: 150,
-    startPointerY: 140,
-    pointerX: 200,
-    pointerY: 180,
+    startPointerX: 200,
+    startPointerY: 180,
+    pointerX: 250,
+    pointerY: 220,
     startWidth: 100,
     startHeight: 80,
     propertyWidth: 100,
@@ -30,8 +30,8 @@ function rotatePoint(x, y, degrees) {
 test("free corner resizing changes width and height independently and keeps the opposite corner anchored", () => {
   const result = resize();
 
-  assert.equal(result.width, 200);
-  assert.equal(result.height, 160);
+  assert.equal(result.width, 150);
+  assert.equal(result.height, 120);
   assert.ok(Math.abs(result.centerX - result.width / 2 - 100) < 1e-8);
   assert.equal(result.centerY - result.height / 2, 100);
 });
@@ -46,8 +46,8 @@ test("each corner resize keeps its opposite corner fixed", () => {
   for (const [corner, signs] of Object.entries(corners)) {
     const anchorX = 240;
     const anchorY = 180;
-    const startCorner = rotatePoint(signs.x * 50, signs.y * 40, 28);
-    const movement = rotatePoint(signs.x * 50, signs.y * 40, 28);
+    const startCorner = rotatePoint(signs.x * 100, signs.y * 80, 28);
+    const movement = rotatePoint(signs.x * 100, signs.y * 80, 28);
     const result = resizeObjectFromCorner({
       corner,
       rotation: 28,
@@ -83,10 +83,10 @@ test("rotation keeps the fixed corner anchored while resizing", () => {
     rotation: 90,
     anchorX: 100,
     anchorY: 100,
-    startPointerX: 60,
-    startPointerY: 150,
-    pointerX: 60,
-    pointerY: 200,
+    startPointerX: 20,
+    startPointerY: 200,
+    pointerX: 20,
+    pointerY: 300,
   });
 
   assert.equal(result.width, 200);
@@ -100,4 +100,40 @@ test("dragging through the anchor clamps to a positive minimum size", () => {
 
   assert.equal(result.width, 8);
   assert.equal(result.height, 8);
+});
+
+test("middle edge handles resize only their corresponding dimension and anchor the opposite edge", () => {
+  const horizontal = resize({
+    corner: "right-center",
+    anchorX: 100,
+    anchorY: 100,
+    startPointerX: 200,
+    startPointerY: 100,
+    pointerX: 250,
+    pointerY: 130,
+    startWidth: 100,
+    startHeight: 80,
+  });
+  assert.equal(horizontal.width, 150);
+  assert.equal(horizontal.height, 80);
+  assert.equal(horizontal.centerX - horizontal.width / 2, 100);
+  assert.equal(horizontal.centerY, 100);
+  assert.equal(horizontal.centerX + horizontal.width / 2, 250);
+
+  const vertical = resize({
+    corner: "bottom-center",
+    anchorX: 100,
+    anchorY: 100,
+    startPointerX: 100,
+    startPointerY: 180,
+    pointerX: 130,
+    pointerY: 220,
+    startWidth: 100,
+    startHeight: 80,
+  });
+  assert.equal(vertical.width, 100);
+  assert.equal(vertical.height, 120);
+  assert.equal(vertical.centerX, 100);
+  assert.equal(vertical.centerY - vertical.height / 2, 100);
+  assert.equal(vertical.centerY + vertical.height / 2, 220);
 });

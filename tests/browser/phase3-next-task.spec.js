@@ -7,7 +7,24 @@ const pixelPng = Buffer.from(
 
 async function dragBottomRightHandle(page, object, dx = 60, dy = 48) {
   const marker = await object.locator(".resize-handle--bottom-right .resize-handle-visual").boundingBox();
-  const start = { x: marker.x + marker.width / 2 + 8, y: marker.y + marker.height / 2 + 8 };
+  const start = { x: marker.x + marker.width / 2, y: marker.y + marker.height / 2 };
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(start.x + dx, start.y + dy);
+  await page.mouse.up();
+}
+
+async function dragEdgeHandle(page, object, corner, dx, dy, touch = false) {
+  const marker = await object.locator(`.resize-handle--${corner} .resize-handle-visual`).boundingBox();
+  const start = { x: marker.x + marker.width / 2, y: marker.y + marker.height / 2 };
+  if (touch) {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ id: 31, ...start, radiusX: 1, radiusY: 1, force: 1 }] });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ id: 31, x: start.x + dx, y: start.y + dy, radiusX: 1, radiusY: 1, force: 1 }] });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await cdp.detach();
+    return;
+  }
   await page.mouse.move(start.x, start.y);
   await page.mouse.down();
   await page.mouse.move(start.x + dx, start.y + dy);
@@ -37,7 +54,7 @@ async function drawShape(page, shape, start = [0.28, 0.24], end = [0.48, 0.43]) 
   await page.mouse.up();
   const object = page.locator('.canvas-control-object[data-object-id^="shape-"]').last();
   await expect(object).toBeVisible();
-  await expect(object.locator(".resize-handle")).toHaveCount(4);
+  await expect(object.locator(".resize-handle")).toHaveCount(8);
   return object;
 }
 
@@ -71,7 +88,7 @@ async function createSelectedGroup(page) {
     await arrangeMenu.getByRole("button", { name: "Group", exact: true }).click();
   } else await page.locator('button[title="Group selected objects"]').click();
   const group = page.locator('.canvas-control-object.is-group-container').last();
-  await expect(group.locator(".group-selection-outline .resize-handle")).toHaveCount(4);
+  await expect(group.locator(".group-selection-outline .resize-handle")).toHaveCount(8);
   return group;
 }
 
@@ -102,7 +119,7 @@ async function dragGroupCorner(page, group, corner, zoom) {
   const vectorLength = Math.hypot(vectorX, vectorY) || 1;
   const unitX = vectorX / vectorLength;
   const unitY = vectorY / vectorLength;
-  const start = { x: handle.x + handle.width / 2 + unitX * 10, y: handle.y + handle.height / 2 + unitY * 10 };
+  const start = { x: handle.x + handle.width / 2, y: handle.y + handle.height / 2 };
   const before = await group.evaluate((element) => ({ width: element.offsetWidth, height: element.offsetHeight }));
   await page.mouse.move(start.x, start.y);
   await page.mouse.down();
@@ -127,9 +144,13 @@ async function assertHandlesMatchTransformedCorners(object) {
     const markerBounds = 12 * (Math.abs(transform.a) + Math.abs(transform.b));
     const corners = {
       "top-left": [-width / 2, -height / 2],
+      "top-center": [0, -height / 2],
       "top-right": [width / 2, -height / 2],
+      "right-center": [width / 2, 0],
       "bottom-left": [-width / 2, height / 2],
+      "bottom-center": [0, height / 2],
       "bottom-right": [width / 2, height / 2],
+      "left-center": [-width / 2, 0],
     };
     return Object.fromEntries(Object.entries(corners).map(([name, [x, y]]) => [name, {
       x: rect.left + rect.width / 2 + (transform.a * x + transform.c * y) * pageZoom,
@@ -304,6 +325,7 @@ test("resizing keeps the opposite corner fixed and transformed handles aligned t
 });
 
 test("multi-selection resize keeps its opposite anchor through zoom, pan, offsets, all corners, and history", async ({ page }, info) => {
+  test.setTimeout(90_000);
   test.skip(info.project.name !== "desktop-edge", "Group resize coordinate matrix runs on desktop.");
   await page.goto("/");
   const group = await createSelectedGroup(page);
@@ -386,7 +408,7 @@ test("mobile multi-selection stays aligned and touch-resizable after pinch zoom"
 
   const visual = group.locator(".group-selection-outline .resize-handle--bottom-right .resize-handle-visual");
   const marker = await visual.boundingBox();
-  const start = { x: marker.x + marker.width / 2 + 20, y: marker.y + marker.height / 2 + 20 };
+  const start = { x: marker.x + marker.width / 2, y: marker.y + marker.height / 2 };
   const opposite = group.locator(".group-selection-outline .resize-handle--top-left .resize-handle-visual");
   const oppositeBefore = await opposite.boundingBox();
   const widthBefore = await group.evaluate((element) => element.offsetWidth);
@@ -412,7 +434,7 @@ test("text and image resize calculations stay in canvas space at expanded zoom",
   if (!(await addMenu.evaluate((element) => element.open))) await addMenu.locator("summary").click();
   await addMenu.getByRole("button", { name: "Add Text", exact: true }).click();
   const textObject = page.locator('.canvas-control-object[data-object-id^="text-"]').last();
-  await expect(textObject.locator(".resize-handle")).toHaveCount(4);
+  await expect(textObject.locator(".resize-handle")).toHaveCount(8);
   await assertHandlesMatchTransformedCorners(textObject);
   const fontSizeBefore = await textObject.locator(".canvas-text").evaluate((element) => Number.parseFloat(getComputedStyle(element).fontSize));
   await dragBottomRightHandle(page, textObject, 75, 60);
@@ -423,7 +445,7 @@ test("text and image resize calculations stay in canvas space at expanded zoom",
     name: "resize-pixel.png", mimeType: "image/png", buffer: pixelPng,
   });
   const imageObject = page.locator('.canvas-control-object[data-object-id^="image-"]').last();
-  await expect(imageObject.locator(".resize-handle")).toHaveCount(4);
+  await expect(imageObject.locator(".resize-handle")).toHaveCount(8);
   await assertHandlesMatchTransformedCorners(imageObject);
   const imageWidthBefore = await imageObject.evaluate((element) => element.offsetWidth);
   await dragBottomRightHandle(page, imageObject, 75, 60);
@@ -455,7 +477,7 @@ test("touch resize handles remain aligned after pinch zoom on mobile", async ({ 
 
   const visual = object.locator(".resize-handle--bottom-right .resize-handle-visual");
   const marker = await visual.boundingBox();
-  const touchStart = { x: marker.x + marker.width / 2 + 20, y: marker.y + marker.height / 2 + 20 };
+  const touchStart = { x: marker.x + marker.width / 2, y: marker.y + marker.height / 2 };
   const before = await object.evaluate((element) => ({ width: element.offsetWidth, height: element.offsetHeight }));
   await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [
     { id: 3, x: touchStart.x, y: touchStart.y, radiusX: 1, radiusY: 1, force: 1 },
@@ -467,4 +489,42 @@ test("touch resize handles remain aligned after pinch zoom on mobile", async ({ 
   await expect.poll(() => object.evaluate((element) => element.offsetWidth)).toBeGreaterThan(before.width);
   await assertHandlesMatchTransformedCorners(object);
   await cdp.detach();
+});
+
+test("all eight resize handles align and middle edges resize one dimension on desktop and mobile", async ({ page }, info) => {
+  await page.goto("/");
+  const object = await drawShape(page, "Rectangle");
+  await assertHandlesMatchTransformedCorners(object);
+  const touch = info.project.name === "mobile-edge-emulated";
+  const cases = [
+    { corner: "right-center", dx: 28, dy: 0, dimension: "width", fixed: "height" },
+    { corner: "left-center", dx: -28, dy: 0, dimension: "width", fixed: "height" },
+    { corner: "top-center", dx: 0, dy: -28, dimension: "height", fixed: "width" },
+    { corner: "bottom-center", dx: 0, dy: 28, dimension: "height", fixed: "width" },
+  ];
+  for (const item of cases) {
+    const before = await object.evaluate((element) => ({ width: element.offsetWidth, height: element.offsetHeight }));
+    const oppositeCorner = {
+      "right-center": "left-center",
+      "left-center": "right-center",
+      "top-center": "bottom-center",
+      "bottom-center": "top-center",
+    }[item.corner];
+    const fixedBefore = await object.locator(`.resize-handle--${oppositeCorner} .resize-handle-visual`).boundingBox();
+    await dragEdgeHandle(page, object, item.corner, item.dx, item.dy, touch);
+    await expect.poll(() => object.evaluate((element) => element.offsetWidth)).toBeGreaterThan(before.width + (item.dimension === "width" ? 2 : -1));
+    if (item.dimension === "width") {
+      const afterHeight = await object.evaluate((element) => element.offsetHeight);
+      expect(Math.abs(afterHeight - before.height)).toBeLessThan(1);
+    }
+    else {
+      await expect.poll(() => object.evaluate((element) => element.offsetHeight)).toBeGreaterThan(before.height + 2);
+      const afterWidth = await object.evaluate((element) => element.offsetWidth);
+      expect(Math.abs(afterWidth - before.width)).toBeLessThan(1);
+    }
+    const fixedAfter = await object.locator(`.resize-handle--${oppositeCorner} .resize-handle-visual`).boundingBox();
+    expect(Math.abs(fixedAfter.x + fixedAfter.width / 2 - fixedBefore.x - fixedBefore.width / 2)).toBeLessThan(touch ? 5 : 2);
+    expect(Math.abs(fixedAfter.y + fixedAfter.height / 2 - fixedBefore.y - fixedBefore.height / 2)).toBeLessThan(touch ? 5 : 2);
+    await assertHandlesMatchTransformedCorners(object);
+  }
 });

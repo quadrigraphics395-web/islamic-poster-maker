@@ -35,6 +35,22 @@ test("QPM serialization preserves the full editable document, SVG, groups, and e
   assert.equal(parsed.objects[3].children[0].id, "child");
 });
 
+test("QPM round-trip preserves page-relative objects beyond page bounds without a format change", () => {
+  const project = {
+    ...editableProject,
+    objects: [
+      { id: "pasteboard-text", type: "text", x: -24, y: 132, text: "اردو باہر" },
+      { id: "pasteboard-vector", type: "shape", shape: "custom", x: 146, y: -18, width: 38, height: 26 },
+      { id: "pasteboard-group", type: "group", x: 120, y: 50, children: [{ id: "pasteboard-image", type: "image", x: 110, y: 8, src: "data:image/png;base64,AA==" }] },
+    ],
+    pages: [{ id: 1, name: "Page 1", objects: [] }],
+  };
+  const serialized = serializeProjectFile(project);
+  const parsed = parseProjectFile(serialized);
+  assert.equal(JSON.parse(serialized).formatVersion, 1);
+  assert.deepEqual(parsed, project);
+});
+
 test("previous JSON project files remain readable", () => {
   assert.deepEqual(parseProjectFile(JSON.stringify(editableProject)), editableProject);
 });

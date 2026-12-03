@@ -10,6 +10,7 @@ const backgroundOptions = [
 
 export default function ExportSettings({ initialFormat, onExport, onClose, printResolution }) {
   const [format, setFormat] = useState(initialFormat);
+  const [scope, setScope] = useState("page");
   const [background, setBackground] = useState("poster");
   const [customColor, setCustomColor] = useState("#ffffff");
   const [quality, setQuality] = useState("normal");
@@ -19,6 +20,7 @@ export default function ExportSettings({ initialFormat, onExport, onClose, print
 
   function selectFormat(nextFormat) {
     setFormat(nextFormat);
+    if (nextFormat === "pdf") setScope("page");
     if (["jpg", "pdf"].includes(nextFormat) && background === "transparent") setBackground("white");
   }
 
@@ -32,6 +34,7 @@ export default function ExportSettings({ initialFormat, onExport, onClose, print
         mode: background,
         color: customColor,
         qualityKey: quality,
+        scope,
         onComplete: resolve,
       }, null, reject));
       const actualFormat = exported?.format?.toUpperCase() ?? format.toUpperCase();
@@ -62,6 +65,19 @@ export default function ExportSettings({ initialFormat, onExport, onClose, print
           ))}
         </div>
 
+        <fieldset className="export-scope-options">
+          <legend>Export area</legend>
+          <div role="group" aria-label="Export area">
+            {[
+              ["page", "Main Page"],
+              ["workspace", "Full Workspace"],
+            ].map(([value, label]) => (
+              <button key={value} type="button" aria-pressed={scope === value} className={scope === value ? "is-active" : ""} disabled={busy || (format === "pdf" && value === "workspace")} onClick={() => setScope(value)}>{label}</button>
+            ))}
+          </div>
+          {scope === "workspace" && <small>PNG and JPG workspace exports are bounded to 18 megapixels and 16,384 pixels per side.</small>}
+        </fieldset>
+
         {format === "jpg" && <fieldset className="export-quality-options">
           <legend>JPEG quality</legend>
           {[["low", "Low · 60%"], ["normal", "Normal · 80%"], ["high", "High · 95%"]].map(([value, label]) => (
@@ -83,7 +99,9 @@ export default function ExportSettings({ initialFormat, onExport, onClose, print
         </fieldset>
 
         <p className="export-dialog-note">
-          {format === "pdf"
+          {scope === "workspace"
+            ? "Full Workspace includes the surrounding pasteboard and off-page objects. PDF remains limited to the Main Page."
+            : format === "pdf"
             ? `Creates a one-page PDF at the document’s physical size. Artwork is rasterized at ${printResolution} DPI where browser memory permits, preserving the editor’s Urdu and Arabic shaping.`
             : background === "transparent" && format === "png"
               ? "PNG keeps transparent areas. The poster background and saved project remain unchanged."

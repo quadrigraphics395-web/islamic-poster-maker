@@ -1,8 +1,12 @@
 const cornerSigns = {
   "top-left": { x: -1, y: -1 },
+  "top-center": { x: 0, y: -1 },
   "top-right": { x: 1, y: -1 },
+  "right-center": { x: 1, y: 0 },
   "bottom-left": { x: -1, y: 1 },
+  "bottom-center": { x: 0, y: 1 },
   "bottom-right": { x: 1, y: 1 },
+  "left-center": { x: -1, y: 0 },
 };
 
 function rotatePoint(x, y, radians) {
@@ -38,15 +42,15 @@ export function resizeObjectFromCorner({
 
   const radians = (rotation * Math.PI) / 180;
   const pointerDelta = rotatePoint(pointerX - startPointerX, pointerY - startPointerY, -radians);
-  const localStartX = signs.x * startWidth / 2;
-  const localStartY = signs.y * startHeight / 2;
+  const localStartX = signs.x * startWidth;
+  const localStartY = signs.y * startHeight;
   const localPointerX = localStartX + pointerDelta.x;
   const localPointerY = localStartY + pointerDelta.y;
   const minimumScale = Math.max(minWidth / startWidth, minHeight / startHeight);
   let scaleX;
   let scaleY;
 
-  if (lockAspectRatio) {
+  if (lockAspectRatio && signs.x && signs.y) {
     const startLengthSquared = localStartX ** 2 + localStartY ** 2;
     const projectedScale = (
       localPointerX * localStartX + localPointerY * localStartY
@@ -54,8 +58,8 @@ export function resizeObjectFromCorner({
     scaleX = Math.max(minimumScale, projectedScale);
     scaleY = scaleX;
   } else {
-    scaleX = Math.max(minWidth / startWidth, Math.abs(localPointerX / localStartX));
-    scaleY = Math.max(minHeight / startHeight, Math.abs(localPointerY / localStartY));
+    scaleX = signs.x ? Math.max(minWidth / startWidth, Math.abs(localPointerX / localStartX)) : 1;
+    scaleY = signs.y ? Math.max(minHeight / startHeight, Math.abs(localPointerY / localStartY)) : 1;
   }
 
   const width = startWidth * scaleX;

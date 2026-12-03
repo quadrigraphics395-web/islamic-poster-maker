@@ -161,10 +161,12 @@ test("zoom exceeds 300 percent, wheel zoom stays anchored, and Fit Selection cen
   expect(fittedObject.height).toBeLessThan(fittedWrap.height * 0.9);
   expect(wrapBox).not.toBeNull();
 
-  const zoomPoint = { x: fittedWrap.x + fittedWrap.width * 0.28, y: fittedWrap.y + fittedWrap.height / 2 };
+  const zoomPoint = { x: fittedObject.x + fittedObject.width / 2, y: fittedObject.y + fittedObject.height / 2 };
   const centerBeforeClick = { x: fittedObject.x + fittedObject.width / 2, y: fittedObject.y + fittedObject.height / 2 };
   const scaleBeforeClick = await page.locator(".poster-canvas").evaluate((element) => new DOMMatrix(getComputedStyle(element).transform).a);
   await page.getByRole("button", { name: "Zoom tool" }).click();
+  await expect(page.getByRole("button", { name: "Zoom tool" })).toHaveAttribute("aria-pressed", "true");
+  expect(await page.evaluate(({ x, y }) => Boolean(document.elementFromPoint(x, y)?.closest(".poster-canvas")), zoomPoint)).toBe(true);
   await page.mouse.click(zoomPoint.x, zoomPoint.y);
   await expect.poll(() => page.locator(".poster-canvas").evaluate((element) => new DOMMatrix(getComputedStyle(element).transform).a)).toBeGreaterThan(scaleBeforeClick);
   const afterClickZoom = await rectangle.boundingBox();

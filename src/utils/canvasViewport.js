@@ -1,5 +1,36 @@
 export const MIN_CANVAS_ZOOM = 0.01;
 export const MAX_CANVAS_ZOOM = 64;
+export const WORKSPACE_EXTENT = 5;
+export const WORKSPACE_PAGE_FIT = 0.72;
+
+export function workspaceDimensions(pageWidth, pageHeight, extent = WORKSPACE_EXTENT) {
+  const values = [pageWidth, pageHeight, extent].map(Number);
+  if (values.some((value) => !Number.isFinite(value) || value <= 0)) {
+    return { width: 0, height: 0 };
+  }
+  return { width: values[0] * values[2], height: values[1] * values[2] };
+}
+
+export function fitWorkspacePageToViewport(documentWidth, documentHeight, viewportWidth, viewportHeight, pageFit = WORKSPACE_PAGE_FIT) {
+  const values = [viewportWidth, viewportHeight, pageFit].map(Number);
+  if (values.some((value) => !Number.isFinite(value)) || values[0] <= 0 || values[1] <= 0 || values[2] <= 0 || values[2] > 1) {
+    return { width: 0, height: 0, scale: 0 };
+  }
+  return fitCanvasToViewport(documentWidth, documentHeight, values[0] * values[2], values[1] * values[2]);
+}
+
+export function fitWorkspaceZoom(documentWidth, documentHeight, viewportWidth, viewportHeight, extent = WORKSPACE_EXTENT, visibleFraction = 0.9) {
+  const values = [documentWidth, documentHeight, viewportWidth, viewportHeight, extent, visibleFraction].map(Number);
+  if (values.some((value) => !Number.isFinite(value)) || values.some((value) => value <= 0) || values[5] > 1) return 0;
+  const [pageWidth, pageHeight, viewWidth, viewHeight, workspaceExtent, visible] = values;
+  const fittedPage = fitWorkspacePageToViewport(pageWidth, pageHeight, viewWidth, viewHeight);
+  const workspace = workspaceDimensions(fittedPage.width, fittedPage.height, workspaceExtent);
+  if (!workspace.width || !workspace.height) return 0;
+  return clampCanvasZoom(Math.min(
+    (viewWidth * visible) / workspace.width,
+    (viewHeight * visible) / workspace.height,
+  ));
+}
 
 export function clampCanvasZoom(zoom) {
   const value = Number(zoom);
@@ -7,15 +38,15 @@ export function clampCanvasZoom(zoom) {
   return Math.min(MAX_CANVAS_ZOOM, Math.max(MIN_CANVAS_ZOOM, value));
 }
 
-export function fitBoundsInViewport(bounds, canvasWidth, canvasHeight, viewportWidth, viewportHeight) {
-  const values = [bounds?.x, bounds?.y, bounds?.width, bounds?.height, canvasWidth, canvasHeight, viewportWidth, viewportHeight].map(Number);
+export function fitBoundsInViewport(bounds, canvasWidth, canvasHeight, viewportWidth, viewportHeight, workspaceWidth = canvasWidth, workspaceHeight = canvasHeight) {
+  const values = [bounds?.x, bounds?.y, bounds?.width, bounds?.height, canvasWidth, canvasHeight, viewportWidth, viewportHeight, workspaceWidth, workspaceHeight].map(Number);
   if (values.some((value) => !Number.isFinite(value)) || values.slice(2).some((value) => value <= 0)) return null;
-  const [x, y, width, height, pageWidth, pageHeight, viewWidth, viewHeight] = values;
+  const [x, y, width, height, pageWidth, pageHeight, viewWidth, viewHeight, worldWidth, worldHeight] = values;
   const zoom = clampCanvasZoom(Math.min(viewWidth * 0.82 / width, viewHeight * 0.82 / height));
   const offset = clampCanvasPan({
     x: -(x + width / 2 - pageWidth / 2) * zoom,
     y: -(y + height / 2 - pageHeight / 2) * zoom,
-  }, pageWidth, pageHeight, viewWidth, viewHeight, zoom);
+  }, worldWidth, worldHeight, viewWidth, viewHeight, zoom);
   return { zoom, offset };
 }
 
@@ -79,16 +110,16 @@ export function clampCanvasPanWithMargins(offset, canvasWidth, canvasHeight, vie
   };
 }
 
-export function zoomOffsetAtPoint(offset, currentZoom, nextZoom, pointerX, pointerY, viewportWidth, viewportHeight, canvasWidth, canvasHeight, preserveAnchor = false) {
+export function zoomOffsetAtPoint(offset, currentZoom, nextZoom, pointerX, pointerY, viewportWidth, viewportHeight, canvasWidth, canvasHeight, preserveAnchor = false, workspaceWidth = canvasWidth, workspaceHeight = canvasHeight) {
   const values = [currentZoom, nextZoom, pointerX, pointerY, viewportWidth, viewportHeight].map(Number);
   const clampPan = preserveAnchor ? clampCanvasPanWithMargins : clampCanvasPan;
   if (values.some((value) => !Number.isFinite(value)) || currentZoom <= 0 || nextZoom <= 0) {
-    return clampPan(offset, canvasWidth, canvasHeight, viewportWidth, viewportHeight, nextZoom);
+    return clampPan(offset, workspaceWidth, workspaceHeight, viewportWidth, viewportHeight, nextZoom);
   }
   const [fromZoom, toZoom, x, y, width, height] = values;
   const nextOffset = {
     x: x - width / 2 - ((x - width / 2 - Number(offset?.x || 0)) / fromZoom) * toZoom,
     y: y - height / 2 - ((y - height / 2 - Number(offset?.y || 0)) / fromZoom) * toZoom,
   };
-  return clampPan(nextOffset, canvasWidth, canvasHeight, width, height, toZoom);
+  return clampPan(nextOffset, workspaceWidth, workspaceHeight, width, height, toZoom);
 }

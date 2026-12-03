@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clampCanvasPan, clampCanvasPanWithMargins, clampCanvasZoom, fitBoundsInViewport, fitCanvasToViewport, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM, mobilePropertiesWidth, zoomOffsetAtPoint } from "./canvasViewport.js";
+import { clampCanvasPan, clampCanvasPanWithMargins, clampCanvasZoom, fitBoundsInViewport, fitCanvasToViewport, fitWorkspacePageToViewport, fitWorkspaceZoom, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM, mobilePropertiesWidth, workspaceDimensions, zoomOffsetAtPoint, WORKSPACE_EXTENT } from "./canvasViewport.js";
 
 test("A4 portrait keeps its physical aspect ratio when fitted to a narrow mobile workspace", () => {
   const fitted = fitCanvasToViewport(794, 1123, 220, 320);
@@ -106,4 +106,48 @@ test("Fit Selection centers the selected bounds and limits extreme zoom", () => 
   const tiny = fitBoundsInViewport({ x: 100, y: 120, width: 0.01, height: 0.01 }, 800, 600, 500, 400);
   assert.equal(tiny.zoom, MAX_CANVAS_ZOOM);
   assert.ok(Math.abs(tiny.offset.x) <= (800 * MAX_CANVAS_ZOOM - 500) / 2);
+});
+
+test("the fitted page leaves a pasteboard margin while preserving A4 proportions", () => {
+  const fitted = fitWorkspacePageToViewport(794, 1123, 1000, 700);
+  assert.ok(Math.abs(fitted.width / fitted.height - 794 / 1123) < 1e-12);
+  assert.ok(fitted.width <= 1000 * 0.72);
+  assert.ok(fitted.height <= 700 * 0.72);
+  assert.deepEqual(workspaceDimensions(fitted.width, fitted.height), {
+    width: fitted.width * WORKSPACE_EXTENT,
+    height: fitted.height * WORKSPACE_EXTENT,
+  });
+});
+
+test("Fit Workspace scales the full five-page workspace inside desktop and mobile viewports", () => {
+  for (const [viewWidth, viewHeight] of [[1440, 900], [390, 844]]) {
+    const page = fitWorkspacePageToViewport(794, 1123, viewWidth, viewHeight);
+    const zoom = fitWorkspaceZoom(794, 1123, viewWidth, viewHeight);
+    const workspace = workspaceDimensions(page.width, page.height);
+    assert.ok(workspace.width * zoom <= viewWidth * 0.9 + 1e-9);
+    assert.ok(workspace.height * zoom <= viewHeight * 0.9 + 1e-9);
+    assert.ok(zoom > 0 && zoom < 1);
+  }
+  assert.equal(fitWorkspaceZoom(794, 1123, 0, 844), 0);
+});
+
+test("selection fitting uses the page origin and permits panning across the full workspace", () => {
+  const fit = fitBoundsInViewport(
+    { x: 900, y: -120, width: 80, height: 60 },
+    800, 1000, 500, 400, 4000, 5000,
+  );
+  assert.equal(fit.zoom, 5.125);
+  assert.deepEqual(fit.offset, { x: -2767.5, y: 3023.75 });
+
+  const pageOnly = clampCanvasPan({ x: 300, y: -300 }, 800, 1000, 500, 400, 1);
+  const workspace = clampCanvasPan({ x: 300, y: -300 }, 4000, 5000, 500, 400, 1);
+  assert.deepEqual(pageOnly, { x: 150, y: -300 });
+  assert.deepEqual(workspace, { x: 300, y: -300 });
+});
+
+test("anchored zoom retains a pasteboard point using workspace pan bounds", () => {
+  const offset = zoomOffsetAtPoint(
+    { x: 0, y: 0 }, 1, 2, 400, 300, 800, 600, 800, 1000, true, 4000, 5000,
+  );
+  assert.deepEqual(offset, { x: 0, y: 0 });
 });
