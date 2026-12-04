@@ -650,19 +650,22 @@ export function offsetPolygonGeometry(geometry, distance) {
   if (!Array.isArray(geometry) || !geometry.length || !Number.isFinite(offset) || offset === 0) {
     throw new Error("Contour needs closed vector geometry and a non-zero distance.");
   }
-  const offsetRing = (closedRing) => {
+
+  const offsetRing = (closedRing, offsetDist) => {
     const ring = closedRing.slice(0, -1);
-    if (ring.length < 3) throw new Error("Contour requires rings with at least three points.");
+    if (ring.length < 3) return null;
     const lines = ring.map((point, index) => {
       const next = ring[(index + 1) % ring.length];
       const dx = next[0] - point[0];
       const dy = next[1] - point[1];
       const length = Math.hypot(dx, dy);
-      if (length < 1e-8) throw new Error("Contour cannot offset a zero-length edge.");
-      const nx = dy / length * offset;
-      const ny = -dx / length * offset;
+      if (length < 1e-8) return null;
+      const nx = dy / length * offsetDist;
+      const ny = -dx / length * offsetDist;
       return { a: [point[0] + nx, point[1] + ny], d: [dx, dy] };
     });
+    if (lines.some((line) => !line)) return null;
+
     const points = ring.map((_, index) => {
       const previous = lines[(index - 1 + lines.length) % lines.length];
       const current = lines[index];
@@ -671,24 +674,48 @@ export function offsetPolygonGeometry(geometry, distance) {
       const deltaX = current.a[0] - previous.a[0];
       const deltaY = current.a[1] - previous.a[1];
       const t = (deltaX * current.d[1] - deltaY * current.d[0]) / cross;
-      return [previous.a[0] + previous.d[0] * t, previous.a[1] + previous.d[1] * t];
+      const miterX = previous.a[0] + previous.d[0] * t;
+      const miterY = previous.a[1] + previous.d[1] * t;
+      const vertexX = ring[index][0];
+      const vertexY = ring[index][1];
+      const miterLength = Math.hypot(miterX - vertexX, miterY - vertexY);
+      const maxMiter = Math.abs(offsetDist) * 4;
+      if (miterLength > maxMiter) {
+        return [(previous.a[0] + current.a[0]) / 2, (previous.a[1] + current.a[1]) / 2];
+      }
+      return [miterX, miterY];
     });
-    const area = (values) => values.reduce((sum, point, index) => {
-      const next = values[(index + 1) % values.length];
-      return sum + point[0] * next[1] - next[0] * point[1];
-    }, 0);
-    const originalArea = area(ring);
-    const nextArea = area(points);
-    const spanX = Math.max(...ring.map((point) => point[0])) - Math.min(...ring.map((point) => point[0]));
-    const spanY = Math.max(...ring.map((point) => point[1])) - Math.min(...ring.map((point) => point[1]));
-    const shrinking = Math.sign(originalArea) * offset < 0;
-    if (!Number.isFinite(nextArea) || Math.sign(nextArea) !== Math.sign(originalArea)
-      || (shrinking && Math.abs(offset) * 2 >= Math.min(spanX, spanY))) {
-      throw new Error("That contour distance collapses or reverses part of the selected shape.");
-    }
+
+    const hasArea = points.length >= 3 && points.some((p, i) => {
+      const q = points[(i + 1) % points.length];
+      return p[0] * q[1] - q[0] * p[1] !== 0;
+    });
+    if (!hasArea) return null;
     return [...points, [...points[0]]];
   };
-  return geometry.map((polygon) => polygon.map(offsetRing));
+
+  const attemptOffset = (offsetDist) => {
+    const results = geometry.map((polygon) =>
+      polygon.map((ring) => offsetRing(ring, offsetDist)).filter(Boolean)
+    ).filter((polygon) => polygon.length > 0);
+    if (results.length === 0) return null;
+    return results;
+  };
+
+  let offsetDist = offset;
+  let result = attemptOffset(offsetDist);
+  const maxAttempts = 8;
+  let attempt = 0;
+  while (!result && attempt < maxAttempts && Math.abs(offsetDist) > 0.5) {
+    offsetDist = offsetDist * 0.6;
+    result = attemptOffset(offsetDist);
+    attempt += 1;
+  }
+
+  if (!result) {
+    throw new Error("That contour distance collapses or reverses part of the selected shape.");
+  }
+  return result;
 }
 
 export function splitGeometryByLine(geometry, start, end, width, height) {

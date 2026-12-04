@@ -5,10 +5,10 @@ const escapeXml = (value) => String(value ?? "").replace(/[&<>"']/g, (character)
 }[character]));
 
 export function exportCustomVectorsSvg(objects, { width = 100, height = 100 } = {}) {
-  const vectors = objects.filter((object) => object?.type === "shape" && object.shape === "custom" && object.paths?.length);
+  const vectors = objects.filter((object) => object?.type === "shape" && object.shape === "custom" && (object.paths?.length || object.svgPathData));
   const content = vectors.map((object) => {
     const transform = `translate(${object.x ?? 50} ${object.y ?? 50}) rotate(${object.rotation ?? 0}) scale(${(object.width ?? 38) / 100} ${(object.height ?? 38) / 100}) translate(-50 -50)`;
-    const data = pathToSvg(object.paths);
+    const data = object.svgPathData ? escapeXml(object.svgPathData) : pathToSvg(object.paths);
     const fillOpacity = Math.max(0, Math.min(100, Number(object.fillOpacity ?? 100))) / 100;
     const strokeOpacity = Math.max(0, Math.min(100, Number(object.strokeOpacity ?? 100))) / 100;
     const strokeLineJoin = object.strokeLineJoin === "sharp" ? "miter" : object.strokeLineJoin ?? "round";

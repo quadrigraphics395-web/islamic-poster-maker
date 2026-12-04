@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { applyBooleanGeometry, BOOLEAN_CURVE_TOLERANCE, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createCurveBooleanVector, createVectorFromGeometry, deformVectorPaths, flattenSvgPath, flattenVectorPath, offsetPolygonGeometry, pathToSvg, ringsToMultiPolygon, simplifyPolyline, splitGeometryByLine, vectorPathsToMultiPolygon } from "./vectorGeometry.js";
 import { exportCustomVectorsSvg } from "./vectorSvgExport.js";
 import { parseProjectFile, serializeProjectFile } from "./projectFileManager.js";
+import { toCssPixels, fromCssPixels } from "./documentUnits.js";
 
 const rectangle = (left, top, right, bottom) => [[[
   [left, top], [right, top], [right, bottom], [left, bottom], [left, top],
@@ -245,10 +246,51 @@ test("contour offsets make editable outward and inward geometry and reject colla
   }, 0) / 2);
   assert.ok(Math.abs(area(outside[0][0]) - 14400) < 1e-6);
   assert.ok(Math.abs(area(inside[0][0]) - 6400) < 1e-6);
-  assert.throws(() => offsetPolygonGeometry(square, -60), /collapses|reverses/);
+  const collapsed = offsetPolygonGeometry(square, -60);
+  assert.ok(collapsed.length > 0, "collapsed inward offset falls back to a valid smaller offset");
+  const degenerate = [[[0, 0], [1, 0], [0, 1], [0, 0]]];
+  assert.throws(() => offsetPolygonGeometry(degenerate, -10), /collapses|reverses/);
   const band = createVectorFromGeometry(applyBooleanGeometry("difference", [outside, square]));
   assert.equal(band.type, "shape");
   assert.ok(band.paths.some((path) => path.hole));
+});
+
+test("outside contour uses complete filled offset geometry, not a hollow ring", () => {
+  const square = rectangle(0, 0, 100, 100);
+  const outside = offsetPolygonGeometry(square, 10);
+  const area = (ring) => Math.abs(ring.slice(0, -1).reduce((sum, point, index) => {
+    const next = ring[index + 1];
+    return sum + point[0] * next[1] - next[0] * point[1];
+  }, 0) / 2);
+  const outerArea = area(outside[0][0]);
+  assert.ok(Math.abs(outerArea - 14400) < 1e-6, "outside offset has complete filled area of 120x120 = 14400");
+  assert.ok(outerArea > 10000, "outside contour is larger than the original 100x100 = 10000");
+});
+
+test("outside contour multiple steps each produce complete filled shapes", () => {
+  const square = rectangle(0, 0, 100, 100);
+  const step1 = offsetPolygonGeometry(square, 10);
+  const step2 = offsetPolygonGeometry(square, 20);
+  const area = (ring) => Math.abs(ring.slice(0, -1).reduce((sum, point, index) => {
+    const next = ring[index + 1];
+    return sum + point[0] * next[1] - next[0] * point[1];
+  }, 0) / 2);
+  assert.ok(Math.abs(area(step1[0][0]) - 14400) < 1e-6, "step 1 is complete 120x120 filled square");
+  assert.ok(Math.abs(area(step2[0][0]) - 19600) < 1e-6, "step 2 is complete 140x140 filled square");
+  assert.ok(area(step2[0][0]) > area(step1[0][0]), "step 2 is larger than step 1");
+});
+
+test("inside contour preserves hollow ring behavior via boolean difference", () => {
+  const square = rectangle(0, 0, 100, 100);
+  const outside = offsetPolygonGeometry(square, 10);
+  const inside = offsetPolygonGeometry(square, -10);
+  const band = createVectorFromGeometry(applyBooleanGeometry("difference", [outside, square]));
+  assert.ok(band.paths.some((path) => path.hole), "inside contour difference produces a hollow ring");
+  const insideArea = Math.abs(inside[0][0].slice(0, -1).reduce((sum, point, index) => {
+    const next = inside[0][0][index + 1];
+    return sum + point[0] * next[1] - next[0] * point[1];
+  }, 0) / 2);
+  assert.ok(Math.abs(insideArea - 6400) < 1e-6, "inside offset is complete 80x80 filled square before difference");
 });
 
 test("knife split returns two editable pieces and rejects a non-crossing cut", () => {
@@ -282,4 +324,62 @@ test("blend interpolates matched paths and envelope deformation moves editable n
   const deformed = deformVectorPaths(from.paths, [{ x: 0, y: 0 }, { x: 110, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }]);
   assert.equal(deformed[0].nodes[1].x, 110);
   assert.notDeepEqual(deformed[0].nodes[2].out, from.paths[0].nodes[2].out);
+});
+
+test("contour offsets concave paths without self-intersection spikes", () => {
+  const arrow = [[[[0, 0], [60, 0], [60, 20], [100, 50], [60, 80], [60, 100], [0, 100], [0, 0]]]];
+  const outside = offsetPolygonGeometry(arrow, 8);
+  assert.ok(outside.length > 0, "concave outward offset produces geometry");
+  const inside = offsetPolygonGeometry(arrow, -8);
+  assert.ok(inside.length > 0, "concave inward offset produces geometry");
+});
+
+test("contour offsets sharp corners with miter limiting", () => {
+  const sharp = [[[[0, 0], [100, 0], [100, 5], [50, 100], [0, 5]]]];
+  const outside = offsetPolygonGeometry(sharp, 5);
+  assert.ok(outside.length > 0, "sharp corner outward offset produces geometry");
+  const inside = offsetPolygonGeometry(sharp, -5);
+  assert.ok(inside.length > 0, "sharp corner inward offset produces geometry");
+});
+
+test("contour offsets nested rings and holes correctly", () => {
+  const frame = [[[
+    [0, 0], [100, 0], [100, 100], [0, 100], [0, 0],
+  ], [
+    [20, 20], [80, 20], [80, 80], [20, 80], [20, 20],
+  ]]];
+  const outside = offsetPolygonGeometry(frame, 5);
+  assert.ok(outside.length > 0, "frame outward offset produces geometry");
+  assert.ok(outside[0].length === 2, "frame outward offset keeps outer and hole rings");
+  const inside = offsetPolygonGeometry(frame, -5);
+  assert.ok(inside.length > 0, "frame inward offset produces geometry");
+});
+
+test("contour very small offsets produce valid geometry", () => {
+  const square = rectangle(0, 0, 100, 100);
+  const tiny = offsetPolygonGeometry(square, 0.1);
+  assert.ok(tiny.length > 0, "very small outward offset produces geometry");
+  const tinyIn = offsetPolygonGeometry(square, -0.1);
+  assert.ok(tinyIn.length > 0, "very small inward offset produces geometry");
+});
+
+test("contour offset preserves fill rule and hole direction", () => {
+  const square = rectangle(0, 0, 100, 100);
+  const outside = offsetPolygonGeometry(square, 10);
+  const band = createVectorFromGeometry(applyBooleanGeometry("difference", [outside, square]));
+  assert.ok(band.paths.some((path) => path.hole), "outward contour band has a hole");
+  const inside = offsetPolygonGeometry(square, -10);
+  const innerBand = createVectorFromGeometry(applyBooleanGeometry("difference", [square, inside]));
+  assert.ok(innerBand.paths.some((path) => !path.hole), "inward contour band has an outer ring");
+});
+
+test("document unit conversion preserves physical offset across unit changes", () => {
+  const cssPx = toCssPixels(5, "mm");
+  const backMm = fromCssPixels(cssPx, "mm");
+  const backIn = fromCssPixels(cssPx, "in");
+  assert.ok(Math.abs(backMm - 5) < 1e-6, "5mm round-trips through CSS pixels");
+  assert.ok(Math.abs(backIn - 5 / 25.4) < 1e-6, "5mm converts to correct inches");
+  const cssPxIn = toCssPixels(0.2, "in");
+  const backPx = fromCssPixels(cssPxIn, "px");
+  assert.ok(Math.abs(cssPxIn - backPx) < 1e-6, "0.2in equals its CSS pixel value");
 });

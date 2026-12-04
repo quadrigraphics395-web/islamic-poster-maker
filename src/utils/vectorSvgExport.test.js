@@ -72,3 +72,23 @@ test("project file save and reopen preserves editable path nodes and handles", (
   const reopened = parseProjectFile(serializeProjectFile(project));
   assert.deepEqual(reopened.objects[0].paths, project.objects[0].paths);
 });
+
+test("SVG export includes contour objects that carry svgPathData instead of paths", () => {
+  const svg = exportCustomVectorsSvg([{
+    id: "contour-1",
+    type: "shape",
+    shape: "custom",
+    x: 50,
+    y: 50,
+    width: 40,
+    height: 40,
+    color: "#d5ad62",
+    svgPathData: "M 10 10 L 90 10 L 90 90 L 10 90 Z",
+    contourSourceId: "source-1",
+    contourStep: 1,
+    contourDistance: 5,
+    contourDirection: "outward",
+  }]);
+  assert.match(svg, /<path data-object-id="contour-1"/);
+  assert.match(svg, /M 10 10 L 90 10 L 90 90 L 10 90 Z/);
+});
