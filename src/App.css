@@ -4242,14 +4242,24 @@ body {
     position: relative;
     z-index: 8;
     min-width: 0;
-    min-height: 52px;
-    flex: 0 0 52px;
+    min-height: 42px;
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 5px clamp(10px, 1.4vw, 20px);
+    gap: 4px;
+    padding: 4px clamp(10px, 1.4vw, 20px);
     border-bottom: 1px solid #dfe5df;
     background: #fdfefd;
+  }
+
+  .editor-property-bar {
+    position: relative;
+    z-index: 7;
+    min-width: 0;
+    flex: 0 0 auto;
+    padding: 4px clamp(10px, 1.4vw, 20px);
+    border-bottom: 1px solid #dfe5df;
+    background: #f7f9f7;
   }
 
   .editor-command-actions,
@@ -4261,14 +4271,12 @@ body {
     white-space: nowrap;
   }
 
-  .editor-command-actions { flex: 0 0 auto; }
+  .editor-command-actions { flex: 1 1 auto; flex-wrap: wrap; }
   .editor-context-toolbar {
-    flex: 1 1 auto;
-    min-height: 38px;
-    overflow-x: auto;
-    scrollbar-width: thin;
-    padding-left: 8px;
-    border-left: 1px solid #e1e6e1;
+    width: 100%;
+    min-height: 34px;
+    flex-wrap: wrap;
+    overflow: visible;
   }
 
   .editor-command-bar button,
@@ -4289,10 +4297,13 @@ body {
     font-size: 11px;
   }
 
-  .editor-command-bar button { cursor: pointer; }
+  .editor-command-bar button,
+  .editor-property-bar button { cursor: pointer; }
   .editor-command-bar button:hover,
+  .editor-property-bar button:hover,
   .editor-context-toolbar button:hover { border-color: #b9cbbd; background: #f1f6f1; }
-  .editor-command-bar button:disabled { opacity: .42; cursor: default; }
+  .editor-command-bar button:disabled,
+  .editor-property-bar button:disabled { opacity: .42; cursor: default; }
   .editor-command-actions button > span:first-child { color: #1c7653; font-size: 16px; font-weight: 700; }
   .editor-command-actions > button > .tool-icon { width: 16px; height: 16px; color: #1c7653; }
   .editor-command-actions .page-setup-action { gap: 6px; }
@@ -4401,12 +4412,13 @@ body {
   .history-action-label { display: none; }
   .editor-workspace { grid-template-columns: 48px minmax(0, 1fr) 230px; }
   .editor-workspace.is-properties-collapsed { grid-template-columns: 48px minmax(0, 1fr) 0; }
-  .editor-command-bar { gap: 5px; padding-inline: 7px; }
+  .editor-command-bar { gap: 3px; padding-inline: 7px; }
+  .editor-property-bar { padding-inline: 7px; }
   .editor-command-actions { gap: 2px; }
   .editor-command-bar button { padding-inline: 5px; }
   .command-label { display: none; }
   .page-setup-action small { display: none; }
-  .editor-context-toolbar { gap: 3px; padding-left: 5px; }
+  .editor-context-toolbar { gap: 3px; }
   .editor-context-toolbar input[type="number"] { width: 42px; }
   .editor-context-toolbar select { max-width: 110px; }
   .editor-stage { padding: 10px; }
@@ -4425,6 +4437,7 @@ body {
 
 @media (max-width: 600px) {
   .editor-command-bar,
+  .editor-property-bar,
   .editor-toolbox,
   .editor-menu-desktop-only { display: none !important; }
   .editor-menu-panel .mobile-only-action { display: flex; }

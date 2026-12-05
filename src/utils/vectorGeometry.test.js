@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyBooleanGeometry, BOOLEAN_CURVE_TOLERANCE, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createCurveBooleanVector, createVectorFromGeometry, deformVectorPaths, flattenSvgPath, flattenVectorPath, offsetPolygonGeometry, pathToSvg, ringsToMultiPolygon, simplifyPolyline, splitGeometryByLine, vectorPathsToMultiPolygon } from "./vectorGeometry.js";
+import { applyBooleanGeometry, applyEqualBlendGaps, BOOLEAN_CURVE_TOLERANCE, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createCurveBooleanVector, createVectorFromGeometry, deformVectorPaths, flattenSvgPath, flattenVectorPath, offsetPolygonGeometry, pathToSvg, ringsToMultiPolygon, simplifyPolyline, splitGeometryByLine, vectorPathsToMultiPolygon } from "./vectorGeometry.js";
 import { exportCustomVectorsSvg } from "./vectorSvgExport.js";
 import { parseProjectFile, serializeProjectFile } from "./projectFileManager.js";
 import { toCssPixels, fromCssPixels } from "./documentUnits.js";
@@ -324,6 +324,63 @@ test("blend interpolates matched paths and envelope deformation moves editable n
   const deformed = deformVectorPaths(from.paths, [{ x: 0, y: 0 }, { x: 110, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }]);
   assert.equal(deformed[0].nodes[1].x, 110);
   assert.notDeepEqual(deformed[0].nodes[2].out, from.paths[0].nodes[2].out);
+});
+
+test("blend acceleration, hue routes, and node mapping are deterministic", () => {
+  const from = { x: 0, y: 0, width: 20, height: 20, color: "#ff0000", strokeColor: "#ff0000", paths: [{ closed: true, nodes: [
+    { x: 0, y: 0 }, { x: 50, y: 0 }, { x: 100, y: 0 },
+  ] }] };
+  const to = { ...from, x: 100, color: "#0000ff", strokeColor: "#0000ff", paths: [{ closed: true, nodes: [
+    { x: 0, y: 100 }, { x: 50, y: 100 }, { x: 100, y: 100 },
+  ] }] };
+  const neutral = createBlendVectors(from, to, 2);
+  const accelerated = createBlendVectors(from, to, 2, { objectAcceleration: 50, colorAcceleration: -50 });
+  assert.ok(Math.abs(neutral[0].x - 100 / 3) < 1e-9);
+  assert.notEqual(accelerated[0].x, neutral[0].x);
+  assert.ok(Math.abs(accelerated[0].paths[0].nodes[0].y - 100 / (1 + Math.sqrt(2))) < 1e-9);
+  const clockwise = createBlendVectors(from, to, 2, { colorProgression: "clockwise" });
+  const counterclockwise = createBlendVectors(from, to, 2, { colorProgression: "counterclockwise" });
+  assert.notEqual(clockwise[0].color, counterclockwise[0].color);
+  assert.equal(createBlendVectors(from, to, 1, { nodeOffset: 1 })[0].paths[0].nodes[0].y, 50);
+});
+
+test("equal visual gap blend spacing accounts for changing sizes and endpoint positions", () => {
+  const from = { x: 5, y: 40, width: 12, height: 12, rotation: 0 };
+  const to = { x: 78, y: 40, width: 22, height: 22, rotation: 0 };
+  const blends = [
+    { x: 20, y: 40, width: 14, height: 14, rotation: 0 },
+    { x: 40, y: 40, width: 17, height: 17, rotation: 0 },
+    { x: 60, y: 40, width: 19, height: 19, rotation: 0 },
+  ];
+  const placed = applyEqualBlendGaps(blends, from, to, { width: 300, height: 200 });
+  const sequence = [from, ...placed, to];
+  const centers = sequence.map((object) => ({
+    x: object.x * 3,
+    y: object.y * 2,
+  }));
+  const gaps = sequence.slice(0, -1).map((object, index) => {
+    const next = sequence[index + 1];
+    const delta = { x: centers[index + 1].x - centers[index].x, y: centers[index + 1].y - centers[index].y };
+    const length = Math.hypot(delta.x, delta.y);
+    const ux = delta.x / length;
+    const uy = delta.y / length;
+    const angleA = (object.rotation || 0) * Math.PI / 180;
+    const angleB = (next.rotation || 0) * Math.PI / 180;
+    const extent = (item, angle) => Math.abs(Math.cos(angle) * ux + Math.sin(angle) * uy) * item.width * 3
+      + Math.abs(-Math.sin(angle) * ux + Math.cos(angle) * uy) * item.height * 2;
+    return length - extent(object, angleA) / 2 - extent(next, angleB) / 2;
+  });
+  assert.ok(gaps.every((gap) => gap >= 0));
+  assert.ok(Math.max(...gaps) - Math.min(...gaps) < 1e-9);
+  assert.ok(new Set(placed.map((object) => object.x)).size > 1);
+});
+
+test("equal visual gap spacing rejects endpoints that cannot contain the requested objects", () => {
+  assert.throws(() => applyEqualBlendGaps(
+    [{ x: 45, y: 45, width: 30, height: 30 }],
+    { x: 0, y: 45, width: 30, height: 30 },
+    { x: 50, y: 45, width: 30, height: 30 },
+  ), /cannot fit/);
 });
 
 test("contour offsets concave paths without self-intersection spikes", () => {

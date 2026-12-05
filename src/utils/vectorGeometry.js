@@ -601,7 +601,43 @@ export function deformVectorPaths(paths, envelope) {
   }));
 }
 
-export function createBlendVectors(from, to, steps) {
+function accelerationProgress(t, acceleration = 0) {
+  const value = Math.max(-100, Math.min(100, Number(acceleration) || 0));
+  if (!value) return t;
+  const exponent = 2 ** (-value / 50);
+  return (t ** exponent) / ((t ** exponent) + ((1 - t) ** exponent));
+}
+
+function interpolateBlendColor(from, to, t, progression = "direct") {
+  if (progression === "direct") return interpolateHexColor(from, to, t);
+  const hexToHsl = (hex) => {
+    const value = String(hex).replace("#", "");
+    const rgb = [0, 2, 4].map((index) => parseInt(value.slice(index, index + 2), 16) / 255);
+    const max = Math.max(...rgb); const min = Math.min(...rgb); const delta = max - min;
+    let h = 0; const l = (max + min) / 2; let s = 0;
+    if (delta) {
+      s = delta / (1 - Math.abs(2 * l - 1));
+      if (max === rgb[0]) h = ((rgb[1] - rgb[2]) / delta) % 6;
+      else if (max === rgb[1]) h = (rgb[2] - rgb[0]) / delta + 2;
+      else h = (rgb[0] - rgb[1]) / delta + 4;
+      h = (h * 60 + 360) % 360;
+    }
+    return [h, s, l];
+  };
+  const hslToHex = (h, s, l) => {
+    const c = (1 - Math.abs(2 * l - 1)) * s; const x = c * (1 - Math.abs((h / 60) % 2 - 1)); const m = l - c / 2;
+    const rgb = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x] : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x];
+    return `#${rgb.map((part) => Math.round((part + m) * 255).toString(16).padStart(2, "0")).join("")}`;
+  };
+  const [fromHue, fromSat, fromLight] = hexToHsl(from);
+  const [toHue, toSat, toLight] = hexToHsl(to);
+  let hueDelta = ((toHue - fromHue + 540) % 360) - 180;
+  if (progression === "clockwise") hueDelta = (toHue - fromHue + 360) % 360;
+  if (progression === "counterclockwise") hueDelta = -((fromHue - toHue + 360) % 360);
+  return hslToHex((fromHue + hueDelta * t + 360) % 360, fromSat + (toSat - fromSat) * t, fromLight + (toLight - fromLight) * t);
+}
+
+export function createBlendVectors(from, to, steps, options = {}) {
   const count = Math.round(Number(steps));
   if (!Number.isInteger(count) || count < 1 || count > 64) throw new Error("Blend steps must be between 1 and 64.");
   if (!from?.paths?.length || !to?.paths?.length || from.paths.length !== to.paths.length) {
@@ -612,8 +648,13 @@ export function createBlendVectors(from, to, steps) {
   }
   const topologyMatches = from.paths.every((path, index) => path.closed === to.paths[index].closed && path.nodes.length === to.paths[index].nodes.length);
   if (!topologyMatches) throw new Error("Blend sources need matching node counts and open/closed contours.");
+  if (Number(options.nodeOffset) !== 0 && from.paths.some((path) => !path.closed)) {
+    throw new Error("Node mapping by offset is only available for closed contours. Reset the node map to 0 for open paths.");
+  }
   return Array.from({ length: count }, (_, index) => {
-    const t = (index + 1) / (count + 1);
+    const rawT = (index + 1) / (count + 1);
+    const t = accelerationProgress(rawT, options.objectAcceleration);
+    const colorT = accelerationProgress(rawT, options.colorAcceleration);
     const mix = (a, b) => a + (b - a) * t;
     return {
       ...from,
@@ -622,8 +663,8 @@ export function createBlendVectors(from, to, steps) {
       width: mix(from.width, to.width),
       height: mix(from.height, to.height),
       rotation: (from.rotation ?? 0) + ((((to.rotation ?? 0) - (from.rotation ?? 0) + 540) % 360) - 180) * t,
-      color: interpolateHexColor(from.color ?? "#d5ad62", to.color ?? from.color ?? "#d5ad62", t),
-      strokeColor: interpolateHexColor(from.strokeColor ?? from.color ?? "#17352c", to.strokeColor ?? to.color ?? "#17352c", t),
+      color: interpolateBlendColor(from.color ?? "#d5ad62", to.color ?? from.color ?? "#d5ad62", colorT, options.colorProgression),
+      strokeColor: interpolateBlendColor(from.strokeColor ?? from.color ?? "#17352c", to.strokeColor ?? to.color ?? "#17352c", colorT, options.colorProgression),
       strokeWidth: mix(from.strokeWidth ?? 1, to.strokeWidth ?? 1),
       fillOpacity: mix(from.fillOpacity ?? 100, to.fillOpacity ?? 100),
       strokeOpacity: mix(from.strokeOpacity ?? 100, to.strokeOpacity ?? 100),
@@ -631,7 +672,9 @@ export function createBlendVectors(from, to, steps) {
       paths: from.paths.map((path, pathIndex) => ({
         ...path,
         nodes: path.nodes.map((node, nodeIndex) => {
-          const other = to.paths[pathIndex].nodes[nodeIndex];
+          const nodes = to.paths[pathIndex].nodes;
+          const offset = Number.isInteger(options.nodeOffset) ? options.nodeOffset : 0;
+          const other = nodes[((nodeIndex + offset) % nodes.length + nodes.length) % nodes.length];
           return {
             ...node,
             x: mix(node.x, other.x),
@@ -642,6 +685,46 @@ export function createBlendVectors(from, to, steps) {
         }),
       })),
     };
+  });
+}
+
+// Repositions a straight-line blend so every neighbouring pair has the same
+// projected edge gap along the line joining the endpoint centres. Width and
+// height are converted to document pixels before accounting for rotation.
+export function applyEqualBlendGaps(blends, from, to, pageSize = {}) {
+  if (!Array.isArray(blends) || !blends.length) return [];
+  const scaleX = Number(pageSize.width) > 0 ? Number(pageSize.width) / 100 : 1;
+  const scaleY = Number(pageSize.height) > 0 ? Number(pageSize.height) / 100 : 1;
+  const sourceCenter = { x: from.x * scaleX, y: from.y * scaleY };
+  const targetCenter = { x: to.x * scaleX, y: to.y * scaleY };
+  const dx = targetCenter.x - sourceCenter.x;
+  const dy = targetCenter.y - sourceCenter.y;
+  const distance = Math.hypot(dx, dy);
+  if (distance < 1e-9) throw new Error("Equal visual gaps need separated blend endpoints.");
+  const ux = dx / distance;
+  const uy = dy / distance;
+  const projectedWidth = (object) => {
+    const angle = (Number(object.rotation) || 0) * Math.PI / 180;
+    const width = Math.abs(Number(object.width) || 0) * scaleX;
+    const height = Math.abs(Number(object.height) || 0) * scaleY;
+    return Math.abs(Math.cos(angle) * ux + Math.sin(angle) * uy) * width
+      + Math.abs(-Math.sin(angle) * ux + Math.cos(angle) * uy) * height;
+  };
+  const all = [from, ...blends, to];
+  const widths = all.map(projectedWidth);
+  const gap = (distance - widths.reduce((sum, width) => sum + width, 0) / 2
+    - widths.slice(1, -1).reduce((sum, width) => sum + width / 2, 0)) / (all.length - 1);
+  if (gap < -1e-7) throw new Error("Equal visual gaps cannot fit these objects between the blend endpoints.");
+  const safeGap = Math.max(0, gap);
+  let centerDistance = widths[0] / 2 + safeGap + widths[1] / 2;
+  return blends.map((object, index) => {
+    const next = { ...object };
+    const centerX = sourceCenter.x + ux * centerDistance;
+    const centerY = sourceCenter.y + uy * centerDistance;
+    next.x = centerX / scaleX;
+    next.y = centerY / scaleY;
+    centerDistance += widths[index + 1] / 2 + safeGap + widths[index + 2] / 2;
+    return next;
   });
 }
 

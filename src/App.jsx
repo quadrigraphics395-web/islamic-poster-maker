@@ -14,7 +14,7 @@ import { resizeObjectFromCorner } from "./utils/objectGeometry.js";
 import { clientPointToCanvas, clientPointToPagePercent } from "./utils/canvasCoordinates.js";
 import { createProjectRecord, readProjects, writeProjects } from "./utils/projectStorage.js";
 import { createTemplateRecord, deleteTemplate, readTemplates, writeTemplate } from "./utils/templateStorage.js";
-import { applyBooleanGeometry, BOOLEAN_CURVE_TOLERANCE, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createCurveBooleanVector, createVectorFromGeometry, deformVectorPaths, ellipseVectorPath, flattenSvgPath, flattenVectorPath, offsetPolygonGeometry, pathToSvg, regularPolygonPoints, ringsToMultiPolygon, simplifyPolyline, splitGeometryByLine, vectorPathsToMultiPolygon } from "./utils/vectorGeometry.js";
+import { applyBooleanGeometry, applyEqualBlendGaps, BOOLEAN_CURVE_TOLERANCE, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createCurveBooleanVector, createVectorFromGeometry, deformVectorPaths, ellipseVectorPath, flattenSvgPath, flattenVectorPath, offsetPolygonGeometry, pathToSvg, regularPolygonPoints, ringsToMultiPolygon, simplifyPolyline, splitGeometryByLine, vectorPathsToMultiPolygon } from "./utils/vectorGeometry.js";
 import { exportCustomVectorsSvg } from "./utils/vectorSvgExport.js";
 import { defaultTransparencyStops, imageMaskSvg, normalizeTransparencyMask, transparencyCss } from "./utils/transparency.js";
 import { builtInFonts } from "./fontLibrary.js";
@@ -22,7 +22,7 @@ import { deletePersonalFont, listPersonalFonts, preparePersonalFont, savePersona
 import { removeObjectsById, transformEffectOffset } from "./utils/objectOperations.js";
 import { adminSignIn, adminSignOut, checkAdminSession, cleanupOnlineAssets, deleteOnlineTemplate, getOnlineTemplate, listOnlineTemplates, onlineTemplatesConfigured, saveOnlineTemplate, updateOnlineTemplate } from "./utils/onlineTemplates.js";
 import { cropRectToSource, getCroppedImageAspectRatio, normalizeCropRect } from "./utils/imageCrop.js";
-import { CSS_PIXELS_PER_INCH, DEFAULT_PRINT_DPI, formatUnitValue, getExportBackgroundMode, getJpegQuality, getPrintExportDimensions, getPresetPhysicalSize, readProjectDocumentMeta, toCssPixels } from "./utils/documentUnits.js";
+import { CSS_PIXELS_PER_INCH, DEFAULT_PRINT_DPI, formatUnitValue, getExportBackgroundMode, getJpegQuality, getPrintExportDimensions, getPresetPhysicalSize, readProjectDocumentMeta, toCssPixels, fromCssPixels } from "./utils/documentUnits.js";
 import { getWorkspaceExportDimensions } from "./utils/workspaceExport.js";
 import { createSinglePageJpegPdf } from "./utils/pdfExport.js";
 import { restoreObjectSnapshot, serializeObjectSnapshot } from "./utils/objectHistory.js";
@@ -732,8 +732,28 @@ const personalFontInputRef = useRef(null);
   const [contourSteps, setContourSteps] = useState(1);
   const [contourDirection, setContourDirection] = useState("outward");
   const contourSettingsRef = useRef({ distance: contourDistance, steps: contourSteps, direction: contourDirection });
+  const contourDistanceDisplay = fromCssPixels(contourDistance, sizeUnit);
   const [blendSteps, setBlendSteps] = useState(4);
   const blendStepsRef = useRef(blendSteps);
+  const [blendSpacingMode, setBlendSpacingMode] = useState("steps");
+  const [blendDistance, setBlendDistance] = useState(0);
+  const [blendRotation, setBlendRotation] = useState(0);
+  const [blendOrientation, setBlendOrientation] = useState("fixed");
+  const [blendPathId, setBlendPathId] = useState(null);
+  const [blendPathReverse, setBlendPathReverse] = useState(false);
+  const [blendObjectAcceleration, setBlendObjectAcceleration] = useState(0);
+  const [blendColorAcceleration, setBlendColorAcceleration] = useState(0);
+  const [blendColorProgression, setBlendColorProgression] = useState("direct");
+  const [blendNodeOffset, setBlendNodeOffset] = useState(0);
+  const [blendEndpointPickId, setBlendEndpointPickId] = useState("");
+  const [blendSplitPickId, setBlendSplitPickId] = useState("");
+  const [blendCompoundPickId, setBlendCompoundPickId] = useState("");
+  const [blendCopyPickId, setBlendCopyPickId] = useState("");
+  const blendSettingsRef = useRef({ steps: 4, spacingMode: "steps", distance: 0, rotation: 0, orientation: "fixed", pathId: null, pathReverse: false, objectAcceleration: 0, colorAcceleration: 0, colorProgression: "direct", nodeOffset: 0 });
+  const blendLastAppliedRef = useRef(null);
+  const blendRegenTimerRef = useRef(null);
+  const blendPreviewRef = useRef(null);
+  const emptyClickRef = useRef(null);
   const [closedDrawing, setClosedDrawing] = useState(true);
   const [vectorFill, setVectorFill] = useState("#d5ad62");
   const [vectorStroke, setVectorStroke] = useState("#17352c");
@@ -999,7 +1019,43 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     }
     return null;
   };
+  const findContourRoot = (items, id) => {
+    const obj = items.find((o) => o.id === id);
+    if (!obj) return null;
+    if (obj.isContourSource) return obj;
+    if (obj.contourGroupId) {
+      return items.find((o) => o.isContourSource && o.contourGroupId === obj.contourGroupId) ?? null;
+    }
+    return null;
+  };
+  const contourGroupMembers = (items, root) => {
+    if (!root || !Array.isArray(root.contourMemberIds)) return [];
+    return root.contourMemberIds.map((mid) => items.find((o) => o.id === mid)).filter(Boolean);
+  };
+  const nextContourGroupId = () => nextObjectId("contour-group");
+  const findBlendRoot = (items, id) => {
+    const obj = items.find((o) => o.id === id);
+    if (!obj) return null;
+    if (obj.isBlendSource) return obj;
+    if (obj.blendGroupId) {
+      return items.find((o) => o.isBlendSource && o.blendGroupId === obj.blendGroupId) ?? null;
+    }
+    return null;
+  };
+  const isBlendCompatible = (object) => {
+    if (!object || object.type !== "shape") return false;
+    if (!["custom", ...primitiveVectorShapes].includes(object.shape)) return false;
+    if (object.locked) return false;
+    if (object.shape === "custom" && (!object.paths || !object.paths.length)) return false;
+    return true;
+  };
+  const blendGroupMembers = (items, root) => {
+    if (!root || !Array.isArray(root.blendMemberIds)) return [];
+    return root.blendMemberIds.map((mid) => items.find((o) => o.id === mid)).filter(Boolean);
+  };
+  const nextBlendGroupId = () => nextObjectId("blend-group");
   const selectedObject = findObject(objects, selectedId);
+  const selectedBlendRoot = findBlendRoot(objects, selectedId);
   const activeCanvasTextObject = canvasTextEdit
     ? canvasTextEdit.isNew ? canvasTextEdit.object : findObject(objects, canvasTextEdit.objectId)
     : null;
@@ -1072,17 +1128,81 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     field.setSelectionRange(end, end);
   }, [canvasTextEditId]);
   useEffect(() => {
-    if (blendStepsRef.current === blendSteps) return undefined;
-    blendStepsRef.current = blendSteps;
-    if (!selectedObjects.some((object) => object.blendSourceIds?.length === 2)) return undefined;
-    const timer = window.setTimeout(() => createBlend(blendSteps), 250);
+    const root = findBlendRoot(objects, selectedId);
+    if (root) {
+      setBlendSteps(root.blendSteps);
+      setBlendSpacingMode(root.blendSpacingMode);
+      setBlendDistance(root.blendDistance);
+      setBlendRotation(root.blendRotation);
+      setBlendOrientation(root.blendOrientation);
+      setBlendPathId(root.blendPathId);
+      setBlendPathReverse(root.blendPathReverse);
+      setBlendObjectAcceleration(root.blendObjectAcceleration ?? 0);
+      setBlendColorAcceleration(root.blendColorAcceleration ?? 0);
+      setBlendColorProgression(root.blendColorProgression ?? "direct");
+      setBlendNodeOffset(root.blendNodeOffset ?? 0);
+      blendSettingsRef.current = { steps: root.blendSteps, spacingMode: root.blendSpacingMode, distance: root.blendDistance, rotation: root.blendRotation, orientation: root.blendOrientation, pathId: root.blendPathId, pathReverse: root.blendPathReverse, objectAcceleration: root.blendObjectAcceleration ?? 0, colorAcceleration: root.blendColorAcceleration ?? 0, colorProgression: root.blendColorProgression ?? "direct", nodeOffset: root.blendNodeOffset ?? 0 };
+    }
+  }, [selectedId]);
+  useEffect(() => {
+    const root = findBlendRoot(objects, selectedId);
+    if (!root) return undefined;
+    const rootSettings = { steps: root.blendSteps, spacingMode: root.blendSpacingMode, distance: root.blendDistance, rotation: root.blendRotation, orientation: root.blendOrientation, pathId: root.blendPathId, pathReverse: root.blendPathReverse, objectAcceleration: root.blendObjectAcceleration ?? 0, colorAcceleration: root.blendColorAcceleration ?? 0, colorProgression: root.blendColorProgression ?? "direct", nodeOffset: root.blendNodeOffset ?? 0 };
+    const current = { steps: blendSteps, spacingMode: blendSpacingMode, distance: blendDistance, rotation: blendRotation, orientation: blendOrientation, pathId: blendPathId, pathReverse: blendPathReverse, objectAcceleration: blendObjectAcceleration, colorAcceleration: blendColorAcceleration, colorProgression: blendColorProgression, nodeOffset: blendNodeOffset };
+    if (JSON.stringify(current) === JSON.stringify(rootSettings)) return undefined;
+    const timer = window.setTimeout(() => regenerateBlend(root, current), 250);
     return () => window.clearTimeout(timer);
-  }, [blendSteps]);
+  }, [blendSteps, blendSpacingMode, blendDistance, blendRotation, blendOrientation, blendPathId, blendPathReverse, blendObjectAcceleration, blendColorAcceleration, blendColorProgression, blendNodeOffset]);
+  useEffect(() => {
+    if (blendRegenTimerRef.current !== null) {
+      window.clearTimeout(blendRegenTimerRef.current);
+      blendRegenTimerRef.current = null;
+    }
+    const roots = objects.filter((o) => o.isBlendSource);
+    let regenRoot = null;
+    for (const root of roots) {
+      const target = objects.find((o) => o.id === root.blendTargetId);
+      if (!target) continue;
+      const key = root.id;
+      const current = `${root.x}|${root.y}|${root.width}|${root.height}|${target.x}|${target.y}|${target.width}|${target.height}`;
+      const prev = blendLastAppliedRef.current?.[key];
+      if (prev === current) continue;
+      blendLastAppliedRef.current = { ...blendLastAppliedRef.current, [key]: current };
+      regenRoot = root;
+      break;
+    }
+    if (!regenRoot) return undefined;
+    blendRegenTimerRef.current = window.setTimeout(() => {
+      blendRegenTimerRef.current = null;
+      const freshRoot = objects.find((o) => o.id === regenRoot.id && o.isBlendSource);
+      if (!freshRoot) return;
+      const freshTarget = objects.find((o) => o.id === freshRoot.blendTargetId);
+      if (!freshTarget) return;
+      const freshSettings = { steps: freshRoot.blendSteps, spacingMode: freshRoot.blendSpacingMode, distance: freshRoot.blendDistance, rotation: freshRoot.blendRotation, orientation: freshRoot.blendOrientation, pathId: freshRoot.blendPathId, pathReverse: freshRoot.blendPathReverse, objectAcceleration: freshRoot.blendObjectAcceleration ?? 0, colorAcceleration: freshRoot.blendColorAcceleration ?? 0, colorProgression: freshRoot.blendColorProgression ?? "direct", nodeOffset: freshRoot.blendNodeOffset ?? 0 };
+      regenerateBlend(freshRoot, freshSettings);
+    }, 400);
+    return () => {
+      if (blendRegenTimerRef.current !== null) {
+        window.clearTimeout(blendRegenTimerRef.current);
+        blendRegenTimerRef.current = null;
+      }
+    };
+  }, [objects]);
+  useEffect(() => {
+    const root = findContourRoot(objects, selectedId);
+    if (root) {
+      setContourDistance(root.contourDistance);
+      setContourSteps(root.contourSteps);
+      setContourDirection(root.contourDirection);
+      contourSettingsRef.current = { distance: root.contourDistance, steps: root.contourSteps, direction: root.contourDirection };
+    }
+  }, [selectedId]);
   useEffect(() => {
     const previous = contourSettingsRef.current;
     if (previous.distance === contourDistance && previous.steps === contourSteps && previous.direction === contourDirection) return undefined;
     contourSettingsRef.current = { distance: contourDistance, steps: contourSteps, direction: contourDirection };
-    if (!selectedObject?.contourSourceId) return undefined;
+    const root = findContourRoot(objects, selectedId);
+    if (!root) return undefined;
     const timer = window.setTimeout(() => createContours(), 300);
     return () => window.clearTimeout(timer);
   }, [contourDistance, contourSteps, contourDirection]);
@@ -2209,75 +2329,579 @@ function deletePage(pageId) {
   }
 
   function createContours() {
-    if (selectedIds.length !== 1 || !selectedObject || selectedObject.type !== "shape") {
-      setVectorMessage("Contour needs one supported closed vector shape selected.");
+    const sources = selectedIds.map((id) => objects.find((object) => object.id === id)).filter((object) => object?.type === "shape");
+    if (sources.length === 0) {
+      setVectorMessage("Contour needs one or more supported closed vector shapes selected.");
       return;
     }
-    const source = selectedObject.contourSourceId
-      ? objects.find((object) => object.id === selectedObject.contourSourceId) ?? selectedObject
-      : selectedObject;
-    let base;
-    const generated = [];
+    const invalid = sources.filter((object) => {
+      try { return !objectPolygonGeometry(object)?.length; } catch { return true; }
+    });
+    if (invalid.length > 0) {
+      setVectorMessage("Contour supports closed vector shapes only.");
+      return;
+    }
+    let next = [...objects];
+    const createdIds = [];
+    const rootIds = [];
+    let messageCount = 0;
     try {
-      base = objectPolygonGeometry(source);
-      if (!base?.length) throw new Error("Contour supports closed vector shapes only.");
-      let previous = base;
-      for (let step = 1; step <= contourSteps; step += 1) {
-        const current = offsetPolygonGeometry(base, (contourDirection === "outward" ? 1 : -1) * contourDistance * step);
-        const ring = applyBooleanGeometry("difference", contourDirection === "outward" ? [current, previous] : [previous, current]);
-        generated.push(createVectorFromGeometry(ring, {
-          ...selectedShapeStyle(source),
-          color: source.strokeEnabled ? source.strokeColor ?? source.color : source.color,
+      for (const source of sources) {
+        const root = findContourRoot(next, source.id) ?? source;
+        const baseSource = root.contourSourceId ? findObject(next, root.contourSourceId) ?? root : root;
+        const base = objectPolygonGeometry(baseSource);
+        if (!base?.length) continue;
+        const distance = contourDistance;
+        const steps = contourSteps;
+        const direction = contourDirection;
+        let previous = base;
+        const generated = [];
+        for (let step = 1; step <= steps; step += 1) {
+          const current = offsetPolygonGeometry(base, (direction === "outward" ? 1 : -1) * distance * step);
+          const ring = direction === "outward"
+            ? current
+            : applyBooleanGeometry("difference", [previous, current]);
+          generated.push(createVectorFromGeometry(ring, {
+            ...selectedShapeStyle(baseSource),
+            color: baseSource.strokeEnabled ? baseSource.strokeColor ?? baseSource.color : baseSource.color,
+          }));
+          previous = current;
+        }
+        const groupId = root.contourGroupId || nextContourGroupId();
+        const oldMemberIds = new Set(root.contourMemberIds ?? []);
+        next.forEach((object) => { if (object.contourSourceId === root.id) oldMemberIds.add(object.id); });
+        const created = generated.map((object, index) => ({
+          ...object,
+          id: nextObjectId("contour"),
+          shape: "custom",
+          contourSourceId: root.id,
+          contourGroupId: groupId,
+          contourStep: index + 1,
+          contourDistance: distance,
+          contourDirection: direction,
         }));
-        previous = current;
+        createdIds.push(...created.map((object) => object.id));
+        next = next.filter((object) => !oldMemberIds.has(object.id));
+        const rootIndex = next.findIndex((object) => object.id === root.id);
+        const insertAt = rootIndex + (direction === "inward" ? 1 : 0);
+        next.splice(insertAt, 0, ...created);
+        const updatedRootIndex = next.findIndex((object) => object.id === root.id);
+        next[updatedRootIndex] = {
+          ...next[updatedRootIndex],
+          isContourSource: true,
+          contourGroupId: groupId,
+          contourDistance: distance,
+          contourSteps: steps,
+          contourDirection: direction,
+          contourMemberIds: created.map((object) => object.id),
+        };
+        rootIds.push(root.id);
+        messageCount += generated.length;
       }
     } catch (error) {
       setVectorMessage(error.message);
       return;
     }
-    const oldContourIds = new Set(objects.filter((object) => object.contourSourceId === source.id).map((object) => object.id));
-    const created = generated.map((object, index) => ({
-      ...object,
-      id: nextObjectId("contour"),
-      shape: "custom",
-      contourSourceId: source.id,
-      contourStep: index + 1,
-      contourDistance,
-      contourDirection,
-    }));
-    const next = objects.filter((object) => !oldContourIds.has(object.id));
-    const sourceIndex = next.findIndex((object) => object.id === source.id);
-    next.splice(sourceIndex + (contourDirection === "inward" ? 1 : 0), 0, ...created);
-    commitVectorOperation(next, selectedIds, created.map((object) => object.id));
-    setVectorMessage(`Created ${created.length} editable ${contourDirection} contour step${created.length === 1 ? "" : "s"}. Editing settings regenerates this contour.`);
+    if (createdIds.length === 0) {
+      setVectorMessage("Contour could not generate geometry for the selected shape.");
+      return;
+    }
+    commitVectorOperation(next, selectedIds, rootIds);
+    setVectorMessage(`Created ${messageCount} editable contour step${messageCount === 1 ? "" : "s"}. Editing settings regenerates this contour.`);
   }
 
-  function createBlend(stepCount = blendSteps) {
-    const selected = objects.filter((object) => selectedIds.includes(object.id));
-    const selectedGenerated = selected.find((object) => object.blendSourceIds?.length === 2);
-    const sourceIds = selectedGenerated?.blendSourceIds ?? selected.map((object) => object.id);
-    const sources = sourceIds.map((id) => objects.find((object) => object.id === id)).filter(Boolean);
-    if (sources.length !== 2 || sources.some((object) => object.type !== "shape" || !["custom", ...primitiveVectorShapes].includes(object.shape))) {
+  function releaseContour() {
+    const contours = selectedIds.map((id) => objects.find((object) => object.id === id)).filter((object) => object?.contourSourceId);
+    if (contours.length === 0) {
+      setVectorMessage("Select one or more Contour objects to Release.");
+      return;
+    }
+    saveHistory();
+    setObjects(objects.map((object) => {
+      if (object.contourSourceId) {
+        return { ...object, contourSourceId: undefined, contourStep: undefined, contourDistance: undefined, contourDirection: undefined };
+      }
+      return object;
+    }));
+    setSelectedIds(contours.map((object) => object.id));
+    setSelectedId(contours.at(-1)?.id ?? null);
+    setVectorMessage(`Released ${contours.length} contour object${contours.length === 1 ? "" : "s"} from source.`);
+  }
+
+  function expandContour() {
+    const contours = selectedIds.map((id) => objects.find((object) => object.id === id)).filter((object) => object?.contourSourceId);
+    if (contours.length === 0) {
+      setVectorMessage("Select one or more Contour objects to Expand.");
+      return;
+    }
+    let next = [...objects];
+    const created = [];
+    for (const contour of contours) {
+      let geometry;
+      try { geometry = objectPolygonGeometry(contour); } catch { continue; }
+      if (!geometry?.length) continue;
+      let parts;
+      try {
+        if (geometry.length > 1) {
+          parts = breakApartVector(geometry, selectedShapeStyle(contour));
+        } else {
+          parts = [createVectorFromGeometry(geometry, selectedShapeStyle(contour))];
+        }
+      } catch { continue; }
+      const sourceIndex = next.findIndex((object) => object.id === contour.id);
+      if (sourceIndex < 0) continue;
+      next.splice(sourceIndex, 1);
+      const insertParts = parts.map((part, index) => ({
+        ...part,
+        id: nextObjectId("contour-expand"),
+        shape: "custom",
+        x: contour.x,
+        y: contour.y,
+        width: contour.width,
+        height: contour.height,
+      }));
+      next.splice(sourceIndex, 0, ...insertParts);
+      created.push(...insertParts);
+    }
+    if (created.length === 0) {
+      setVectorMessage("Could not expand the selected Contour objects.");
+      return;
+    }
+    commitVectorOperation(next, selectedIds, created.map((object) => object.id));
+    setVectorMessage(`Expanded ${created.length} contour object${created.length === 1 ? "" : "s"} into independent editable vectors.`);
+  }
+
+  function breakApartContour() {
+    const target = selectedIds.length ? objects.find((object) => object.id === selectedIds[0]) : null;
+    const root = findContourRoot(objects, target ? target.id : null);
+    if (!root) {
+      setVectorMessage("Select a live Contour object to Break Apart.");
+      return;
+    }
+    const members = contourGroupMembers(objects, root);
+    const memberIds = new Set(members.map((m) => m.id));
+    const next = objects.map((object) => {
+      if (object.id === root.id) {
+        return Object.fromEntries(Object.entries(object).filter(([key]) => !["isContourSource", "contourGroupId", "contourDistance", "contourSteps", "contourDirection", "contourMemberIds"].includes(key)));
+      }
+      if (memberIds.has(object.id)) {
+        return Object.fromEntries(Object.entries(object).filter(([key]) => !["contourSourceId", "contourGroupId", "contourStep", "contourDistance", "contourDirection"].includes(key)));
+      }
+      return object;
+    });
+    commitVectorOperation(next, selectedIds, [root.id, ...members.map((m) => m.id)]);
+    setVectorMessage(`Broke apart ${members.length + 1} contour object${members.length + 1 === 1 ? "" : "s"} into independent editable vectors.`);
+  }
+
+  function createBlend(stepCount = blendSteps, sourceOverride = null, targetOverride = null) {
+    let sources;
+    if (sourceOverride && targetOverride) {
+      sources = [sourceOverride, targetOverride];
+    } else {
+      const selected = objects.filter((object) => selectedIds.includes(object.id));
+      sources = selected.map((object) => objects.find((o) => o.id === object.id)).filter(Boolean);
+      if (sources.length !== 2) {
+        const root = selected.map((object) => findBlendRoot(objects, object.id)).filter(Boolean)[0];
+        if (root && root.blendTargetId) {
+          const target = objects.find((object) => object.id === root.blendTargetId);
+          sources = [root, target].filter(Boolean);
+        }
+      }
+    }
+    if (sources.length !== 2 || sources.some((object) => !object || object.type !== "shape" || !["custom", ...primitiveVectorShapes].includes(object.shape))) {
       setVectorMessage("Blend needs two editable custom vectors or primitive shapes.");
+      return;
+    }
+    const source = sources[0];
+    const target = sources[1];
+    if (blendSpacingMode === "equal-gap" && blendPathId) {
+      setVectorMessage("Equal visual gap spacing is available for straight-line blends. Use Path distance for path blends.");
       return;
     }
     let generated;
     try {
-      const curves = sources.map((object) => object.shape === "custom" ? object : convertPrimitiveToCurves(object));
-      generated = createBlendVectors(curves[0], curves[1], stepCount);
+      const curves = [source, target].map((object) => object.shape === "custom" ? object : convertPrimitiveToCurves(object));
+      generated = createBlendVectors(curves[0], curves[1], stepCount, { objectAcceleration: blendObjectAcceleration, colorAcceleration: blendColorAcceleration, colorProgression: blendColorProgression, nodeOffset: blendNodeOffset });
     } catch (error) {
       setVectorMessage(error.message);
       return;
     }
-    const oldBlendIds = new Set(objects.filter((object) => object.blendSourceIds?.join("|") === sourceIds.join("|")).map((object) => object.id));
-    const blendId = nextObjectId("blend-group");
-    const created = generated.map((object, index) => ({ ...object, id: nextObjectId("blend"), shape: "custom", blendId, blendSourceIds: sourceIds, blendStep: index + 1, blendStepCount: stepCount }));
-    const next = objects.filter((object) => !oldBlendIds.has(object.id));
-    const insertAt = Math.max(...sources.map((object) => next.findIndex((entry) => entry.id === object.id))) + 1;
+    const blendGroupId = nextBlendGroupId();
+    const settings = {
+      blendSteps: stepCount,
+      blendSpacingMode,
+      blendDistance,
+      blendRotation,
+      blendOrientation,
+      blendPathId,
+      blendPathReverse,
+      blendObjectAcceleration,
+      blendColorAcceleration,
+      blendColorProgression,
+      blendNodeOffset,
+    };
+    if (blendSpacingMode === "equal-gap" && !blendPathId) {
+      try { generated = applyEqualBlendGaps(generated, curves[0], curves[1], dimensions); }
+      catch (error) { setVectorMessage(error.message); return; }
+    }
+    const oldMemberIds = new Set();
+    let existingRoot = null;
+    if (source.blendGroupId) {
+      existingRoot = objects.find((object) => object.isBlendSource && object.blendGroupId === source.blendGroupId) ?? source;
+    } else if (target.blendGroupId) {
+      existingRoot = objects.find((object) => object.isBlendSource && object.blendGroupId === target.blendGroupId) ?? target;
+    }
+    if (existingRoot) {
+      (existingRoot.blendMemberIds ?? []).filter((mid) => mid !== existingRoot.id).forEach((mid) => oldMemberIds.add(mid));
+    }
+    const previousBlendEnd = existingRoot?.blendTargetId
+      ? objects.find((object) => object.id === existingRoot.blendTargetId)
+      : null;
+    const root = {
+      ...source,
+      isBlendSource: true,
+      blendGroupId,
+      blendTargetId: target.id,
+      blendMemberIds: [source.id, target.id],
+      ...settings,
+    };
+    const rootTarget = {
+      ...target,
+      blendGroupId,
+    };
+    const created = generated.map((object, index) => ({
+      ...object,
+      id: nextObjectId("blend"),
+      shape: "custom",
+      blendGroupId,
+      blendSourceId: source.id,
+      blendTargetId: target.id,
+      blendStep: index + 1,
+      blendStepCount: stepCount,
+    }));
+    created.forEach((object) => root.blendMemberIds.push(object.id));
+    const next = objects.filter((object) => !oldMemberIds.has(object.id));
+    const detached = (object) => Object.fromEntries(Object.entries(object).filter(([key]) => ![
+      "isBlendSource", "blendGroupId", "blendTargetId", "blendMemberIds", "blendSteps", "blendSpacingMode", "blendDistance", "blendRotation", "blendOrientation", "blendPathId", "blendPathReverse", "blendObjectAcceleration", "blendColorAcceleration", "blendColorProgression", "blendNodeOffset", "blendSourceId", "blendStep", "blendStepCount",
+    ].includes(key)));
+    if (existingRoot && existingRoot.id !== source.id) {
+      const staleStartIndex = next.findIndex((object) => object.id === existingRoot.id);
+      if (staleStartIndex >= 0) next.splice(staleStartIndex, 1, detached(existingRoot));
+    }
+    if (previousBlendEnd && previousBlendEnd.id !== target.id && !next.some((object) => object.id === previousBlendEnd.id)) {
+      next.push(detached(previousBlendEnd));
+    }
+    let sourceIndex = next.findIndex((object) => object.id === source.id);
+    if (sourceIndex < 0) next.push(root);
+    else next.splice(sourceIndex, 1, root);
+    let targetIndex = next.findIndex((object) => object.id === target.id);
+    if (targetIndex < 0) next.push(rootTarget);
+    else next.splice(targetIndex, 1, rootTarget);
+    const insertAt = Math.max(
+      next.findIndex((object) => object.id === root.id),
+      next.findIndex((object) => object.id === rootTarget.id)
+    ) + 1;
     next.splice(insertAt, 0, ...created);
-    commitVectorOperation(next, selectedIds, created.map((object) => object.id));
-    setVectorMessage(`Created ${created.length} editable blend shapes. Editing Steps regenerates this blend.`);
+    commitVectorOperation(next, [source.id], [root.id, target.id, ...created.map((object) => object.id)]);
+    blendLastAppliedRef.current = {
+      ...blendLastAppliedRef.current,
+      [root.id]: `${root.x}|${root.y}|${root.width}|${root.height}|${target.x}|${target.y}|${target.width}|${target.height}`,
+    };
+    setVectorMessage(`Created ${created.length} editable blend shapes. Editing settings regenerates this live blend.`);
   }
+
+  function samplePathPolyline(pathObject) {
+    if (!pathObject || !Array.isArray(pathObject.paths)) return [];
+    const rings = flattenVectorPath(pathObject.paths);
+    const points = [];
+    for (const ring of rings) {
+      for (const pt of ring) points.push({ x: pt[0], y: pt[1] });
+    }
+    return points.length >= 2 ? points : [];
+  }
+
+  function replaceBlendEndpoint(which) {
+    const root = selectedBlendRoot;
+    const replacement = objects.find((object) => object.id === blendEndpointPickId);
+    const currentTarget = root?.blendTargetId ? objects.find((object) => object.id === root.blendTargetId) : null;
+    if (!root || !replacement || !currentTarget || replacement.blendGroupId || replacement.type !== "shape") {
+      setVectorMessage("Choose an editable shape outside the selected live Blend.");
+      return;
+    }
+    if (which === "start") createBlend(root.blendSteps, replacement, currentTarget);
+    else createBlend(root.blendSteps, root, replacement);
+    setBlendEndpointPickId("");
+  }
+
+  function splitBlend() {
+    const root = selectedBlendRoot;
+    if (!root) {
+      setVectorMessage("Select a live Blend to split.");
+      return;
+    }
+    const splitObj = blendSplitPickId ? objects.find((o) => o.id === blendSplitPickId) : null;
+    if (!splitObj || !splitObj.blendStep || splitObj.id === root.id || splitObj.id === root.blendTargetId) {
+      setVectorMessage("Choose an intermediate Blend object (not Source or Target) to split at.");
+      return;
+    }
+    const members = blendGroupMembers(objects, root);
+    const splitIndex = members.findIndex((m) => m.id === splitObj.id);
+    if (splitIndex <= 0 || splitIndex >= members.length - 1) {
+      setVectorMessage("Split point must be an intermediate object, not Source or Target.");
+      return;
+    }
+    const firstHalf = members.slice(0, splitIndex + 1);
+    const secondHalf = members.slice(splitIndex);
+    const firstSource = firstHalf[0];
+    const firstTarget = firstHalf[firstHalf.length - 1];
+    const secondSource = secondHalf[0];
+    const secondTarget = secondHalf[secondHalf.length - 1];
+    const steps = Math.max(1, Math.floor(root.blendSteps / 2));
+    createBlend(steps, firstSource, firstTarget);
+    createBlend(steps, secondSource, secondTarget);
+    setBlendSplitPickId("");
+    setVectorMessage("Split Blend into two blends at the chosen intermediate.");
+  }
+
+  function compoundBlend() {
+    const root = selectedBlendRoot;
+    if (!root) {
+      setVectorMessage("Select a live Blend to compound.");
+      return;
+    }
+    const addObj = blendCompoundPickId ? objects.find((o) => o.id === blendCompoundPickId) : null;
+    if (!addObj || addObj.blendGroupId || !isBlendCompatible(addObj) || addObj.id === root.id || addObj.id === root.blendTargetId) {
+      setVectorMessage("Choose an editable shape outside the selected live Blend to add.");
+      return;
+    }
+    const target = objects.find((o) => o.id === root.blendTargetId);
+    if (!target) return;
+    const curves = [root, addObj, target].map((o) => o.shape === "custom" ? o : convertPrimitiveToCurves(o));
+    let generated;
+    try {
+      generated = createBlendVectors(curves[0], curves[2], root.blendSteps, { objectAcceleration: root.blendObjectAcceleration ?? 0, colorAcceleration: root.blendColorAcceleration ?? 0, colorProgression: root.blendColorProgression ?? "direct", nodeOffset: root.blendNodeOffset ?? 0 });
+    } catch (error) {
+      setVectorMessage(error.message);
+      return;
+    }
+    const blendGroupId = root.blendGroupId;
+    const oldMemberIds = new Set((root.blendMemberIds ?? []).filter((mid) => mid !== root.id));
+    const created = generated.map((object, index) => ({
+      ...object,
+      id: nextObjectId("blend"),
+      shape: "custom",
+      blendGroupId,
+      blendSourceId: root.id,
+      blendTargetId: target.id,
+      blendStep: index + 1,
+      blendStepCount: root.blendSteps,
+    }));
+    const memberIds = [...root.blendMemberIds, addObj.id, ...created.map((c) => c.id)];
+    const nextRoot = { ...root, blendMemberIds: memberIds };
+    const cleanedAddObj = Object.fromEntries(Object.entries(addObj).filter(([key]) => !["blendGroupId", "blendSourceId", "blendTargetId", "blendStep", "blendStepCount"].includes(key)));
+    const nextTarget = { ...target, blendGroupId };
+    const next = objects.filter((o) => !oldMemberIds.has(o.id) && o.id !== addObj.id);
+    const rootIdx = next.findIndex((o) => o.id === root.id);
+    if (rootIdx >= 0) next.splice(rootIdx, 1, nextRoot);
+    else next.push(nextRoot);
+    const targetIdx = next.findIndex((o) => o.id === target.id);
+    if (targetIdx >= 0) next.splice(targetIdx, 1, nextTarget);
+    else next.push(nextTarget);
+    const insertAt = Math.max(rootIdx, targetIdx) + 1;
+    next.splice(insertAt, 0, cleanedAddObj, ...created);
+    commitVectorOperation(next, selectedIds, [root.id, target.id, addObj.id, ...created.map((c) => c.id)]);
+    setBlendCompoundPickId("");
+    setVectorMessage("Added object to the live Blend as a compound member.");
+  }
+
+  function copyBlendAttributes() {
+    const sourceRoot = blendCopyPickId ? objects.find((o) => o.id === blendCopyPickId) : null;
+    if (!sourceRoot || !sourceRoot.isBlendSource) {
+      setVectorMessage("Choose a live Blend Source to copy attributes from.");
+      return;
+    }
+    const targetRoot = selectedBlendRoot;
+    if (!targetRoot || targetRoot.id === sourceRoot.id) {
+      setVectorMessage("Select a different live Blend Source to copy attributes to.");
+      return;
+    }
+    const copyableFields = ["blendSteps", "blendSpacingMode", "blendDistance", "blendRotation", "blendOrientation", "blendPathId", "blendPathReverse", "blendObjectAcceleration", "blendColorAcceleration", "blendColorProgression", "blendNodeOffset"];
+    const updates = {};
+    copyableFields.forEach((field) => { updates[field] = sourceRoot[field]; });
+    const next = objects.map((o) => o.id === targetRoot.id ? { ...o, ...updates } : o);
+    commitVectorOperation(next, selectedIds, [targetRoot.id]);
+    regenerateBlend(targetRoot, { steps: targetRoot.blendSteps, spacingMode: targetRoot.blendSpacingMode, distance: targetRoot.blendDistance, rotation: targetRoot.blendRotation, orientation: targetRoot.blendOrientation, pathId: targetRoot.blendPathId, pathReverse: targetRoot.blendPathReverse, objectAcceleration: targetRoot.blendObjectAcceleration ?? 0, colorAcceleration: targetRoot.blendColorAcceleration ?? 0, colorProgression: targetRoot.blendColorProgression ?? "direct", nodeOffset: targetRoot.blendNodeOffset ?? 0 });
+    setBlendCopyPickId("");
+    setVectorMessage("Copied Blend attributes (excluding fill/outline) from source Blend.");
+  }
+
+  function pointAlongPath(points, t) {
+    const segs = [];
+    let total = 0;
+    for (let i = 1; i < points.length; i += 1) {
+      const d = Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+      segs.push({ from: points[i - 1], to: points[i], d, start: total });
+      total += d;
+    }
+    if (total <= 0) return { x: points[0].x, y: points[0].y, angle: 0 };
+    const target = t * total;
+    let seg = segs[segs.length - 1];
+    for (const s of segs) {
+      if (target >= s.start && target <= s.start + s.d) { seg = s; break; }
+    }
+    const u = seg.d <= 0 ? 0 : (target - seg.start) / seg.d;
+    const x = seg.from.x + (seg.to.x - seg.from.x) * u;
+    const y = seg.from.y + (seg.to.y - seg.from.y) * u;
+    let angle = 0;
+    if (seg.to.x !== seg.from.x || seg.to.y !== seg.from.y) {
+      angle = Math.atan2(seg.to.y - seg.from.y, seg.to.x - seg.from.x) * 180 / Math.PI;
+    }
+    return { x, y, angle };
+  }
+
+  function effectiveBlendStepCount(settings, root) {
+    if (settings.spacingMode === "distance" && Number(settings.distance) > 0 && root) {
+      const target = objects.find((object) => object.id === root.blendTargetId);
+      if (target) {
+        if (root.blendPathId) {
+          const pathObject = objects.find((object) => object.id === root.blendPathId);
+          const points = samplePathPolyline(pathObject);
+          const pathLength = points.slice(1).reduce((total, point, index) => {
+            const previous = points[index];
+            const dx = ((point.x - previous.x) / 100) * (pathObject?.width ?? 0) / 100 * dimensions.width;
+            const dy = ((point.y - previous.y) / 100) * (pathObject?.height ?? 0) / 100 * dimensions.height;
+            return total + Math.hypot(dx, dy);
+          }, 0);
+          if (pathLength > 0) return Math.max(1, Math.min(64, Math.round(pathLength / Number(settings.distance))));
+        }
+        const dx = ((target.x - root.x) / 100) * dimensions.width;
+        const dy = ((target.y - root.y) / 100) * dimensions.height;
+        const span = Math.hypot(dx, dy);
+        return Math.max(1, Math.min(64, Math.round(span / Number(settings.distance))));
+      }
+    }
+    return Number(settings.steps) || 1;
+  }
+
+  function regenerateBlend(root, settings) {
+    if (!root || !root.isBlendSource) return;
+    const target = objects.find((object) => object.id === root.blendTargetId);
+    if (!target) return;
+    const stepCount = effectiveBlendStepCount(settings, root);
+    let generated;
+    try {
+      const curves = [root, target].map((object) => object.shape === "custom" ? object : convertPrimitiveToCurves(object));
+      generated = createBlendVectors(curves[0], curves[1], stepCount, { objectAcceleration: settings.objectAcceleration, colorAcceleration: settings.colorAcceleration, colorProgression: settings.colorProgression, nodeOffset: settings.nodeOffset });
+      if (root.blendPathId) {
+        if (settings.spacingMode === "equal-gap") {
+          throw new Error("Equal visual gap spacing is available for straight-line blends. Use Path distance for path blends.");
+        }
+        const pathObject = objects.find((object) => object.id === root.blendPathId);
+        const pathPoints = samplePathPolyline(pathObject);
+        const reverse = Boolean(root.blendPathReverse);
+        const alongPath = root.blendOrientation === "along-path";
+        if (pathPoints.length >= 2 && pathObject) {
+          generated.forEach((object, index) => {
+            const t = reverse ? 1 - (index + 1) / (stepCount + 1) : (index + 1) / (stepCount + 1);
+            const pos = pointAlongPath(pathPoints, t);
+            object.x = pathObject.x - pathObject.width / 2 + (pos.x / 100) * pathObject.width;
+            object.y = pathObject.y - pathObject.height / 2 + (pos.y / 100) * pathObject.height;
+            if (alongPath) object.rotation = (object.rotation ?? 0) + pos.angle;
+          });
+        }
+      } else if (settings.spacingMode === "equal-gap") {
+        generated = applyEqualBlendGaps(generated, curves[0], curves[1], dimensions);
+      }
+    } catch (error) {
+      setVectorMessage(error.message);
+      return;
+    }
+    const oldMemberIds = new Set((root.blendMemberIds ?? []).filter((mid) => mid !== root.id));
+    const existingIntermediates = (root.blendMemberIds ?? []).filter((mid) => mid !== root.id && mid !== target.id);
+    const created = generated.map((object, index) => ({
+      ...object,
+      id: existingIntermediates[index] ?? nextObjectId("blend"),
+      shape: "custom",
+      isBlendSource: false,
+      blendGroupId: root.blendGroupId,
+      blendSourceId: root.id,
+      blendTargetId: target.id,
+      blendStep: index + 1,
+      blendStepCount: stepCount,
+    }));
+    const newMemberIds = [root.id, target.id, ...created.map((o) => o.id)];
+    const next = objects.filter((object) => !oldMemberIds.has(object.id));
+    const updatedRoot = {
+      ...root,
+      blendMemberIds: newMemberIds,
+      blendSteps: stepCount,
+      blendSpacingMode: settings.spacingMode,
+      blendDistance: settings.distance,
+      blendRotation: settings.rotation,
+      blendOrientation: settings.orientation,
+      blendPathId: settings.pathId,
+      blendPathReverse: settings.pathReverse,
+      blendObjectAcceleration: settings.objectAcceleration ?? 0,
+      blendColorAcceleration: settings.colorAcceleration ?? 0,
+      blendColorProgression: settings.colorProgression ?? "direct",
+      blendNodeOffset: settings.nodeOffset ?? 0,
+    };
+    let rootIndex = next.findIndex((object) => object.id === root.id);
+    if (rootIndex < 0) next.push(updatedRoot);
+    else next.splice(rootIndex, 1, updatedRoot);
+    rootIndex = next.findIndex((object) => object.id === root.id);
+    let targetIndex = next.findIndex((object) => object.id === target.id);
+    if (targetIndex < 0) next.push({ ...target, blendGroupId: root.blendGroupId });
+    else next.splice(targetIndex, 1, { ...target, blendGroupId: root.blendGroupId });
+    targetIndex = next.findIndex((object) => object.id === target.id);
+    const insertAt = Math.max(rootIndex, targetIndex) + 1;
+    next.splice(insertAt, 0, ...created);
+    commitVectorOperation(next, [root.id], [root.id, ...created.map((o) => o.id)]);
+    setVectorMessage(`Regenerated live blend with ${created.length} step${created.length === 1 ? "" : "s"}.`);
+  }
+
+  function breakApartBlend() {
+    const target = selectedIds.length ? objects.find((object) => object.id === selectedIds[0]) : null;
+    const root = findBlendRoot(objects, target ? target.id : null);
+    if (!root) {
+      setVectorMessage("Select a live Blend object to Break Apart.");
+      return;
+    }
+    const members = blendGroupMembers(objects, root);
+    const memberIds = new Set(members.map((m) => m.id));
+    const blendTarget = objects.find((object) => object.id === root.blendTargetId);
+    const intermediates = members.filter((m) => m.id !== root.id && m.id !== root.blendTargetId);
+
+    const blendFields = ["isBlendSource", "blendGroupId", "blendTargetId", "blendMemberIds", "blendSteps", "blendSpacingMode", "blendDistance", "blendRotation", "blendOrientation", "blendPathId", "blendPathReverse", "blendColorFrom", "blendColorTo", "blendObjectAcceleration", "blendColorAcceleration", "blendColorProgression", "blendNodeOffset"];
+    const memberFields = ["blendGroupId", "blendSourceId", "blendTargetId", "blendStep", "blendStepCount"];
+
+    const cleanedRoot = Object.fromEntries(Object.entries(root).filter(([key]) => !blendFields.includes(key)));
+    const cleanedTarget = blendTarget ? Object.fromEntries(Object.entries(blendTarget).filter(([key]) => !memberFields.includes(key))) : null;
+    const cleanedIntermediates = intermediates.map((m) => Object.fromEntries(Object.entries(m).filter(([key]) => !memberFields.includes(key))));
+
+    const groupId = nextObjectId("group");
+    const blendGroup = {
+      id: groupId,
+      type: "group",
+      x: root.x,
+      y: root.y,
+      width: Math.max(root.width, 0.2),
+      height: Math.max(root.height, 0.2),
+      baseBounds: { x: root.x, y: root.y, width: Math.max(root.width, 0.2), height: Math.max(root.height, 0.2) },
+      rotation: 0,
+      flipHorizontal: false,
+      flipVertical: false,
+      children: cleanedIntermediates,
+    };
+
+    const next = objects
+      .filter((object) => !memberIds.has(object.id))
+      .concat([cleanedRoot, cleanedTarget, blendGroup].filter(Boolean));
+
+    commitVectorOperation(next, selectedIds, [root.id, root.blendTargetId, groupId]);
+    setVectorMessage(`Broke apart blend. Source and Target kept independent; ${cleanedIntermediates.length} intermediates grouped.`);
+  }
+
 
   function performKnifeCut(start, end) {
     const selected = objects.filter((object) => selectedIds.includes(object.id));
@@ -2587,12 +3211,16 @@ function deletePage(pageId) {
   }
 
   function downloadSelectedVectorSvg() {
-    if (selectedObject?.type !== "shape" || selectedObject.shape !== "custom") return;
-    const content = exportCustomVectorsSvg([selectedObject], dimensions);
+    const blendRoot = findBlendRoot(objects, selectedObject?.id);
+    const exportObjects = blendRoot
+      ? blendGroupMembers(objects, blendRoot).map((object) => object.shape === "custom" ? object : convertPrimitiveToCurves(object))
+      : selectedObject?.type === "shape" && selectedObject.shape === "custom" ? [selectedObject] : [];
+    if (!exportObjects.length) return;
+    const content = exportCustomVectorsSvg(exportObjects, dimensions);
     const url = URL.createObjectURL(new Blob([content], { type: "image/svg+xml;charset=utf-8" }));
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${String(selectedObject.id || "qadri-vector").replace(/[^a-zA-Z0-9_-]/g, "-")}.svg`;
+    link.download = `${String(blendRoot?.id ?? selectedObject.id ?? "qadri-vector").replace(/[^a-zA-Z0-9_-]/g, "-")}.svg`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -3035,7 +3663,7 @@ function deletePage(pageId) {
       : "Image Intersect applied as an editable alpha mask.");
   }
 
-  async function performBoolean(operation, keepCutter = false) {
+  async function performBoolean(operation, keepCutter = false, cutterOrder = null) {
     const chosen = objects.filter((object) => selectedIds.includes(object.id));
     if (chosen.length !== selectedIds.length || chosen.length < 2) {
       setVectorMessage("Select two or more closed vector shapes, or an image and closed shape/image cutters.");
@@ -3065,7 +3693,7 @@ function deletePage(pageId) {
       return;
     }
     const ordered = [...chosen].sort((a, b) => objects.indexOf(a) - objects.indexOf(b));
-    if (operation === "difference" && !trimTopIsCutter) ordered.reverse();
+    if (operation === "difference" && (cutterOrder === "back" || (!cutterOrder && !trimTopIsCutter))) ordered.reverse();
     const geometryByObject = new Map(chosen.map((object, index) => [object, geometries[index]]));
     const orderedGeometries = operation === "difference"
       ? ordered.map((object) => geometryByObject.get(object))
@@ -3343,6 +3971,13 @@ function deletePage(pageId) {
     }
     const point = getCanvasPoint(event);
     if (!point) return;
+    // Track empty-space pointerdown for Smart Pick behavior.
+    // If the user clicks empty space without starting a gesture, switch to Pick tool on release.
+    if (!event.target.closest(".canvas-object") && activeTool !== "select" && activeTool !== "pan" && activeTool !== "zoom") {
+      emptyClickRef.current = { clientX: event.clientX, clientY: event.clientY, pointerId: event.pointerId };
+    } else {
+      emptyClickRef.current = null;
+    }
     if (activeTool === "text") {
       const targetId = event.target.closest(".canvas-control-object")?.dataset.objectId;
       const targetObject = targetId ? findObject(objects, targetId) : null;
@@ -3400,6 +4035,19 @@ function deletePage(pageId) {
         selectObject(null);
       }
     }
+    if (activeTool === "blend") {
+      const targetElement = event.target.closest(".canvas-control-object");
+      if (!targetElement) return;
+      const targetId = targetElement.dataset.objectId;
+      const targetObject = findObject(objects, targetId);
+      if (!targetObject || !isBlendCompatible(targetObject)) return;
+      if (findBlendRoot(objects, targetId)) return;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      const sourceCenterX = (targetObject.x ?? 50) + ((targetObject.width ?? 50) / 2);
+      const sourceCenterY = (targetObject.y ?? 50) + ((targetObject.height ?? 50) / 2);
+      dragRef.current = { type: "blend-drag", pointerId: event.pointerId, sourceId: targetObject.id, startPoint: point };
+      blendPreviewRef.current = { sourceId: targetObject.id, sourceX: sourceCenterX, sourceY: sourceCenterY, targetPoint: { x: point.x, y: point.y } };
+    }
   }
 
   function zoomCanvasClick(event) {
@@ -3449,6 +4097,13 @@ function deletePage(pageId) {
     if (drag?.type === "shape-draw" && shapeDraftRef.current && event.buttons) {
       const point = getCanvasPoint(event);
       setShapeDraftState({ ...shapeDraftRef.current, point, keepSquare: shapeDraftRef.current.keepSquare || event.shiftKey });
+      return;
+    }
+    if (drag?.type === "blend-drag" && drag.pointerId === event.pointerId) {
+      const point = getCanvasPoint(event);
+      if (point && blendPreviewRef.current) {
+        blendPreviewRef.current.targetPoint = { x: point.x, y: point.y };
+      }
       return;
     }
     if (drag?.type === "envelope" && event.buttons && envelopeDragRef.current) {
@@ -3551,9 +4206,34 @@ function deletePage(pageId) {
     canvasPointersRef.current.delete(event.pointerId);
     if (canvasPointersRef.current.size < 2) pinchRef.current = null;
     if (dragRef.current?.pointerId != null && dragRef.current.pointerId !== event.pointerId) return;
+    // Smart Pick: empty-space click without gesture → clear selection and activate Pick tool.
+    if (emptyClickRef.current && emptyClickRef.current.pointerId === event.pointerId) {
+      const dx = Math.abs(event.clientX - emptyClickRef.current.clientX);
+      const dy = Math.abs(event.clientY - emptyClickRef.current.clientY);
+      emptyClickRef.current = null;
+      if (dx < 4 && dy < 4) {
+        selectObject(null);
+        setActiveTool("select");
+        return;
+      }
+    }
     if (dragRef.current?.type === "shape-draw") {
       finishShapeGesture();
       dragRef.current = null;
+      return;
+    }
+    if (dragRef.current?.type === "blend-drag") {
+      dragRef.current = null;
+      const preview = blendPreviewRef.current;
+      blendPreviewRef.current = null;
+      if (!preview) return;
+      const targetElement = event.target.closest(".canvas-control-object");
+      const targetId = targetElement?.dataset.objectId;
+      if (!targetId || targetId === preview.sourceId) return;
+      const targetObject = findObject(objects, targetId);
+      const sourceObject = findObject(objects, preview.sourceId);
+      if (!targetObject || !isBlendCompatible(targetObject) || !sourceObject || !isBlendCompatible(sourceObject)) return;
+      createBlend(blendSteps, sourceObject, targetObject);
       return;
     }
     if (activeTool === "freehand" && pathDraftRef.current) {
@@ -3615,6 +4295,13 @@ function deletePage(pageId) {
         setActiveTool("select");
         return;
       }
+      if (event.key === "Escape" && dragRef.current?.type === "blend-drag") {
+        event.preventDefault();
+        dragRef.current = null;
+        blendPreviewRef.current = null;
+        setActiveTool("select");
+        return;
+      }
       if ((event.key === "Enter" || event.key === " ") && pathDraft && ["pen", "bezier"].includes(activeTool)) {
         event.preventDefault();
         finishDrawing();
@@ -3656,6 +4343,21 @@ function deletePage(pageId) {
         event.preventDefault();
         if (event.shiftKey) ungroupSelected();
         else groupSelected();
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        breakApartContour();
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b") {
+        event.preventDefault();
+        breakApartBlend();
+      } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        splitBlend();
+      } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "c") {
+        event.preventDefault();
+        compoundBlend();
+      } else if ((event.ctrlKey || event.metaKey) && event.altKey && event.key.toLowerCase() === "c") {
+        event.preventDefault();
+        copyBlendAttributes();
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
         event.preventDefault();
         if (event.shiftKey) redo();
@@ -3836,12 +4538,25 @@ function deletePage(pageId) {
   }
 
   function moveObject(event, object) {
-    if (activeTool !== "select" && activeTool !== "multi") return;
     const isTouch = event.pointerType === "touch";
     if (isTouch && canvasPointersRef.current.size > 1) return;
     const target = object.groupId && !groupEditMode ? findObject(objects, object.groupId) : object;
     if (!target || target.locked) return;
     if (event.button !== 0) return;
+
+    if (activeTool === "blend" && isBlendCompatible(target) && !findBlendRoot(objects, target.id)) {
+      event.preventDefault();
+      if (!isTouch) event.stopPropagation();
+      const point = getCanvasPoint(event);
+      if (!point) return;
+      const sourceCenterX = (target.x ?? 50) + ((target.width ?? 50) / 2);
+      const sourceCenterY = (target.y ?? 50) + ((target.height ?? 50) / 2);
+      dragRef.current = { type: "blend-drag", pointerId: event.pointerId, sourceId: target.id, startPoint: point };
+      blendPreviewRef.current = { sourceId: target.id, sourceX: sourceCenterX, sourceY: sourceCenterY, targetPoint: { x: point.x, y: point.y } };
+      return;
+    }
+
+    if (activeTool !== "select" && activeTool !== "multi") return;
     event.preventDefault();
     if (!isTouch) event.stopPropagation();
     if (event.shiftKey || event.ctrlKey || event.metaKey || activeTool === "multi") {
@@ -3853,7 +4568,13 @@ function deletePage(pageId) {
     const objectBounds = target.type === "group"
       ? canvasRef.current.querySelector(`[data-group-id="${CSS.escape(String(target.id))}"]`)?.getBoundingClientRect() ?? event.currentTarget.getBoundingClientRect()
       : event.currentTarget.getBoundingClientRect();
-    const ids = selectedIds.includes(target.id) && selectedIds.length > 1 ? selectedIds : [target.id];
+    const contourRoot = findContourRoot(objects, target.id);
+    const contourMembers = contourRoot ? contourGroupMembers(objects, contourRoot) : [];
+    const blendRoot = findBlendRoot(objects, target.id);
+    const blendMembers = blendRoot ? blendGroupMembers(objects, blendRoot) : [];
+    const liveRoot = blendRoot ?? contourRoot;
+    const liveMembers = liveRoot === blendRoot ? blendMembers : contourMembers;
+    const ids = liveRoot ? [liveRoot.id, ...liveMembers.map((m) => m.id)] : (selectedIds.includes(target.id) && selectedIds.length > 1 ? selectedIds : [target.id]);
     const pointerOffsetX = target.type === "group"
       ? event.clientX - (canvasBounds.left + target.x / 100 * canvasBounds.width)
       : event.clientX - (objectBounds.left + objectBounds.width / 2);
@@ -3876,7 +4597,8 @@ function deletePage(pageId) {
       halfWidth: (objectBounds.width / 2 + 6) / canvasBounds.width * 100,
       halfHeight: (objectBounds.height / 2 + 6) / canvasBounds.height * 100,
     };
-    if (!ids.includes(target.id) || selectedId !== target.id) selectObject(target.id);
+    const selectionId = liveRoot ? liveRoot.id : target.id;
+    if (!ids.includes(selectionId) || selectedId !== selectionId) selectObject(selectionId);
   }
 
   function resizeObject(event, object, corner) {
@@ -5165,7 +5887,18 @@ function deletePage(pageId) {
         onPointerDown={interactive && object.type !== "group" ? (event) => moveObject(event, object) : undefined}
         onClick={interactive && object.type !== "group" && ["select", "multi", "node", "envelope"].includes(activeTool) ? (event) => {
           event.stopPropagation();
-          const targetId = object.groupId && !groupEditMode ? object.groupId : object.id;
+          const rawTargetId = object.groupId && !groupEditMode ? object.groupId : object.id;
+          const contourRoot = findContourRoot(objects, rawTargetId);
+          const blendRoot = findBlendRoot(objects, rawTargetId);
+          const liveRoot = blendRoot ?? contourRoot;
+          // Ctrl/Cmd+click on a blend endpoint selects just that endpoint for independent editing.
+          if (blendRoot && (event.ctrlKey || event.metaKey)) {
+            if (object.id === blendRoot.id) selectObject(blendRoot.id);
+            else if (object.id === blendRoot.blendTargetId) selectObject(blendRoot.blendTargetId);
+            else selectObject(blendRoot.id, true);
+            return;
+          }
+          const targetId = liveRoot ? liveRoot.id : rawTargetId;
           if (event.shiftKey || event.ctrlKey || event.metaKey || activeTool === "multi") selectObject(targetId, true);
           else if (selectedId !== targetId || selectedIds.length !== 1) selectObject(targetId);
         } : undefined}
@@ -5314,13 +6047,26 @@ function deletePage(pageId) {
                 </>}
                 {activeTool === "polygon" && <label className="vector-stroke-control">Polygon sides<input aria-label="Polygon sides" type="number" min="3" max="32" step="1" value={polygonSides} onChange={(event) => setPolygonSides(Math.max(3, Math.min(32, Number(event.target.value) || 3)))} /></label>}
                 {activeTool === "contour" && <>
-                  <label className="vector-stroke-control">Contour distance<input aria-label="Contour distance" type="number" min="1" max="200" step="1" value={contourDistance} onChange={(event) => setContourDistance(Math.max(1, Math.min(200, Number(event.target.value) || 1)))} /></label>
+                  <label className="vector-stroke-control">Contour distance<input aria-label="Contour distance" type="number" min="0.01" max={formatUnitValue(200, sizeUnit)} step={Math.max(0.01, fromCssPixels(1, sizeUnit))} value={contourDistanceDisplay} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next) setContourDistance(Math.max(1, Math.min(200, next))); }} /><span>{sizeUnit}</span></label>
                   <label className="vector-stroke-control">Contour steps<input aria-label="Contour steps" type="number" min="1" max="10" step="1" value={contourSteps} onChange={(event) => setContourSteps(Math.max(1, Math.min(10, Number(event.target.value) || 1)))} /></label>
-                  <label className="vector-stroke-control">Direction<select aria-label="Contour direction" value={contourDirection} onChange={(event) => setContourDirection(event.target.value)}><option value="outward">Outward</option><option value="inward">Inward</option></select></label>
-                  <button type="button" disabled={selectedIds.length !== 1 || selectedObject?.type !== "shape"} onClick={createContours}>Create Contour</button>
+                  <label className="vector-stroke-control">Direction<select aria-label="Contour direction" value={contourDirection} onChange={(event) => setContourDirection(event.target.value)}><option value="outward">Outside</option><option value="inward">Inside</option></select></label>
+                  <button type="button" disabled={selectedIds.length === 0 || selectedIds.some((id) => { const obj = objects.find((o) => o.id === id); return !obj || obj.type !== "shape"; })} onClick={createContours}>Create Contour</button>
+                  {selectedIds.some((id) => { const obj = objects.find((o) => o.id === id); return Boolean(obj?.contourSourceId); }) && <>
+                    <button type="button" onClick={releaseContour}>Release</button>
+                    <button type="button" onClick={expandContour}>Expand</button>
+                  </>}
+                  {selectedIds.some((id) => Boolean(findContourRoot(objects, id))) && <>
+                    <button type="button" onClick={breakApartContour}>Break Apart</button>
+                  </>}
+                  <button type="button" onClick={() => { setObjects(objects.filter((object) => !selectedIds.includes(object.id))); setSelectedIds([]); setSelectedId(null); setVectorMessage("Selected objects removed."); }}>Remove</button>
                 </>}
                 {activeTool === "blend" && <>
                   <label className="vector-stroke-control">Blend steps<input aria-label="Blend steps" type="number" min="1" max="64" step="1" value={blendSteps} onChange={(event) => setBlendSteps(Math.max(1, Math.min(64, Number(event.target.value) || 1)))} /></label>
+                  <label className="vector-stroke-control">Spacing<select aria-label="Blend spacing mode" value={blendSpacingMode} onChange={(event) => setBlendSpacingMode(event.target.value)}><option value="steps">CorelDRAW compatible</option><option value="equal-gap">Equal visual gap</option><option value="distance">Path distance</option></select></label>
+                  {blendSpacingMode === "distance" && <label className="vector-stroke-control">Distance<input aria-label="Blend distance" type="number" min="0.1" step="0.1" value={blendDistance} onChange={(event) => setBlendDistance(Math.max(0.1, Number(event.target.value) || 0.1))} /></label>}
+                  <label className="vector-stroke-control">Rotation<input aria-label="Blend rotation" type="number" step="0.1" value={blendRotation} onChange={(event) => setBlendRotation(Number(event.target.value) || 0)} /></label>
+                  <label className="vector-stroke-control">Orientation<select aria-label="Blend orientation" value={blendOrientation} onChange={(event) => setBlendOrientation(event.target.value)}><option value="fixed">Fixed</option><option value="along-path">Along Path</option></select></label>
+                  {selectedIds.some((id) => Boolean(findBlendRoot(objects, id))) && <button type="button" onClick={breakApartBlend}>Break Apart</button>}
                   <button type="button" disabled={selectedIds.length !== 2} onClick={() => createBlend()}>Create Blend</button>
                 </>}
                 {activeTool === "knife" && <p className="vector-draft-status">Select closed vector shapes, then drag a line across them to split.</p>}
@@ -5354,8 +6100,8 @@ function deletePage(pageId) {
                 <button type="button" disabled={!canBreakApartSelectedVector} onClick={breakApartSelectedVector}>Break Apart</button>
                 <label className="effect-toggle" title="Layers are ordered back to front. When checked, the frontmost selected object cuts the objects behind it."><input type="checkbox" checked={trimTopIsCutter} onChange={(event) => setTrimTopIsCutter(event.target.checked)} />Use top layer as Trim cutter</label>
                 <label className="effect-toggle"><input type="checkbox" checked={keepTrimCutter} onChange={(event) => setKeepTrimCutter(event.target.checked)} />Keep cutter after Trim</label>
-                {selectedObject?.shape === "custom" && <>
-                  <button type="button" onClick={downloadSelectedVectorSvg}>Export selected vector as editable SVG</button>
+                {(selectedObject?.shape === "custom" || Boolean(findBlendRoot(objects, selectedObject?.id))) && <>
+                  <button type="button" onClick={downloadSelectedVectorSvg}>{findBlendRoot(objects, selectedObject?.id) ? "Export selected Blend as editable SVG" : "Export selected vector as editable SVG"}</button>
                   <div className="editor-menu-actions">
                     <button type="button" onClick={addNodeToSelectedPath}>Add node</button>
                     <button type="button" disabled={!selectedNodeIndices.length && selectedNodeIndex == null} onClick={removeSelectedNode}>Delete node</button>
@@ -5532,6 +6278,7 @@ function deletePage(pageId) {
             <button type="button" title="New project" onClick={createNewProject}><ToolIcon name="new" /><span className="command-label">New</span></button>
             <button type="button" title="Open project file" onClick={openProjectFile}><ToolIcon name="open" /><span className="command-label">Open</span></button>
             <button type="button" title="Save project file" onClick={saveProjectFile}><ToolIcon name="save" /><span className="command-label">Save</span></button>
+            <button type="button" title="Save project as a new QPM file" onClick={saveProjectAs}><ToolIcon name="save" /><span className="command-label">Save As</span></button>
             <span className="command-divider" />
             <button type="button" title="Undo" aria-label="Undo" disabled={!history.length && !pathDraft?.length} onClick={undo}><ToolIcon name="undo" /><span className="command-label">Undo</span></button>
             <button type="button" title="Redo" aria-label="Redo" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /><span className="command-label">Redo</span></button>
@@ -5552,6 +6299,8 @@ function deletePage(pageId) {
             <button type="button" title="Add a page" onClick={addPage}><ToolIcon name="new" /><span className="command-label">Add Page</span></button>
             <button type="button" className="page-setup-action" title="Document size, units, print resolution, and background" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}><ToolIcon name="settings" /><span className="command-label">Page Setup</span><small>{pageSizeSummary} · {printDpi} DPI</small></button>
           </div>
+        </div>
+        <div className="editor-property-bar">
           <div className="editor-context-toolbar" role="group" aria-label="Contextual properties">
             {selectedIds.length > 1 && <>
               <span className="context-object-label">Vector operations</span>
@@ -5585,14 +6334,41 @@ function deletePage(pageId) {
             </>}
             {activeTool === "contour" && <>
               <span className="context-object-label">Contour</span>
-              <label title="Offset distance">Distance<input aria-label="Contour distance" type="number" min="1" max="200" value={contourDistance} onChange={(event) => setContourDistance(Math.max(1, Math.min(200, Number(event.target.value) || 1)))} /><small>px</small></label>
+              <label title="Offset distance">Distance<input aria-label="Contour distance" type="number" min="0.01" max={formatUnitValue(200, sizeUnit)} step={Math.max(0.01, fromCssPixels(1, sizeUnit))} value={contourDistanceDisplay} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next) setContourDistance(Math.max(1, Math.min(200, next))); }} /><span>{sizeUnit}</span></label>
               <label title="Contour steps">Steps<input aria-label="Contour steps" type="number" min="1" max="10" value={contourSteps} onChange={(event) => setContourSteps(Math.max(1, Math.min(10, Number(event.target.value) || 1)))} /></label>
-              <select aria-label="Contour direction" value={contourDirection} onChange={(event) => setContourDirection(event.target.value)}><option value="outward">Outward</option><option value="inward">Inward</option></select>
-              <button type="button" disabled={selectedIds.length !== 1 || selectedObject?.type !== "shape"} onClick={createContours}>Create Contour</button>
+              <select aria-label="Contour direction" value={contourDirection} onChange={(event) => setContourDirection(event.target.value)}><option value="outward">Outside</option><option value="inward">Inside</option></select>
+              <button type="button" disabled={selectedIds.length === 0 || selectedIds.some((id) => { const obj = objects.find((o) => o.id === id); return !obj || obj.type !== "shape"; })} onClick={createContours}>Create Contour</button>
+              {selectedIds.some((id) => { const obj = objects.find((o) => o.id === id); return Boolean(obj?.contourSourceId); }) && <>
+                <button type="button" onClick={releaseContour}>Release</button>
+                <button type="button" onClick={expandContour}>Expand</button>
+              </>}
+              {selectedIds.some((id) => Boolean(findContourRoot(objects, id))) && <>
+                <button type="button" onClick={breakApartContour}>Break Apart</button>
+              </>}
             </>}
             {activeTool === "blend" && <>
               <span className="context-object-label">Blend</span>
               <label title="Blend steps">Steps<input aria-label="Blend steps" type="number" min="1" max="64" value={blendSteps} onChange={(event) => setBlendSteps(Math.max(1, Math.min(64, Number(event.target.value) || 1)))} /></label>
+              <label title="Blend spacing">Mode<select aria-label="Blend spacing mode" value={blendSpacingMode} onChange={(event) => setBlendSpacingMode(event.target.value)}><option value="steps">CorelDRAW compatible</option><option value="equal-gap">Equal visual gap</option><option value="distance">Path distance</option></select></label>
+              {blendSpacingMode === "distance" && <label title="Blend distance">Distance<input aria-label="Blend distance" type="number" min="0.1" step="0.1" value={blendDistance} onChange={(event) => setBlendDistance(Math.max(0.1, Number(event.target.value) || 0.1))} /></label>}
+              <label title="Shape progression acceleration from -100 to 100">Object accel<input aria-label="Blend object acceleration" type="number" min="-100" max="100" value={blendObjectAcceleration} onChange={(event) => setBlendObjectAcceleration(Math.max(-100, Math.min(100, Number(event.target.value) || 0)))} /></label>
+              <label title="Color progression acceleration from -100 to 100">Color accel<input aria-label="Blend color acceleration" type="number" min="-100" max="100" value={blendColorAcceleration} onChange={(event) => setBlendColorAcceleration(Math.max(-100, Math.min(100, Number(event.target.value) || 0)))} /></label>
+              <label title="Intermediate fill and outline hue route">Color<select aria-label="Blend color progression" value={blendColorProgression} onChange={(event) => setBlendColorProgression(event.target.value)}><option value="direct">Direct</option><option value="clockwise">Clockwise</option><option value="counterclockwise">Counterclockwise</option></select></label>
+              <label title="Rotate target node correspondence for closed matching paths">Node map<input aria-label="Blend node mapping offset" type="number" min="-128" max="128" value={blendNodeOffset} onChange={(event) => setBlendNodeOffset(Number(event.target.value) || 0)} /></label>
+              {selectedIds.some((id) => Boolean(findBlendRoot(objects, id))) && <>
+                <button type="button" onClick={breakApartBlend}>Break Apart</button>
+                <button type="button" onClick={() => { const root = objects.find((o) => o.isBlendSource && selectedIds.some((id) => id === o.id || id === o.blendTargetId)); if (root) selectObject(root.id); }}>Show Start</button>
+                <button type="button" onClick={() => { const root = objects.find((o) => o.isBlendSource && selectedIds.some((id) => id === o.id || id === o.blendTargetId)); if (root?.blendTargetId) selectObject(root.blendTargetId); }}>Show End</button>
+                <select aria-label="Replacement blend endpoint" value={blendEndpointPickId} onChange={(event) => setBlendEndpointPickId(event.target.value)}><option value="">Choose replacement shape…</option>{objects.filter((object) => object.type === "shape" && !object.blendGroupId && ["custom", ...primitiveVectorShapes].includes(object.shape)).map((object) => <option key={object.id} value={object.id}>{object.shape} · {object.id}</option>)}</select>
+                <button type="button" disabled={!blendEndpointPickId} onClick={() => replaceBlendEndpoint("start")}>New Start</button>
+                <button type="button" disabled={!blendEndpointPickId} onClick={() => replaceBlendEndpoint("end")}>New End</button>
+                <select aria-label="Split blend at intermediate" value={blendSplitPickId} onChange={(event) => setBlendSplitPickId(event.target.value)}><option value="">Split at intermediate…</option>{blendGroupMembers(objects, selectedBlendRoot ?? objects.find((o) => o.isBlendSource && o.blendGroupId === (selectedIds.length ? (objects.find((o) => o.id === selectedIds[0])?.blendGroupId ?? null) : null)).blendMemberIds ?? []).filter((m) => m && m.blendStep && m.id !== (selectedBlendRoot?.id ?? null) && m.id !== (selectedBlendRoot?.blendTargetId ?? null)).map((m) => <option key={m.id} value={m.id}>{`Step ${m.blendStep}`}</option>)}</select>
+                <button type="button" disabled={!blendSplitPickId} onClick={splitBlend}>Split Blend</button>
+                <select aria-label="Add object to blend" value={blendCompoundPickId} onChange={(event) => setBlendCompoundPickId(event.target.value)}><option value="">Add object to blend…</option>{objects.filter((object) => object.type === "shape" && !object.blendGroupId && isBlendCompatible(object) && object.id !== selectedIds[0] && object.id !== (objects.find((o) => o.id === selectedIds[0])?.blendTargetId ?? null)).map((object) => <option key={object.id} value={object.id}>{object.shape} · {object.id}</option>)}</select>
+                <button type="button" disabled={!blendCompoundPickId} onClick={compoundBlend}>Compound Blend</button>
+                <select aria-label="Copy blend attributes from" value={blendCopyPickId} onChange={(event) => setBlendCopyPickId(event.target.value)}><option value="">Copy attributes from…</option>{objects.filter((object) => object.isBlendSource && object.blendGroupId && object.id !== selectedIds[0]).map((object) => <option key={object.id} value={object.id}>{`Blend · ${object.id}`}</option>)}</select>
+                <button type="button" disabled={!blendCopyPickId} onClick={copyBlendAttributes}>Copy Blend Attributes</button>
+              </>}
               <button type="button" disabled={selectedIds.length !== 2} onClick={() => createBlend()}>Create Blend</button>
             </>}
             {activeTool === "envelope" && selectedObject?.shape === "custom" && <span className="context-object-label">Drag the four corner handles to deform the vector</span>}
@@ -5601,10 +6377,10 @@ function deletePage(pageId) {
             {selectedObject ? <>
               <span className="context-object-label">{selectedIds.length > 1 ? `${selectedIds.length} objects` : `${selectedObject.type} selected`}</span>
               {selectedIds.length === 1 && <>
-                <label title="Horizontal position">X<input aria-label="Selected object X position" type="number" step="0.1" value={selectedObject.x ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ x: Number(event.target.value) || 0 })} /><small>%</small></label>
-                <label title="Vertical position">Y<input aria-label="Selected object Y position" type="number" step="0.1" value={selectedObject.y ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ y: Number(event.target.value) || 0 })} /><small>%</small></label>
-                {selectedObject.width != null && <label title="Object width">W<input aria-label="Selected object width" type="number" min="0.1" step="0.1" value={selectedObject.width} onFocus={saveHistory} onChange={(event) => updateSelected({ width: Math.max(0.1, Number(event.target.value) || 0.1) })} /><small>%</small></label>}
-                {selectedObject.height != null && <label title="Object height">H<input aria-label="Selected object height" type="number" min="0.1" step="0.1" value={selectedObject.height} onFocus={saveHistory} onChange={(event) => updateSelected({ height: Math.max(0.1, Number(event.target.value) || 0.1) })} /><small>%</small></label>}
+                <label title="Horizontal center position">X<input aria-label="Selected object X position" type="number" step="0.1" value={Number(fromCssPixels(((selectedObject.x ?? 0) / 100) * dimensions.width, sizeUnit).toFixed(2))} onFocus={saveHistory} onChange={(event) => updateSelected({ x: (toCssPixels(event.target.value, sizeUnit) / dimensions.width) * 100 })} /><small>{sizeUnit}</small></label>
+                <label title="Vertical center position">Y<input aria-label="Selected object Y position" type="number" step="0.1" value={Number(fromCssPixels(((selectedObject.y ?? 0) / 100) * dimensions.height, sizeUnit).toFixed(2))} onFocus={saveHistory} onChange={(event) => updateSelected({ y: (toCssPixels(event.target.value, sizeUnit) / dimensions.height) * 100 })} /><small>{sizeUnit}</small></label>
+                {selectedObject.width != null && <label title="Object width">W<input aria-label="Selected object width" type="number" min="0.1" step="0.1" value={Number(fromCssPixels((selectedObject.width / 100) * dimensions.width, sizeUnit).toFixed(2))} onFocus={saveHistory} onChange={(event) => updateSelected({ width: Math.max(0.1, (toCssPixels(event.target.value, sizeUnit) / dimensions.width) * 100) })} /><small>{sizeUnit}</small></label>}
+                {selectedObject.height != null && <label title="Object height">H<input aria-label="Selected object height" type="number" min="0.1" step="0.1" value={Number(fromCssPixels((selectedObject.height / 100) * dimensions.height, sizeUnit).toFixed(2))} onFocus={saveHistory} onChange={(event) => updateSelected({ height: Math.max(0.1, (toCssPixels(event.target.value, sizeUnit) / dimensions.height) * 100) })} /><small>{sizeUnit}</small></label>}
                 <label title="Rotation"><ToolIcon name="rotate" /><input aria-label="Selected object rotation" type="number" step="1" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /><small>°</small></label>
                 <label title="Object opacity"><ToolIcon name="opacity" /><input aria-label="Selected object opacity" type="number" min="0" max="100" value={selectedObject.opacity ?? 100} onFocus={saveHistory} onChange={(event) => updateSelected({ opacity: Math.max(0, Math.min(100, Number(event.target.value) || 0)) })} /><small>%</small></label>
                 {selectedObject.type === "text" && <>
@@ -5628,7 +6404,16 @@ function deletePage(pageId) {
                 <button type="button" title="Group selected objects" onClick={groupSelected}>Group</button>
                 <button type="button" title="Delete selected objects" onClick={deleteSelectedObjects}>Delete</button>
               </>}
-            </> : <span className="context-empty">{activeTool === "select" ? "Select an object to edit its properties" : `Active tool: ${activeTool}`}</span>}
+            </> : <>
+              <span className="context-object-label">Page properties</span>
+              <button type="button" title="Page size, orientation, resolution, and background" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}>Page Size · {pageSizeSummary}</button>
+              <label title="Page width">W<input aria-label="Page width" type="number" readOnly value={Number(fromCssPixels(dimensions.width, sizeUnit).toFixed(2))} /><small>{sizeUnit}</small></label>
+              <label title="Page height">H<input aria-label="Page height" type="number" readOnly value={Number(fromCssPixels(dimensions.height, sizeUnit).toFixed(2))} /><small>{sizeUnit}</small></label>
+              <span className="context-object-label">{pageOrientation}</span>
+              <label title="Document measurement units">Units<select aria-label="Document measurement units" value={sizeUnit} onChange={(event) => setSizeUnit(event.target.value)}>{["px", "mm", "cm", "in", "pt"].map((unit) => <option key={unit} value={unit}>{unit}</option>)}</select></label>
+              <label className="context-color" title="Page background"><ToolIcon name="fill" /><input type="color" aria-label="Page background color" value={background} onChange={(event) => setBackground(event.target.value)} /></label>
+              <span className="context-empty">{activeTool === "select" ? "No object selected" : `Active tool: ${activeTool}`}</span>
+            </>}
             <button type="button" className="properties-collapse-toggle" title={desktopPropertiesCollapsed ? "Show right properties panel" : "Hide right properties panel"} aria-label={desktopPropertiesCollapsed ? "Show properties panel" : "Hide properties panel"} aria-pressed={!desktopPropertiesCollapsed} onClick={() => setDesktopPropertiesCollapsed((collapsed) => !collapsed)}>{desktopPropertiesCollapsed ? "▤" : "▥"}</button>
           </div>
         </div>
@@ -5712,7 +6497,7 @@ function deletePage(pageId) {
                 />
                 {guidePlacementAxis && <div className="guideline-placement-status" role="status">{`Tap or click the workspace to place a ${guidePlacementAxis} guideline. Press Esc to cancel.`}</div>}
               <div className="workspace-plane" role="group" aria-label="Pasteboard workspace" data-workspace-extent={WORKSPACE_EXTENT} style={{ width: `${workspaceCanvas.width}px`, height: `${workspaceCanvas.height}px`, transform: "translate(-50%, -50%)" }}>
-          <div ref={canvasRef} className={`poster-canvas tool-${activeTool}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: background, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) dragRef.current = null; setSelectionMarquee(null); setShapeDraftState(null); envelopeDragRef.current = null; }}>
+          <div ref={canvasRef} className={`poster-canvas tool-${activeTool}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: background, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) dragRef.current = null; blendPreviewRef.current = null; setSelectionMarquee(null); setShapeDraftState(null); envelopeDragRef.current = null; }}>
                 <div className="poster-artwork">
                   {activeBackgroundImage && <img className="poster-background-image" src={activeBackgroundImage} alt="" draggable="false" />}
                   {backgroundOverlayEnabled && <div className="poster-background-overlay" style={{ opacity: backgroundOverlayOpacity / 100 }} />}
@@ -5740,6 +6525,10 @@ function deletePage(pageId) {
                     {shapeDraft.tool === "ellipse" && <ellipse cx={shapeDraftBounds.x + shapeDraftBounds.width / 2} cy={shapeDraftBounds.y + shapeDraftBounds.height / 2} rx={shapeDraftBounds.width / 2} ry={shapeDraftBounds.height / 2} fill={fillEnabled ? `${vectorFill}66` : "none"} stroke={strokeEnabled ? vectorStroke : "none"} strokeWidth="0.4" vectorEffect="non-scaling-stroke" />}
                     {shapeDraft.tool === "polygon" && <polygon points={polygonDraftPoints} fill={fillEnabled ? `${vectorFill}66` : "none"} stroke={strokeEnabled ? vectorStroke : "none"} strokeWidth="0.4" vectorEffect="non-scaling-stroke" />}
                     {shapeDraft.tool === "knife" && <line x1={shapeDraft.start.x} y1={shapeDraft.start.y} x2={shapeDraft.point.x} y2={shapeDraft.point.y} stroke="#da4936" strokeWidth="0.45" vectorEffect="non-scaling-stroke" />}
+                  </svg>}
+                  {blendPreviewRef.current && <svg className="blend-drag-preview" viewBox="0 0 100 100" preserveAspectRatio="none">
+                    <line x1={blendPreviewRef.current.sourceX ?? 50} y1={blendPreviewRef.current.sourceY ?? 50} x2={blendPreviewRef.current.targetPoint.x} y2={blendPreviewRef.current.targetPoint.y} stroke="#007acc" strokeWidth="0.4" strokeDasharray="2,2" vectorEffect="non-scaling-stroke" />
+                    <circle cx={blendPreviewRef.current.sourceX ?? 50} cy={blendPreviewRef.current.sourceY ?? 50} r="1.5" fill="#007acc" />
                   </svg>}
                   {selectionMarquee && <div className="selection-marquee" style={{ left: `${Math.min(selectionMarquee.startX, selectionMarquee.x)}%`, top: `${Math.min(selectionMarquee.startY, selectionMarquee.y)}%`, width: `${Math.abs(selectionMarquee.x - selectionMarquee.startX)}%`, height: `${Math.abs(selectionMarquee.y - selectionMarquee.startY)}%` }} />}
                   {canvasTextEdit && activeCanvasTextObject && <div
