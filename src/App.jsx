@@ -42,11 +42,70 @@ const canvasSizes = {
   "Instagram Post 1080x1080": { width: 1080, height: 1080 },
   "YouTube Thumbnail 1280x720": { width: 1280, height: 720 },
   "Instagram Story 1080x1920": { width: 1080, height: 1920 },
-  "A4 Portrait": { width: 794, height: 1123, widthIn: 210 / 25.4, heightIn: 297 / 25.4 },
-  "A4 Landscape": { width: 1123, height: 794, widthIn: 297 / 25.4, heightIn: 210 / 25.4 },
-  "A3 Portrait": { width: 1123, height: 1587, widthIn: 297 / 25.4, heightIn: 420 / 25.4 },
-  "A3 Landscape": { width: 1587, height: 1123, widthIn: 420 / 25.4, heightIn: 297 / 25.4 },
-  "Square 1080x1080": { width: 1080, height: 1080 },
+  "ISO A0 Portrait": { width: 3178, height: 4492, widthIn: 3178 / CSS_PIXELS_PER_INCH, heightIn: 4492 / CSS_PIXELS_PER_INCH },
+  "ISO A0 Landscape": { width: 4492, height: 3178, widthIn: 4492 / CSS_PIXELS_PER_INCH, heightIn: 3178 / CSS_PIXELS_PER_INCH },
+  "ISO A1 Portrait": { width: 2245, height: 3178, widthIn: 2245 / CSS_PIXELS_PER_INCH, heightIn: 3178 / CSS_PIXELS_PER_INCH },
+  "ISO A1 Landscape": { width: 3178, height: 2245, widthIn: 3178 / CSS_PIXELS_PER_INCH, heightIn: 2245 / CSS_PIXELS_PER_INCH },
+  "ISO A2 Portrait": { width: 1587, height: 2245, widthIn: 1587 / CSS_PIXELS_PER_INCH, heightIn: 2245 / CSS_PIXELS_PER_INCH },
+  "ISO A2 Landscape": { width: 2245, height: 1587, widthIn: 2245 / CSS_PIXELS_PER_INCH, heightIn: 1587 / CSS_PIXELS_PER_INCH },
+  "ISO A3 Portrait": { width: 1123, height: 1587, widthIn: 1123 / CSS_PIXELS_PER_INCH, heightIn: 1587 / CSS_PIXELS_PER_INCH },
+  "ISO A3 Landscape": { width: 1587, height: 1123, widthIn: 1587 / CSS_PIXELS_PER_INCH, heightIn: 1123 / CSS_PIXELS_PER_INCH },
+  "ISO A4 Portrait": { width: 794, height: 1123, widthIn: 794 / CSS_PIXELS_PER_INCH, heightIn: 1123 / CSS_PIXELS_PER_INCH },
+  "ISO A4 Landscape": { width: 1123, height: 794, widthIn: 1123 / CSS_PIXELS_PER_INCH, heightIn: 794 / CSS_PIXELS_PER_INCH },
+  "ISO A5 Portrait": { width: 559, height: 794, widthIn: 559 / CSS_PIXELS_PER_INCH, heightIn: 794 / CSS_PIXELS_PER_INCH },
+  "ISO A5 Landscape": { width: 794, height: 559, widthIn: 794 / CSS_PIXELS_PER_INCH, heightIn: 559 / CSS_PIXELS_PER_INCH },
+  "ISO A6 Portrait": { width: 397, height: 559, widthIn: 397 / CSS_PIXELS_PER_INCH, heightIn: 559 / CSS_PIXELS_PER_INCH },
+  "ISO A6 Landscape": { width: 559, height: 397, widthIn: 559 / CSS_PIXELS_PER_INCH, heightIn: 397 / CSS_PIXELS_PER_INCH },
+  "ISO A7 Portrait": { width: 280, height: 397, widthIn: 280 / CSS_PIXELS_PER_INCH, heightIn: 397 / CSS_PIXELS_PER_INCH },
+  "ISO A7 Landscape": { width: 397, height: 280, widthIn: 397 / CSS_PIXELS_PER_INCH, heightIn: 280 / CSS_PIXELS_PER_INCH },
+  "ISO A8 Portrait": { width: 197, height: 280, widthIn: 197 / CSS_PIXELS_PER_INCH, heightIn: 280 / CSS_PIXELS_PER_INCH },
+  "ISO A8 Landscape": { width: 280, height: 197, widthIn: 280 / CSS_PIXELS_PER_INCH, heightIn: 197 / CSS_PIXELS_PER_INCH },
+  "ISO B4 Portrait": { width: 945, height: 1334, widthIn: 945 / CSS_PIXELS_PER_INCH, heightIn: 1334 / CSS_PIXELS_PER_INCH },
+  "ISO B4 Landscape": { width: 1334, height: 945, widthIn: 1334 / CSS_PIXELS_PER_INCH, heightIn: 945 / CSS_PIXELS_PER_INCH },
+  "ISO B5 Portrait": { width: 665, height: 945, widthIn: 665 / CSS_PIXELS_PER_INCH, heightIn: 945 / CSS_PIXELS_PER_INCH },
+  "ISO B5 Landscape": { width: 945, height: 665, widthIn: 945 / CSS_PIXELS_PER_INCH, heightIn: 665 / CSS_PIXELS_PER_INCH },
+  "ISO B0 Portrait": { width: 3780, height: 5343, widthIn: 3780 / CSS_PIXELS_PER_INCH, heightIn: 5343 / CSS_PIXELS_PER_INCH },
+  "ISO B0 Landscape": { width: 5343, height: 3780, widthIn: 5343 / CSS_PIXELS_PER_INCH, heightIn: 3780 / CSS_PIXELS_PER_INCH },
+  "ISO B1 Portrait": { width: 2672, height: 3780, widthIn: 2672 / CSS_PIXELS_PER_INCH, heightIn: 3780 / CSS_PIXELS_PER_INCH },
+  "ISO B1 Landscape": { width: 3780, height: 2672, widthIn: 3780 / CSS_PIXELS_PER_INCH, heightIn: 2672 / CSS_PIXELS_PER_INCH },
+  "ISO B2 Portrait": { width: 1890, height: 2672, widthIn: 1890 / CSS_PIXELS_PER_INCH, heightIn: 2672 / CSS_PIXELS_PER_INCH },
+  "ISO B2 Landscape": { width: 2672, height: 1890, widthIn: 2672 / CSS_PIXELS_PER_INCH, heightIn: 1890 / CSS_PIXELS_PER_INCH },
+  "ISO B3 Portrait": { width: 1333, height: 1890, widthIn: 1333 / CSS_PIXELS_PER_INCH, heightIn: 1890 / CSS_PIXELS_PER_INCH },
+  "ISO B3 Landscape": { width: 1890, height: 1333, widthIn: 1890 / CSS_PIXELS_PER_INCH, heightIn: 1333 / CSS_PIXELS_PER_INCH },
+  "ISO B6 Portrait": { width: 472, height: 665, widthIn: 472 / CSS_PIXELS_PER_INCH, heightIn: 665 / CSS_PIXELS_PER_INCH },
+  "ISO B6 Landscape": { width: 665, height: 472, widthIn: 665 / CSS_PIXELS_PER_INCH, heightIn: 472 / CSS_PIXELS_PER_INCH },
+  "ISO C4 Portrait": { width: 866, height: 1225, widthIn: 866 / CSS_PIXELS_PER_INCH, heightIn: 1225 / CSS_PIXELS_PER_INCH },
+  "ISO C4 Landscape": { width: 1225, height: 866, widthIn: 1225 / CSS_PIXELS_PER_INCH, heightIn: 866 / CSS_PIXELS_PER_INCH },
+  "ISO C5 Portrait": { width: 612, height: 866, widthIn: 612 / CSS_PIXELS_PER_INCH, heightIn: 866 / CSS_PIXELS_PER_INCH },
+  "ISO C5 Landscape": { width: 866, height: 612, widthIn: 866 / CSS_PIXELS_PER_INCH, heightIn: 612 / CSS_PIXELS_PER_INCH },
+  "ISO C3 Portrait": { width: 1224, height: 1729, widthIn: 1224 / CSS_PIXELS_PER_INCH, heightIn: 1729 / CSS_PIXELS_PER_INCH },
+  "ISO C3 Landscape": { width: 1729, height: 1224, widthIn: 1729 / CSS_PIXELS_PER_INCH, heightIn: 1224 / CSS_PIXELS_PER_INCH },
+  "ISO C6 Portrait": { width: 431, height: 612, widthIn: 431 / CSS_PIXELS_PER_INCH, heightIn: 612 / CSS_PIXELS_PER_INCH },
+  "ISO C6 Landscape": { width: 612, height: 431, widthIn: 612 / CSS_PIXELS_PER_INCH, heightIn: 431 / CSS_PIXELS_PER_INCH },
+  "North American Letter": { width: 816, height: 1056, widthIn: 816 / CSS_PIXELS_PER_INCH, heightIn: 1056 / CSS_PIXELS_PER_INCH },
+  "North American Letter Landscape": { width: 1056, height: 816, widthIn: 1056 / CSS_PIXELS_PER_INCH, heightIn: 816 / CSS_PIXELS_PER_INCH },
+  "North American Legal": { width: 816, height: 1344, widthIn: 816 / CSS_PIXELS_PER_INCH, heightIn: 1344 / CSS_PIXELS_PER_INCH },
+  "North American Legal Landscape": { width: 1344, height: 816, widthIn: 1344 / CSS_PIXELS_PER_INCH, heightIn: 816 / CSS_PIXELS_PER_INCH },
+  "North American Tabloid": { width: 1056, height: 1632, widthIn: 1056 / CSS_PIXELS_PER_INCH, heightIn: 1632 / CSS_PIXELS_PER_INCH },
+  "North American Tabloid Landscape": { width: 1632, height: 1056, widthIn: 1632 / CSS_PIXELS_PER_INCH, heightIn: 1056 / CSS_PIXELS_PER_INCH },
+  "North American Ledger": { width: 1632, height: 1056, widthIn: 1632 / CSS_PIXELS_PER_INCH, heightIn: 1056 / CSS_PIXELS_PER_INCH },
+  "North American Ledger Landscape": { width: 1056, height: 1632, widthIn: 1056 / CSS_PIXELS_PER_INCH, heightIn: 1632 / CSS_PIXELS_PER_INCH },
+  "North American Executive": { width: 696, height: 1008, widthIn: 696 / CSS_PIXELS_PER_INCH, heightIn: 1008 / CSS_PIXELS_PER_INCH },
+  "North American Executive Landscape": { width: 1008, height: 696, widthIn: 1008 / CSS_PIXELS_PER_INCH, heightIn: 696 / CSS_PIXELS_PER_INCH },
+  "North American Statement": { width: 528, height: 816, widthIn: 528 / CSS_PIXELS_PER_INCH, heightIn: 816 / CSS_PIXELS_PER_INCH },
+  "North American Statement Landscape": { width: 816, height: 528, widthIn: 816 / CSS_PIXELS_PER_INCH, heightIn: 528 / CSS_PIXELS_PER_INCH },
+  "YouTube Channel Banner": { width: 2560, height: 1440 },
+  "YouTube Profile Image": { width: 800, height: 800 },
+  "Facebook Cover": { width: 851, height: 315 },
+  "LinkedIn Banner": { width: 1584, height: 396 },
+  "X/Twitter Post": { width: 1600, height: 900 },
+  "Pinterest Pin": { width: 1000, height: 1500 },
+  "Instagram Portrait": { width: 1080, height: 1350 },
+  "Facebook Post": { width: 1200, height: 630 },
+  "Facebook Square": { width: 1080, height: 1080 },
+  "Facebook Story": { width: 1080, height: 1920 },
+  "LinkedIn Post": { width: 1200, height: 627 },
+  "WhatsApp Status": { width: 1080, height: 1920 },
 };
 
 const fontOptions = [
@@ -679,9 +738,9 @@ function ShapeArtwork({ shape, color, className }) {
 
 function App() {
   const [editor, setEditor] = useState(true);
-  const [canvasSize, setCanvasSize] = useState("A4 Portrait");
-  const [customWidth, setCustomWidth] = useState(canvasSizes["A4 Portrait"].width);
-  const [customHeight, setCustomHeight] = useState(canvasSizes["A4 Portrait"].height);
+  const [canvasSize, setCanvasSize] = useState("ISO A4 Portrait");
+  const [customWidth, setCustomWidth] = useState(canvasSizes["ISO A4 Portrait"].width);
+  const [customHeight, setCustomHeight] = useState(canvasSizes["ISO A4 Portrait"].height);
   const [sizeUnit, setSizeUnit] = useState("mm");
   const [printDpi, setPrintDpi] = useState(DEFAULT_PRINT_DPI);
   const [dimensionError, setDimensionError] = useState("");
@@ -760,7 +819,7 @@ const personalFontInputRef = useRef(null);
   const [vectorStrokeWidth, setVectorStrokeWidth] = useState(2);
   const [vectorOpacity, setVectorOpacity] = useState(100);
   const [paletteTarget, setPaletteTarget] = useState("fill");
-  const [fillEnabled, setFillEnabled] = useState(true);
+  const [fillEnabled, setFillEnabled] = useState(false);
   const [strokeEnabled, setStrokeEnabled] = useState(true);
   const [selectionMarquee, setSelectionMarquee] = useState(null);
   const [canvasViewOffset, setCanvasViewOffset] = useState({ x: 0, y: 0 });
@@ -1077,6 +1136,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     && selectedObjects[0]?.shape === "custom"
     && objectSupportsBoolean(selectedObjects[0])
     && Boolean(objectPolygonGeometry(selectedObjects[0])?.length > 1);
+  const canBreakApart = canBreakApartSelectedVector || selectedIds.some((id) => Boolean(findBlendRoot(objects, id)));
   const presetPhysicalSize = canvasSize === "Custom" ? null : getPresetPhysicalSize(canvasSizes[canvasSize]);
   const physicalSize = presetPhysicalSize ?? { widthIn: dimensions.width / CSS_PIXELS_PER_INCH, heightIn: dimensions.height / CSS_PIXELS_PER_INCH };
   const pageSizeSummary = `${formatUnitValue(physicalSize.widthIn * CSS_PIXELS_PER_INCH, sizeUnit)} × ${formatUnitValue(physicalSize.heightIn * CSS_PIXELS_PER_INCH, sizeUnit)} ${sizeUnit}`;
@@ -1215,7 +1275,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
       event.preventDefault();
       const bounds = workspace.getBoundingClientRect();
       const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? bounds.height : 1);
-      const nextZoom = clampCanvasZoom(canvasZoom * Math.pow(1.2, -delta / 100));
+      const nextZoom = clampCanvasZoom(canvasZoom * Math.pow(1.2, -delta / 100), fittedCanvas.scale);
       if (nextZoom === canvasZoom) return;
       setCanvasZoom(nextZoom);
       setCanvasViewOffset((current) => zoomOffsetAtPoint(
@@ -1225,7 +1285,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     };
     workspace.addEventListener("wheel", onWheel, { passive: false });
     return () => workspace.removeEventListener("wheel", onWheel);
-  }, [editor, canvasZoom, fittedCanvas.width, fittedCanvas.height, workspaceCanvas.width, workspaceCanvas.height]);
+  }, [editor, canvasZoom, fittedCanvas.width, fittedCanvas.height, fittedCanvas.scale, workspaceCanvas.width, workspaceCanvas.height]);
 
   useEffect(() => {
     if (!editor) return undefined;
@@ -1435,7 +1495,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   }
 
   function changeCanvasZoom(multiplier, anchorPoint = null) {
-    const nextZoom = clampCanvasZoom(canvasZoom * multiplier);
+    const nextZoom = clampCanvasZoom(canvasZoom * multiplier, fittedCanvas.scale);
     setCanvasZoom(nextZoom);
     const wrap = canvasWrapRef.current;
     const bounds = wrap?.getBoundingClientRect();
@@ -1449,7 +1509,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   }
 
   function zoomCanvasToActualSize() {
-    const nextZoom = clampCanvasZoom(1 / Math.max(fittedCanvas.scale, 0.001));
+    const nextZoom = clampCanvasZoom(1 / Math.max(fittedCanvas.scale, 0.001), fittedCanvas.scale);
     setCanvasZoom(nextZoom);
     setCanvasViewOffset((current) => clampCanvasViewOffset(current, nextZoom));
   }
@@ -1488,7 +1548,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     const right = Math.max(...boxes.map((box) => box.right));
     const bottom = Math.max(...boxes.map((box) => box.bottom));
     const fit = fitBoundsInViewport({ x: left, y: top, width: Math.max(0.01, right - left), height: Math.max(0.01, bottom - top) },
-      fittedCanvas.width, fittedCanvas.height, canvasViewportSize.width, canvasViewportSize.height, workspaceCanvas.width, workspaceCanvas.height);
+      fittedCanvas.width, fittedCanvas.height, canvasViewportSize.width, canvasViewportSize.height, workspaceCanvas.width, workspaceCanvas.height, fittedCanvas.scale);
     if (!fit) return;
     setCanvasZoom(fit.zoom);
     setCanvasViewOffset(fit.offset);
@@ -1762,9 +1822,9 @@ function deletePage(pageId) {
 }
 
   function resetPoster() {
-    setCanvasSize("A4 Portrait");
-    setCustomWidth(canvasSizes["A4 Portrait"].width);
-    setCustomHeight(canvasSizes["A4 Portrait"].height);
+    setCanvasSize("ISO A4 Portrait");
+    setCustomWidth(canvasSizes["ISO A4 Portrait"].width);
+    setCustomHeight(canvasSizes["ISO A4 Portrait"].height);
     setBackground("#ffffff");
     setBackgroundMode("solid");
     setBackgroundImage(null);
@@ -1964,6 +2024,13 @@ function deletePage(pageId) {
     else setCustomHeight(pixels);
   }
 
+  function updateCanvasDimensions(nextWidth, nextHeight) {
+    setCanvasSize("Custom");
+    setCustomWidth(nextWidth);
+    setCustomHeight(nextHeight);
+    setDimensionError("");
+  }
+
   function changeCanvasSize(nextSize) {
     if (nextSize === "Custom" && canvasSize !== "Custom") {
       setCustomWidth(physicalSize.widthIn * CSS_PIXELS_PER_INCH);
@@ -1983,10 +2050,10 @@ function deletePage(pageId) {
     }
     if (pageOrientation === orientation) return;
     const pairedPresets = {
-      "A4 Portrait": "A4 Landscape",
-      "A4 Landscape": "A4 Portrait",
-      "A3 Portrait": "A3 Landscape",
-      "A3 Landscape": "A3 Portrait",
+      "ISO A4 Portrait": "ISO A4 Landscape",
+      "ISO A4 Landscape": "ISO A4 Portrait",
+      "ISO A3 Portrait": "ISO A3 Landscape",
+      "ISO A3 Landscape": "ISO A3 Portrait",
     };
     if (pairedPresets[canvasSize]) {
       setCanvasSize(pairedPresets[canvasSize]);
@@ -3776,6 +3843,15 @@ function deletePage(pageId) {
     setVectorMessage(`Break Apart created ${created.length} editable vector components.`);
   }
 
+  function breakApartSelectedOrBlend() {
+    const hasBlendRoot = selectedIds.some((id) => Boolean(findBlendRoot(objects, id)));
+    if (hasBlendRoot) {
+      breakApartBlend();
+      return;
+    }
+    breakApartSelectedVector();
+  }
+
   function getCanvasPoint(event) {
     const bounds = canvasRef.current.getBoundingClientRect();
     const point = clientPointToPagePercent(event.clientX, event.clientY, bounds);
@@ -3964,11 +4040,6 @@ function deletePage(pageId) {
       dragRef.current = { type: "view-pan", pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, offset: canvasViewOffset };
       return;
     }
-    if (activeTool === "select" && canvasZoom > 1 && !event.target.closest(".canvas-object")) {
-      event.currentTarget.setPointerCapture(event.pointerId);
-      dragRef.current = { type: "view-pan", pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, offset: canvasViewOffset };
-      return;
-    }
     const point = getCanvasPoint(event);
     if (!point) return;
     // Track empty-space pointerdown for Smart Pick behavior.
@@ -4078,7 +4149,7 @@ function deletePage(pageId) {
       const points = [...canvasPointersRef.current.values()];
       if (points.length >= 2) {
         const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
-        const nextZoom = clampCanvasZoom(pinchRef.current.zoom * distance / pinchRef.current.distance);
+        const nextZoom = clampCanvasZoom(pinchRef.current.zoom * distance / pinchRef.current.distance, fittedCanvas.scale);
         setCanvasZoom(nextZoom);
         const center = { x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2 };
         const { bounds, center: startCenter } = pinchRef.current;
@@ -4214,6 +4285,8 @@ function deletePage(pageId) {
       if (dx < 4 && dy < 4) {
         selectObject(null);
         setActiveTool("select");
+        setShapeDraftState(null);
+        dragRef.current = null;
         return;
       }
     }
@@ -4358,6 +4431,10 @@ function deletePage(pageId) {
       } else if ((event.ctrlKey || event.metaKey) && event.altKey && event.key.toLowerCase() === "c") {
         event.preventDefault();
         copyBlendAttributes();
+      } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "p") {
+        event.preventDefault();
+        setBackgroundPanelOpen(true);
+        setDocumentSizeOpen(true);
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
         event.preventDefault();
         if (event.shiftKey) redo();
@@ -4733,14 +4810,14 @@ function deletePage(pageId) {
     const bounds = canvasRef.current.getBoundingClientRect();
     const point = clientPointToCanvas(event.clientX, event.clientY, bounds, drag.coordinateZoom ?? canvasZoom);
     if (!point) return;
-    if (drag.type === "resize-shape") {
-      const resized = resizeObjectFromCorner({
-        ...drag,
-        pointerX: point.x,
-        pointerY: point.y,
-      });
-      if (!resized) return;
-      setObjects((current) => updateObjectById(current, drag.id, {
+      if (drag.type === "resize-shape") {
+        const resized = resizeObjectFromCorner({
+          ...drag,
+          pointerX: point.x,
+          pointerY: point.y,
+        });
+        if (!resized) return;
+        setObjects((current) => updateObjectById(current, drag.id, {
         x: resized.x,
         y: resized.y,
         width: resized.width,
@@ -6092,12 +6169,12 @@ function deletePage(pageId) {
                   }
                 }}>{groupEditMode ? "Exit group editing" : "Edit group contents"}</button>}
                 <div className="editor-menu-actions">
-                  <button type="button" title="Merge selected shapes into one editable outline; images use Image Weld" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("union")}>Weld</button>
-                  <button type="button" disabled={!selectedBooleanOperationEnabled} title="Subtract the frontmost selected shape from shapes behind it" onClick={() => performBoolean("difference", keepTrimCutter)}>Trim</button>
-                  <button type="button" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("intersection")}>Intersect</button>
-                  <button type="button" title="Keep selected vector contours separate inside one editable object" disabled={!selectedVectorOperationEnabled} onClick={() => performBoolean("combine")}>Combine</button>
+                  <button type="button" aria-label="Weld" title="Merge selected shapes into one editable outline; images use Image Weld" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("union")}><ToolIcon name="add" /></button>
+                  <button type="button" aria-label="Trim" title="Subtract the frontmost selected shape from shapes behind it" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("difference", keepTrimCutter)}><ToolIcon name="knife" /></button>
+                  <button type="button" aria-label="Intersect" title="Keep only overlapping areas" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("intersection")}><ToolIcon name="outline" /></button>
+                  <button type="button" aria-label="Combine" title="Keep selected vector contours separate inside one editable object" disabled={!selectedVectorOperationEnabled} onClick={() => performBoolean("combine")}><ToolIcon name="group" /></button>
                 </div>
-                <button type="button" disabled={!canBreakApartSelectedVector} onClick={breakApartSelectedVector}>Break Apart</button>
+                <button type="button" aria-label="Break Apart" title="Break selected compound vector into editable components" disabled={!canBreakApartSelectedVector} onClick={breakApartSelectedVector}><ToolIcon name="ungroup" /></button>
                 <label className="effect-toggle" title="Layers are ordered back to front. When checked, the frontmost selected object cuts the objects behind it."><input type="checkbox" checked={trimTopIsCutter} onChange={(event) => setTrimTopIsCutter(event.target.checked)} />Use top layer as Trim cutter</label>
                 <label className="effect-toggle"><input type="checkbox" checked={keepTrimCutter} onChange={(event) => setKeepTrimCutter(event.target.checked)} />Keep cutter after Trim</label>
                 {(selectedObject?.shape === "custom" || Boolean(findBlendRoot(objects, selectedObject?.id))) && <>
@@ -6304,12 +6381,12 @@ function deletePage(pageId) {
           <div className="editor-context-toolbar" role="group" aria-label="Contextual properties">
             {selectedIds.length > 1 && <>
               <span className="context-object-label">Vector operations</span>
-              <button type="button" disabled={!selectedBooleanOperationEnabled} title="Merge selected shapes into one outline" onClick={() => performBoolean("union")}>Weld</button>
-              <button type="button" disabled={!selectedBooleanOperationEnabled} title="Subtract the cutter from the target; layer order controls the cutter" onClick={() => performBoolean("difference", keepTrimCutter)}>Trim</button>
-              <button type="button" disabled={!selectedBooleanOperationEnabled} title="Keep only overlapping areas" onClick={() => performBoolean("intersection")}>Intersect</button>
-              <button type="button" disabled={!selectedVectorOperationEnabled} title="Keep contours separate inside one editable object" onClick={() => performBoolean("combine")}>Combine</button>
+              <button className="boolean-operation-button" type="button" aria-label="Weld" title="Weld: merge selected shapes into one editable outline" data-tooltip="Weld" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("union")}><ToolIcon name="booleanWeld" /></button>
+              <button className="boolean-operation-button" type="button" aria-label="Trim" title="Trim: subtract the cutter from the target" data-tooltip="Trim" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("difference", keepTrimCutter)}><ToolIcon name="booleanTrim" /></button>
+              <button className="boolean-operation-button" type="button" aria-label="Intersect" title="Intersect: keep only overlapping areas" data-tooltip="Intersect" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("intersection")}><ToolIcon name="booleanIntersect" /></button>
+              <button className="boolean-operation-button" type="button" aria-label="Combine" title="Combine: keep selected vector contours separate" data-tooltip="Combine" disabled={!selectedVectorOperationEnabled} onClick={() => performBoolean("combine")}><ToolIcon name="booleanCombine" /></button>
             </>}
-            {canBreakApartSelectedVector && <button type="button" onClick={breakApartSelectedVector}>Break Apart</button>}
+            {(selectedIds.length > 1 || canBreakApart) && <button className="boolean-operation-button" type="button" aria-label="Break Apart" title="Break Apart: separate a compound vector into components" data-tooltip="Break Apart" disabled={!canBreakApart} onClick={breakApartSelectedOrBlend}><ToolIcon name="booleanBreakApart" /></button>}
             {(["freehand", "pen", "bezier"].includes(activeTool)) && <>
               <span className="context-object-label">{activeTool === "bezier" ? "Bézier" : activeTool === "pen" ? "Pen" : "Freehand"}</span>
               <label className="context-color" title="Vector fill"><ToolIcon name="fill" /><input type="color" aria-label="Vector fill color" value={vectorFill} onChange={(event) => setVectorFill(event.target.value)} /></label>
@@ -6394,6 +6471,8 @@ function deletePage(pageId) {
                   <label title="Text letter spacing"><ToolIcon name="letterSpacing" /><input aria-label="Selected text letter spacing" type="number" min="-20" max="50" step="0.1" value={selectedObject.letterSpacing ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ letterSpacing: Math.max(-20, Math.min(50, Number(event.target.value) || 0)) })} /><small>px</small></label>
                 </>}
                 {selectedObject.color && <label className="context-color" title="Object fill color"><ToolIcon name="fill" /><input type="color" aria-label="Selected object color" value={selectedObject.color} onFocus={saveHistory} onChange={(event) => updateSelected({ color: event.target.value })} /></label>}
+                {selectedObject.strokeEnabled !== false && <label title="Object outline width"><ToolIcon name="outline" /><input aria-label="Selected object outline width" type="number" min="0" max="20" step="0.5" value={selectedObject.strokeWidth ?? 1} onFocus={saveHistory} onChange={(event) => { const v = Math.max(0, Number(event.target.value) || 0); saveHistory(); updateSelected({ strokeWidth: v, strokeEnabled: v > 0 }); }} /><small>pt</small></label>}
+                {selectedObject.strokeWidth && selectedObject.strokeEnabled !== false && <label className="context-color" title="Object outline color"><ToolIcon name="outline" /><input type="color" aria-label="Selected object outline color" value={selectedObject.strokeColor} onFocus={saveHistory} onChange={(event) => updateSelected({ strokeColor: event.target.value })} /></label>}
                 {selectedObject.type === "image" && <>
                   <button type="button" title="Crop selected image" onClick={beginImageCrop}>Crop</button>
                   <button type="button" title="Remove selected image background" onClick={() => setEditingImageId(selectedObject.id)}>Remove BG</button>
@@ -6407,9 +6486,12 @@ function deletePage(pageId) {
             </> : <>
               <span className="context-object-label">Page properties</span>
               <button type="button" title="Page size, orientation, resolution, and background" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}>Page Size · {pageSizeSummary}</button>
-              <label title="Page width">W<input aria-label="Page width" type="number" readOnly value={Number(fromCssPixels(dimensions.width, sizeUnit).toFixed(2))} /><small>{sizeUnit}</small></label>
-              <label title="Page height">H<input aria-label="Page height" type="number" readOnly value={Number(fromCssPixels(dimensions.height, sizeUnit).toFixed(2))} /><small>{sizeUnit}</small></label>
+              <select aria-label="Page size preset" value={canvasSize === "Custom" ? "Custom dimensions" : canvasSize} onFocus={saveHistory} onChange={(event) => { changeCanvasSize(event.target.value === "Custom dimensions" ? "Custom" : event.target.value); setDimensionError(""); }}><option value="Custom dimensions">Custom dimensions</option>{Object.entries(canvasSizes).map(([key, size]) => { const labelBase = key.replace(/Portrait|Landscape/, "").trim(); const dimText = size.widthIn && size.heightIn ? `· ${Math.round(size.widthIn * 25.4)} × ${Math.round(size.heightIn * 25.4)} mm` : `· ${size.width} × ${size.height} px`; return <option key={key} value={key}>{labelBase} {dimText}</option>; })}</select>
+              <label title="Page width">W<input aria-label="Page width" type="number" min="0.01" step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit] ?? 0.01} value={formatUnitValue(dimensions.width, sizeUnit)} onFocus={saveHistory} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next && next > 0 && next < 50000) { saveHistory(); updateCanvasDimensions(next, dimensions.height); } }} /><small>{sizeUnit}</small></label>
+              <label title="Page height">H<input aria-label="Page height" type="number" min="0.01" step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit] ?? 0.01} value={formatUnitValue(dimensions.height, sizeUnit)} onFocus={saveHistory} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next && next > 0 && next < 50000) { saveHistory(); updateCanvasDimensions(dimensions.width, next); } }} /><small>{sizeUnit}</small></label>
               <span className="context-object-label">{pageOrientation}</span>
+              <button type="button" title="Portrait orientation" aria-pressed={pageOrientation === "portrait"} onClick={() => { if (pageOrientation !== "portrait") { saveHistory(); updatePageOrientation("portrait"); } }} className={pageOrientation === "portrait" ? "is-current" : ""}>Portrait</button>
+              <button type="button" title="Landscape orientation" aria-pressed={pageOrientation === "landscape"} onClick={() => { if (pageOrientation !== "landscape") { saveHistory(); updatePageOrientation("landscape"); } }} className={pageOrientation === "landscape" ? "is-current" : ""}>Landscape</button>
               <label title="Document measurement units">Units<select aria-label="Document measurement units" value={sizeUnit} onChange={(event) => setSizeUnit(event.target.value)}>{["px", "mm", "cm", "in", "pt"].map((unit) => <option key={unit} value={unit}>{unit}</option>)}</select></label>
               <label className="context-color" title="Page background"><ToolIcon name="fill" /><input type="color" aria-label="Page background color" value={background} onChange={(event) => setBackground(event.target.value)} /></label>
               <span className="context-empty">{activeTool === "select" ? "No object selected" : `Active tool: ${activeTool}`}</span>
@@ -6461,7 +6543,7 @@ function deletePage(pageId) {
             </div>
             <div className="canvas-view-controls" role="group" aria-label="Canvas zoom controls">
               <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /></button>
-              <span className="zoom-readout" title={`Up to ${Math.round(64 * fittedCanvas.scale * 100)}% document scale`}>{Math.round(canvasZoom * fittedCanvas.scale * 100)}%</span>
+              <span className="zoom-readout" title="Up to 2000% document scale">{Math.round(canvasZoom * fittedCanvas.scale * 100)}%</span>
               <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /></button>
               <button type="button" aria-label="Fit Page" title="Fit page" onClick={resetCanvasView}><ToolIcon name="fit" />Fit Page</button>
               <button type="button" aria-label="Fit Workspace" title="Fit complete workspace" onClick={fitWorkspaceInView}><ToolIcon name="workspace" />Workspace</button>

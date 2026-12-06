@@ -27,3 +27,5 @@ cloudflare/worker/.admin-login-key.local
 *.njsproj
 *.sln
 *.sw?
+
+.vercel

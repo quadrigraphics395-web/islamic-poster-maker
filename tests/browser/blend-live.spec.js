@@ -590,7 +590,7 @@ test.describe("Live Blend (CorelDRAW-style)", () => {
     await expect(shapeLocator(page)).toHaveCount(2);
 
     // Click Break Apart from the blend context toolbar (blend tool still active)
-    await page.locator(".editor-context-toolbar").getByRole("button", { name: "Break Apart", exact: true }).click();
+    await page.locator(".editor-context-toolbar").getByRole("button", { name: "Break Apart", exact: true }).nth(1).click();
     await page.waitForTimeout(250);
 
     // Source and Target remain independent top-level objects
@@ -781,5 +781,460 @@ test.describe("Live Blend (CorelDRAW-style)", () => {
       expect(Math.abs(a.left - b.left)).toBeLessThan(2);
       expect(Math.abs(a.top - b.top)).toBeLessThan(2);
     }
+  });
+
+  test("resizing the Target does not change Source width", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop target resize regression test.");
+    await openEditor(page);
+    await drawRectangle(page, 0.3, 0.3);
+    await drawRectangle(page, 0.7, 0.6);
+    await selectTwoShapes(page);
+    await activateBlendTool(page);
+    await createBlend(page);
+    await expect(blendLocator(page)).toHaveCount(4);
+    await switchToSelectTool(page);
+
+    const source = shapeLocator(page).first();
+    const target = shapeLocator(page).last();
+
+    // Capture Source and Target dimensions before resize
+    const sourceBoxBefore = await source.boundingBox();
+    const targetBoxBefore = await target.boundingBox();
+
+    // Ctrl+click on Target to select it independently (blend endpoint selection)
+    await target.click({ force: true, modifiers: ["Control"] });
+    await page.waitForTimeout(150);
+
+    // Resize Target larger using bottom-right corner handle
+    const corner = page.locator('[data-resize-corner="bottom-right"]').first();
+    await expect(corner).toBeVisible();
+    const cornerBox = await corner.boundingBox();
+    const startX = cornerBox.x + cornerBox.width / 2;
+    const startY = cornerBox.y + cornerBox.height / 2;
+    await page.evaluate(({ startX, startY, dxx, dyy }) => {
+      const cornerEl = document.querySelector('[data-resize-corner="bottom-right"]');
+      const canvasEl = document.querySelector(".poster-canvas");
+      const pointerId = 998;
+      cornerEl.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, clientX: startX, clientY: startY, pointerId, buttons: 1 }));
+      canvasEl.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, cancelable: true, clientX: startX + dxx, clientY: startY + dyy, pointerId, buttons: 1 }));
+      canvasEl.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, clientX: startX + dxx, clientY: startY + dyy, pointerId, buttons: 0 }));
+    }, { startX, startY, dxx: 60, dyy: 60 });
+    await page.waitForTimeout(600);
+
+    // Source width must NOT change due to Target resize
+    const sourceBoxAfter = await source.boundingBox();
+    expect(Math.abs(sourceBoxAfter.width - sourceBoxBefore.width)).toBeLessThan(2);
+    expect(Math.abs(sourceBoxAfter.height - sourceBoxBefore.height)).toBeLessThan(2);
+    expect(Math.abs(sourceBoxAfter.x - sourceBoxBefore.x)).toBeLessThan(2);
+    expect(Math.abs(sourceBoxAfter.y - sourceBoxBefore.y)).toBeLessThan(2);
+
+    // Target must have changed width
+    const targetBoxAfter = await target.boundingBox();
+    expect(targetBoxAfter.width).toBeGreaterThan(targetBoxBefore.width + 10);
+
+    // Blend must still have 4 objects (root + target + 2 intermediates)
+    await expect(blendLocator(page)).toHaveCount(4);
+  });
+
+  test("white screen does not occur after creating shape and clicking empty workspace", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop white screen regression test.");
+    await openEditor(page);
+
+    // Create a rectangle
+    await drawRectangle(page, 0.3, 0.3);
+    await page.waitForTimeout(300);
+    const shapeCountAfterCreate = await page.locator('.canvas-control-object[data-object-id^="shape-"]').count();
+    expect(shapeCountAfterCreate).toBeGreaterThan(0);
+
+    // Click empty workspace - should activate Pick tool without white screen
+    const canvas = page.locator(".poster-canvas");
+    const bounds = await canvas.boundingBox();
+    await page.mouse.click(bounds.x + bounds.width * 0.8, bounds.y + bounds.height * 0.8);
+    await page.waitForTimeout(500);
+
+    // Verify page is still rendered (not white screen) - canvas visible and objects present
+    await expect(page.locator(".poster-canvas")).toBeVisible();
+    await expect(page.locator('.canvas-control-object[data-object-id^="shape-"]')).toHaveCount(shapeCountAfterCreate);
+    // Verify Pick tool is active
+    const pickButton = page.getByRole("button", { name: "Pick / Selection tool", exact: true });
+    await expect(pickButton).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("new shapes have no fill by default (outline only)", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop default fill test.");
+    await openEditor(page);
+
+    // Create a rectangle - should have no fill by default
+    await drawRectangle(page, 0.3, 0.3);
+    await page.waitForTimeout(300);
+
+    // Verify the created shape has fillEnabled = false (no fill)
+    const fillState = await page.evaluate(() => {
+      const lastShape = document.querySelector('.canvas-control-object[data-object-id^="shape-"]:last-of-type');
+      if (!lastShape) return null;
+      const rect = lastShape.querySelector("rect");
+      return rect ? rect.getAttribute("fill") : null;
+    });
+    expect(fillState).toBe("none");
+
+    // Create a circle - should also have no fill by default
+    await page.getByRole("button", { name: "Ellipse tool", exact: true }).click();
+    await page.waitForTimeout(200);
+    const canvas2 = page.locator(".poster-canvas");
+    const bounds2 = await canvas2.boundingBox();
+    await page.mouse.move(bounds2.x + bounds2.width * 0.5, bounds2.y + bounds2.height * 0.5);
+    await page.mouse.down();
+    await page.mouse.move(bounds2.x + bounds2.width * 0.65, bounds2.y + bounds2.height * 0.65);
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+
+    const circleFillState = await page.evaluate(() => {
+      const lastShape = document.querySelector('.canvas-control-object[data-object-id^="shape-"]:last-of-type');
+      if (!lastShape) return null;
+      const ellipse = lastShape.querySelector("ellipse");
+      return ellipse ? ellipse.getAttribute("fill") : null;
+    });
+    expect(circleFillState).toBe("none");
+
+    // Select the rectangle and verify fill color control is available
+    await page.locator('.canvas-control-object[data-object-id^="shape-"]').first().click({ force: true });
+    await page.waitForTimeout(200);
+    const fillColorInput = page.locator("input[aria-label='Selected object color']");
+    // Fill color control should be available for selected object
+    await expect(fillColorInput).toBeVisible();
+  });
+
+  test("outline width is editable for selected shape", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop outline width test.");
+    await openEditor(page);
+
+    await drawRectangle(page, 0.3, 0.3);
+    await page.waitForTimeout(300);
+
+    // Select the rectangle
+    await page.locator('.canvas-control-object[data-object-id^="shape-"]').first().click({ force: true });
+    await page.waitForTimeout(200);
+
+    // Find and interact with outline width input
+    const outlineWidthInput = page.locator("input[aria-label='Selected object outline width']");
+    await expect(outlineWidthInput).toBeVisible();
+
+    // Change outline width
+    await outlineWidthInput.fill("3");
+    await outlineWidthInput.press("Enter");
+    await page.waitForTimeout(300);
+
+    // Verify stroke width was updated on the object
+    const strokeWidth = await page.evaluate(() => {
+      const lastShape = document.querySelector('.canvas-control-object[data-object-id^="shape-"]:first-of-type');
+      if (!lastShape) return null;
+      const rect = lastShape.querySelector("rect");
+      return rect ? rect.getAttribute("stroke-width") : null;
+    });
+    expect(strokeWidth).toBe("3");
+
+    // Verify outline color control is also available
+    const outlineColorInput = page.locator("input[aria-label='Selected object outline color']");
+    await expect(outlineColorInput).toBeVisible();
+  });
+
+  test("page size presets include ISO A series and social media sizes", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop page size presets test.");
+    await openEditor(page);
+
+    // Open the preset dropdown from context property bar
+    const presetSelect = page.locator("select[aria-label='Page size preset']");
+    await expect(presetSelect).toBeVisible();
+    await presetSelect.click();
+    await page.waitForTimeout(300);
+
+    // Verify ISO A4 is available in the dropdown options
+    const a4Available = await page.evaluate(() => {
+      const select = document.querySelector("select[aria-label='Page size preset']");
+      return select ? Array.from(select.options).some((o) => o.text.includes("A4") && o.text.includes("210 × 297 mm")) : false;
+    });
+    expect(a4Available).toBe(true);
+
+    // Verify ISO A3 is available
+    const a3Available = await page.evaluate(() => {
+      const select = document.querySelector("select[aria-label='Page size preset']");
+      return select ? Array.from(select.options).some((o) => o.text.includes("A3") && o.text.includes("297 × 420 mm")) : false;
+    });
+    expect(a3Available).toBe(true);
+
+    // Verify ISO A5 is available
+    const a5Available = await page.evaluate(() => {
+      const select = document.querySelector("select[aria-label='Page size preset']");
+      return select ? Array.from(select.options).some((o) => o.text.includes("A5") && o.text.includes("148 × 210 mm")) : false;
+    });
+    expect(a5Available).toBe(true);
+
+    // Verify ISO A6 is available
+    const a6Available = await page.evaluate(() => {
+      const select = document.querySelector("select[aria-label='Page size preset']");
+      return select ? Array.from(select.options).some((o) => o.text.includes("A6") && o.text.includes("105 × 148 mm")) : false;
+    });
+    expect(a6Available).toBe(true);
+
+    // Verify YouTube Thumbnail is available
+    const ytAvailable = await page.evaluate(() => {
+      const select = document.querySelector("select[aria-label='Page size preset']");
+      return select ? Array.from(select.options).some((o) => o.text.includes("YouTube Thumbnail") && o.text.includes("1280 × 720 px")) : false;
+    });
+    expect(ytAvailable).toBe(true);
+
+    // Verify Instagram Story is available
+    const igAvailable = await page.evaluate(() => {
+      const select = document.querySelector("select[aria-label='Page size preset']");
+      return select ? Array.from(select.options).some((o) => o.text.includes("Instagram Story") && o.text.includes("1080 × 1920")) : false;
+    });
+    expect(igAvailable).toBe(true);
+
+    // Close dropdown
+    await page.keyboard.press("Escape");
+  });
+
+  test("custom page width and height are editable", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop custom page dimensions test.");
+    await openEditor(page);
+
+    // Get current page width value
+    const widthInput = page.getByLabel("Page width");
+    await expect(widthInput).toBeVisible();
+
+    // Change width to a custom value
+    await widthInput.fill("250");
+    await widthInput.press("Enter");
+    await page.waitForTimeout(500);
+
+    // Verify width was updated
+    const newWidthValue = await widthInput.inputValue();
+    expect(parseFloat(newWidthValue)).toBeGreaterThan(200);
+
+    // Change height to a custom value
+    const heightInput = page.getByLabel("Page height");
+    await heightInput.fill("400");
+    await heightInput.press("Enter");
+    await page.waitForTimeout(500);
+
+    const newHeightValue = await heightInput.inputValue();
+    expect(parseFloat(newHeightValue)).toBeGreaterThan(300);
+
+    // Verify canvas is still rendered
+    await expect(page.locator(".poster-canvas")).toBeVisible();
+  });
+
+  test("page units conversion works between mm and inches", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop units conversion test.");
+    await openEditor(page);
+
+    // Select inches unit
+    const unitsSelect = page.getByRole("combobox", { name: "Document measurement units" });
+    await unitsSelect.selectOption("in");
+    await page.waitForTimeout(300);
+
+    // A4 width should now show in inches (~8.27)
+    const widthInput = page.getByLabel("Page width");
+    const widthValue = await widthInput.inputValue();
+    expect(parseFloat(widthValue)).toBeGreaterThan(8);
+    expect(parseFloat(widthValue)).toBeLessThan(8.5);
+
+    // Switch back to mm
+    await unitsSelect.selectOption("mm");
+    await page.waitForTimeout(300);
+
+    // A4 width should now show ~210 mm
+    const widthValueMm = await widthInput.inputValue();
+    expect(parseFloat(widthValueMm)).toBeGreaterThan(205);
+    expect(parseFloat(widthValueMm)).toBeLessThan(215);
+  });
+
+  test("page orientation toggle swaps width and height", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop orientation toggle test.");
+    await openEditor(page);
+
+    // Get current width and height
+    const widthInput = page.getByLabel("Page width");
+    const heightInput = page.getByLabel("Page height");
+    const originalWidth = parseFloat(await widthInput.inputValue());
+    const originalHeight = parseFloat(await heightInput.inputValue());
+
+    // Click Landscape button
+    const landscapeBtn = page.getByRole("button", { name: "Landscape", exact: true });
+    await landscapeBtn.click();
+    await page.waitForTimeout(500);
+
+    // Width and height should be swapped
+    const newWidth = parseFloat(await widthInput.inputValue());
+    const newHeight = parseFloat(await heightInput.inputValue());
+    expect(newWidth).toBeGreaterThan(newHeight);
+    expect(Math.abs(newWidth - originalHeight)).toBeLessThan(2);
+    expect(Math.abs(newHeight - originalWidth)).toBeLessThan(2);
+
+    // Click Portrait button to restore
+    const portraitBtn = page.getByRole("button", { name: "Portrait", exact: true });
+    await portraitBtn.click();
+    await page.waitForTimeout(500);
+
+    const restoredWidth = parseFloat(await widthInput.inputValue());
+    const restoredHeight = parseFloat(await heightInput.inputValue());
+    expect(Math.abs(restoredWidth - originalWidth)).toBeLessThan(2);
+    expect(Math.abs(restoredHeight - originalHeight)).toBeLessThan(2);
+  });
+
+  test("all ISO B page size presets are available", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop ISO B presets test.");
+    await openEditor(page);
+    const presetSelect = page.locator("select[aria-label='Page size preset']");
+    await expect(presetSelect).toBeVisible();
+    await presetSelect.click();
+    await page.waitForTimeout(300);
+    const presets = await page.evaluate(() => {
+      const select = document.querySelector("select[aria-label='Page size preset']");
+      return select ? Array.from(select.options).map((o) => o.text) : [];
+    });
+    const expected = ["B0", "B1", "B2", "B3", "B4", "B5", "B6"];
+    for (const preset of expected) {
+      expect(presets.some((p) => p.includes(`ISO ${preset}`))).toBe(true);
+    }
+    await page.keyboard.press("Escape");
+  });
+
+  test("all ISO C page size presets are available", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop ISO C presets test.");
+    await openEditor(page);
+    const presetSelect = page.locator("select[aria-label='Page size preset']");
+    await expect(presetSelect).toBeVisible();
+    await presetSelect.click();
+    await page.waitForTimeout(300);
+    const presets = await page.evaluate(() => {
+      const select = document.querySelector("select[aria-label='Page size preset']");
+      return select ? Array.from(select.options).map((o) => o.text) : [];
+    });
+    const expected = ["C3", "C4", "C5", "C6"];
+    for (const preset of expected) {
+      expect(presets.some((p) => p.includes(`ISO ${preset}`))).toBe(true);
+    }
+    await page.keyboard.press("Escape");
+  });
+
+  test("all North American page size presets are available", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop North American presets test.");
+    await openEditor(page);
+    const presetSelect = page.locator("select[aria-label='Page size preset']");
+    await expect(presetSelect).toBeVisible();
+    await presetSelect.click();
+    await page.waitForTimeout(300);
+    const presets = await page.evaluate(() => {
+      const select = document.querySelector("select[aria-label='Page size preset']");
+      return select ? Array.from(select.options).map((o) => o.text) : [];
+    });
+    const expected = ["Letter", "Legal", "Tabloid", "Ledger", "Executive", "Statement"];
+    for (const preset of expected) {
+      expect(presets.some((p) => p.includes(`North American ${preset}`))).toBe(true);
+    }
+    await page.keyboard.press("Escape");
+  });
+
+  test("all Digital/Social Media page size presets are available", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop Digital/Social presets test.");
+    await openEditor(page);
+    const presetSelect = page.locator("select[aria-label='Page size preset']");
+    await expect(presetSelect).toBeVisible();
+    await presetSelect.click();
+    await page.waitForTimeout(300);
+    const presets = await page.evaluate(() => {
+      const select = document.querySelector("select[aria-label='Page size preset']");
+      return select ? Array.from(select.options).map((o) => o.text) : [];
+    });
+    const expected = [
+      "Instagram",
+      "Facebook Post",
+      "Facebook Square",
+      "Facebook Story",
+      "LinkedIn Post",
+      "WhatsApp Status",
+    ];
+    for (const preset of expected) {
+      expect(presets.some((p) => p.includes(preset))).toBe(true);
+    }
+    // Instagram Portrait renders as "Instagram · 1080 × 1350 px" due to labelBase replace
+    expect(presets.some((p) => p.includes("Instagram") && p.includes("1350"))).toBe(true);
+    await page.keyboard.press("Escape");
+  });
+
+  test("outline disable / None removes outline from selected shape", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop outline disable test.");
+    await openEditor(page);
+    await drawRectangle(page, 0.3, 0.3);
+    await page.waitForTimeout(300);
+    await page.locator('.canvas-control-object[data-object-id^="shape-"]').first().click({ force: true });
+    await page.waitForTimeout(500);
+    const widthInput = page.locator("input[aria-label='Selected object outline width']");
+    await expect(widthInput).toBeVisible();
+    await widthInput.click();
+    await widthInput.fill("0");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(300);
+    const strokeEnabled = await page.evaluate(() => {
+      const lastShape = document.querySelector('.canvas-control-object[data-object-id^="shape-"]:first-of-type');
+      if (!lastShape) return null;
+      const rect = lastShape.querySelector("rect");
+      return rect ? rect.getAttribute("stroke") : null;
+    });
+    expect(strokeEnabled).toBe("none");
+  });
+
+  test("outline width undo/redo preserves value", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop outline undo/redo test.");
+    await openEditor(page);
+    await drawRectangle(page, 0.3, 0.3);
+    await page.waitForTimeout(300);
+    await page.locator('.canvas-control-object[data-object-id^="shape-"]').first().click({ force: true });
+    await page.waitForTimeout(200);
+    const widthInput = page.locator("input[aria-label='Selected object outline width']");
+    await widthInput.fill("5");
+    await widthInput.press("Enter");
+    await page.waitForTimeout(300);
+    let strokeWidth = await page.evaluate(() => {
+      const lastShape = document.querySelector('.canvas-control-object[data-object-id^="shape-"]:first-of-type');
+      if (!lastShape) return null;
+      const rect = lastShape.querySelector("rect");
+      return rect ? rect.getAttribute("stroke-width") : null;
+    });
+    expect(strokeWidth).toBe("5");
+    // Undo restores default width (2)
+    await page.keyboard.down("Control");
+    await page.keyboard.press("z");
+    await page.keyboard.up("Control");
+    await page.waitForTimeout(300);
+    strokeWidth = await page.evaluate(() => {
+      const lastShape = document.querySelector('.canvas-control-object[data-object-id^="shape-"]:first-of-type');
+      if (!lastShape) return null;
+      const rect = lastShape.querySelector("rect");
+      return rect ? rect.getAttribute("stroke-width") : null;
+    });
+    expect(strokeWidth).toBe("2");
+  });
+
+  test("no fill object remains selectable via hit testing", async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop-edge", "Desktop no-fill hit testing test.");
+    await openEditor(page);
+    await drawRectangle(page, 0.3, 0.3);
+    await page.waitForTimeout(300);
+    const fillState = await page.evaluate(() => {
+      const lastShape = document.querySelector('.canvas-control-object[data-object-id^="shape-"]:last-of-type');
+      if (!lastShape) return null;
+      const rect = lastShape.querySelector("rect");
+      return rect ? rect.getAttribute("fill") : null;
+    });
+    expect(fillState).toBe("none");
+    await page.locator('.canvas-control-object[data-object-id^="shape-"]').last().click({ force: true });
+    await page.waitForTimeout(300);
+    const selected = await page.evaluate(() => {
+      const lastShape = document.querySelector('.canvas-control-object[data-object-id^="shape-"]:last-of-type');
+      return lastShape ? lastShape.classList.contains("is-selected") : false;
+    });
+    expect(selected).toBe(true);
   });
 });

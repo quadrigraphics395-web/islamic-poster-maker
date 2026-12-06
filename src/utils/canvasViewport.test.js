@@ -2,6 +2,45 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { clampCanvasPan, clampCanvasPanWithMargins, clampCanvasZoom, fitBoundsInViewport, fitCanvasToViewport, fitWorkspacePageToViewport, fitWorkspaceZoom, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM, mobilePropertiesWidth, workspaceDimensions, zoomOffsetAtPoint, WORKSPACE_EXTENT } from "./canvasViewport.js";
 
+test("MAX_CANVAS_ZOOM is exactly 20x document scale (2000%)", () => {
+  assert.strictEqual(MAX_CANVAS_ZOOM, 20);
+});
+
+test("MIN_CANVAS_ZOOM is 0.01 (1%)", () => {
+  assert.strictEqual(MIN_CANVAS_ZOOM, 0.01);
+});
+
+test("clampCanvasZoom caps at MAX_CANVAS_ZOOM (20 = 2000%)", () => {
+  assert.strictEqual(clampCanvasZoom(100), 20);
+  assert.strictEqual(clampCanvasZoom(50), 20);
+  assert.strictEqual(clampCanvasZoom(20), 20);
+});
+
+test("zoom multiplier cap accounts for the initial fit scale", () => {
+  const fitScale = 0.1995;
+  const maximumMultiplier = clampCanvasZoom(500, fitScale);
+  assert.ok(Math.abs(maximumMultiplier * fitScale * 100 - 2000) < 1e-9);
+  assert.equal(clampCanvasZoom(maximumMultiplier * 1.2, fitScale), maximumMultiplier);
+  assert.ok(Math.round(clampCanvasZoom(maximumMultiplier, fitScale) * fitScale * 100) === 2000);
+  assert.equal(clampCanvasZoom(maximumMultiplier / 1.2, fitScale) < maximumMultiplier, true);
+});
+
+test("clampCanvasZoom floors at MIN_CANVAS_ZOOM (0.01 = 1%)", () => {
+  assert.strictEqual(clampCanvasZoom(0), 0.01);
+  assert.strictEqual(clampCanvasZoom(0.001), 0.01);
+  assert.strictEqual(clampCanvasZoom(0.01), 0.01);
+});
+
+test("clampCanvasZoom returns 1 for non-finite values", () => {
+  assert.strictEqual(clampCanvasZoom(NaN), 1);
+});
+
+test("clampCanvasZoom passes through valid values unchanged", () => {
+  assert.strictEqual(clampCanvasZoom(1), 1);
+  assert.strictEqual(clampCanvasZoom(1.5), 1.5);
+  assert.strictEqual(clampCanvasZoom(10), 10);
+});
+
 test("A4 portrait keeps its physical aspect ratio when fitted to a narrow mobile workspace", () => {
   const fitted = fitCanvasToViewport(794, 1123, 220, 320);
   assert.ok(Math.abs(fitted.width / fitted.height - 794 / 1123) < 1e-12);
@@ -92,11 +131,17 @@ test("pointer and pinch zoom preserve an off-center focal point while keeping pa
   assert.ok(Math.abs(clamped.y) < (800 * 1.4 + 800) / 2);
 });
 
-test("zoom supports a practical 1% to 6400% fit-relative range", () => {
+test("zoom supports a practical 1% to 2000% document-scale range", () => {
   assert.equal(clampCanvasZoom(0), MIN_CANVAS_ZOOM);
   assert.equal(clampCanvasZoom(1000), MAX_CANVAS_ZOOM);
-  assert.equal(clampCanvasZoom(64), 64);
-  assert.equal(MAX_CANVAS_ZOOM * 100, 6400);
+  assert.equal(clampCanvasZoom(64), MAX_CANVAS_ZOOM);
+  assert.equal(MAX_CANVAS_ZOOM * 100, 2000);
+});
+
+test("Fit Selection respects the 2000% document scale ceiling", () => {
+  const fitScale = 0.2;
+  const fit = fitBoundsInViewport({ x: 0, y: 0, width: 1, height: 1 }, 200, 200, 500, 500, 1000, 1000, fitScale);
+  assert.ok(Math.abs(fit.zoom * fitScale * 100 - 2000) < 1e-9);
 });
 
 test("Fit Selection centers the selected bounds and limits extreme zoom", () => {

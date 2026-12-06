@@ -4,7 +4,7 @@ import { canvasPointToClient, clientPointToCanvas, clientPointToPagePercent, pag
 
 test("pointer conversion returns canvas layout coordinates at normal and expanded zoom", () => {
   const rect = { left: 180, top: 90 };
-  for (const zoom of [0.5, 1, 3, 6.4]) {
+  for (const zoom of [0.5, 1, 3, 6.4, 20]) {
     const screen = { x: rect.left + 244 * zoom, y: rect.top + 137 * zoom };
     assert.deepEqual(clientPointToCanvas(screen.x, screen.y, rect, zoom), { x: 244, y: 137 });
     assert.deepEqual(canvasPointToClient(244, 137, rect, zoom), screen);

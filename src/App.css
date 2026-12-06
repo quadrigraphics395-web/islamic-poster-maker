@@ -1205,6 +1205,9 @@ footer {
   padding: 0 7px;
   font-size: 11px;
 }
+.editor-menu-actions button > .tool-icon {
+  margin: 0 auto;
+}
 
 .editor-menu-position {
   display: grid;
@@ -1556,6 +1559,7 @@ footer {
 
 .workspace-plane {
   position: absolute;
+  z-index: 0;
   top: 50%;
   left: 50%;
   overflow: visible;
@@ -1585,6 +1589,8 @@ footer {
 
 .workspace-ruler-corner,
 .workspace-ruler {
+  position: relative;
+  z-index: 2;
   border-color: #cdd4ce;
   background: #f2f4f1;
 }
@@ -4320,6 +4326,50 @@ body {
   .editor-context-toolbar select { max-width: 150px; min-height: 32px; padding-inline: 6px; font-size: 10px; }
   .editor-context-toolbar button { min-height: 30px; flex: 0 0 auto; padding: 0 8px; border: 1px solid #dce3dc; border-radius: 6px; background: white; color: #334a3d; font: inherit; font-size: 10px; cursor: pointer; }
   .editor-context-toolbar button:disabled { opacity: .42; cursor: default; }
+  .editor-context-toolbar .boolean-operation-button {
+    position: relative;
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+  }
+  .boolean-operation-button > .tool-icon { width: 18px; height: 18px; }
+  .boolean-operation-button::after {
+    content: attr(data-tooltip);
+    position: absolute;
+    z-index: 5;
+    left: 50%;
+    bottom: calc(100% + 7px);
+    padding: 5px 8px;
+    border: 1px solid #d7dfd8;
+    border-radius: 5px;
+    background: #263a2e;
+    box-shadow: 0 3px 9px rgb(24 40 30 / 18%);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.2;
+    white-space: nowrap;
+    opacity: 0;
+    visibility: hidden;
+    transform: translate(-50%, 3px);
+    pointer-events: none;
+    transition: opacity 120ms ease 380ms, transform 120ms ease 380ms, visibility 0s linear 500ms;
+  }
+  .boolean-operation-button:hover:not(:disabled)::after,
+  .boolean-operation-button:focus-visible::after {
+    opacity: 1;
+    visibility: visible;
+    transform: translate(-50%, 0);
+    transition-delay: 0s;
+  }
+  .editor-context-toolbar .boolean-operation-button:focus-visible {
+    outline: 3px solid rgba(23, 107, 77, 0.3);
+    outline-offset: 2px;
+  }
   .editor-context-toolbar .context-delete-action { color: #a3483d; }
   .editor-context-toolbar button.is-current,
   .editor-context-toolbar button[aria-pressed="true"] { border-color: #9bbba5; background: #eaf3eb; color: #145e3d; }

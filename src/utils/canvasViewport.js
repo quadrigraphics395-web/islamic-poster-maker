@@ -1,5 +1,5 @@
 export const MIN_CANVAS_ZOOM = 0.01;
-export const MAX_CANVAS_ZOOM = 64;
+export const MAX_CANVAS_ZOOM = 20;
 export const WORKSPACE_EXTENT = 5;
 export const WORKSPACE_PAGE_FIT = 0.72;
 
@@ -32,17 +32,19 @@ export function fitWorkspaceZoom(documentWidth, documentHeight, viewportWidth, v
   ));
 }
 
-export function clampCanvasZoom(zoom) {
+export function clampCanvasZoom(zoom, baseScale = 1) {
   const value = Number(zoom);
   if (!Number.isFinite(value)) return 1;
-  return Math.min(MAX_CANVAS_ZOOM, Math.max(MIN_CANVAS_ZOOM, value));
+  const scale = Number(baseScale);
+  const maximumMultiplier = MAX_CANVAS_ZOOM / (Number.isFinite(scale) && scale > 0 ? scale : 1);
+  return Math.min(maximumMultiplier, Math.max(MIN_CANVAS_ZOOM, value));
 }
 
-export function fitBoundsInViewport(bounds, canvasWidth, canvasHeight, viewportWidth, viewportHeight, workspaceWidth = canvasWidth, workspaceHeight = canvasHeight) {
+export function fitBoundsInViewport(bounds, canvasWidth, canvasHeight, viewportWidth, viewportHeight, workspaceWidth = canvasWidth, workspaceHeight = canvasHeight, baseScale = 1) {
   const values = [bounds?.x, bounds?.y, bounds?.width, bounds?.height, canvasWidth, canvasHeight, viewportWidth, viewportHeight, workspaceWidth, workspaceHeight].map(Number);
   if (values.some((value) => !Number.isFinite(value)) || values.slice(2).some((value) => value <= 0)) return null;
   const [x, y, width, height, pageWidth, pageHeight, viewWidth, viewHeight, worldWidth, worldHeight] = values;
-  const zoom = clampCanvasZoom(Math.min(viewWidth * 0.82 / width, viewHeight * 0.82 / height));
+  const zoom = clampCanvasZoom(Math.min(viewWidth * 0.82 / width, viewHeight * 0.82 / height), baseScale);
   const offset = clampCanvasPan({
     x: -(x + width / 2 - pageWidth / 2) * zoom,
     y: -(y + height / 2 - pageHeight / 2) * zoom,
