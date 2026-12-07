@@ -770,6 +770,59 @@ function App() {
   const focusedCanvasTextIdRef = useRef(null);
 const [personalFonts, setPersonalFonts] = useState([]);
 const [fontSearch, setFontSearch] = useState("");
+const [recentFonts, setRecentFonts] = useState(() => {
+    try {
+      const stored = localStorage.getItem("qadri-recent-fonts");
+      return stored ? JSON.parse(stored) : [];
+    } catch {
+      return [];
+    }
+  });
+const [systemFonts, setSystemFonts] = useState([]);
+const [systemFontsLoading, setSystemFontsLoading] = useState(false);
+const [systemFontsError, setSystemFontsError] = useState("");
+const [systemFontsSupported, setSystemFontsSupported] = useState(typeof window !== "undefined" && typeof window.queryLocalFonts === "function");
+
+const loadSystemFonts = async () => {
+    if (!systemFontsSupported) {
+      setSystemFontsError("System font discovery is not supported in this browser.");
+      return;
+    }
+    setSystemFontsLoading(true);
+    setSystemFontsError("");
+    try {
+      const fonts = await window.queryLocalFonts();
+      const families = new Map();
+      for (const font of fonts) {
+        const family = font.family || font.fullName || "Unknown";
+        if (!families.has(family)) {
+          families.set(family, { family, styles: new Set() });
+        }
+        if (font.style) families.get(family).styles.add(font.style);
+      }
+      const sorted = [...families.values()]
+        .map((f) => ({ family: f.family, styles: [...f.styles].sort() }))
+        .sort((a, b) => a.family.localeCompare(b.family));
+      setSystemFonts(sorted);
+      if (sorted.length === 0) setSystemFontsError("No system fonts found.");
+    } catch (error) {
+      setSystemFontsError(error?.message || "Permission denied or failed to load system fonts.");
+    } finally {
+      setSystemFontsLoading(false);
+    }
+  };
+
+  const trackRecentFont = (fontValue) => {
+    if (!fontValue) return;
+    setRecentFonts((prev) => {
+      const filtered = prev.filter((f) => f !== fontValue);
+      const next = [fontValue, ...filtered].slice(0, 5);
+      try {
+        localStorage.setItem("qadri-recent-fonts", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
 const [fontCategory, setFontCategory] = useState("All Fonts");
 const [fontImportBusy, setFontImportBusy] = useState(false);
 const [fontNotice, setFontNotice] = useState("");
@@ -2305,9 +2358,18 @@ function deletePage(pageId) {
   }
 
   function createPrimitiveObject(tool, start, end, keepSquare = false) {
+    if (!start || !end || !Number.isFinite(start.x) || !Number.isFinite(start.y) || !Number.isFinite(end.x) || !Number.isFinite(end.y)) return null;
     let width = Math.abs(end.x - start.x);
     let height = Math.abs(end.y - start.y);
-    if (keepSquare || tool === "polygon") {
+    if (keepSquare) {
+      const pageW = dimensions?.width || 1;
+      const pageH = dimensions?.height || 1;
+      const widthPx = width * pageW / 100;
+      const heightPx = height * pageH / 100;
+      const sizePx = Math.max(widthPx, heightPx);
+      width = sizePx / pageW * 100;
+      height = sizePx / pageH * 100;
+    } else if (tool === "polygon") {
       const size = Math.max(width, height);
       width = size;
       height = size;
@@ -4062,7 +4124,7 @@ function deletePage(pageId) {
     }
     if (["rectangle", "ellipse", "polygon", "knife"].includes(activeTool)) {
       event.currentTarget.setPointerCapture(event.pointerId);
-      setShapeDraftState({ tool: activeTool, start: point, point, keepSquare: event.shiftKey });
+      setShapeDraftState({ tool: activeTool, start: point, point, keepSquare: event.shiftKey || event.ctrlKey || event.metaKey });
       dragRef.current = { type: "shape-draw", pointerId: event.pointerId };
       return;
     }
@@ -4167,7 +4229,7 @@ function deletePage(pageId) {
     }
     if (drag?.type === "shape-draw" && shapeDraftRef.current && event.buttons) {
       const point = getCanvasPoint(event);
-      setShapeDraftState({ ...shapeDraftRef.current, point, keepSquare: shapeDraftRef.current.keepSquare || event.shiftKey });
+        setShapeDraftState({ ...shapeDraftRef.current, point, keepSquare: shapeDraftRef.current.keepSquare || event.shiftKey || event.ctrlKey || event.metaKey });
       return;
     }
     if (drag?.type === "blend-drag" && drag.pointerId === event.pointerId) {
@@ -6461,7 +6523,9 @@ function deletePage(pageId) {
                 <label title="Rotation"><ToolIcon name="rotate" /><input aria-label="Selected object rotation" type="number" step="1" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /><small>°</small></label>
                 <label title="Object opacity"><ToolIcon name="opacity" /><input aria-label="Selected object opacity" type="number" min="0" max="100" value={selectedObject.opacity ?? 100} onFocus={saveHistory} onChange={(event) => updateSelected({ opacity: Math.max(0, Math.min(100, Number(event.target.value) || 0)) })} /><small>%</small></label>
                 {selectedObject.type === "text" && <>
-                  <select aria-label="Selected text font" title="Font family" value={selectedObject.fontFamily ?? fontOptions[0].value} onFocus={saveHistory} onChange={(event) => updateSelected({ fontFamily: event.target.value })}>{fontOptions.map((font) => <option key={font.value} value={font.value}>{font.label}</option>)}</select>
+                  <select aria-label="Selected text font" title="Font family" value={selectedObject.fontFamily ?? fontOptions[0].value} onFocus={saveHistory} onChange={(event) => { updateSelected({ fontFamily: event.target.value }); trackRecentFont(event.target.value); }}>{recentFonts.length > 0 && <optgroup label="Recently Used">{recentFonts.map((font, i) => <option key={`recent-${i}`} value={font}>{font.replace(/"/g, '').split(',')[0]}</option>)}</optgroup>}{fontOptions.map((font) => <option key={font.value} value={font.value}>{font.label}</option>)}{systemFonts.length > 0 && <optgroup label="System Fonts">{systemFonts.filter((f) => !fontSearch || f.family.toLowerCase().includes(fontSearch.toLowerCase())).map((font) => <option key={`sys-${font.family}`} value={`"${font.family}", sans-serif`}>{font.family}</option>)}</optgroup>}</select>
+                  <button type="button" onClick={loadSystemFonts} disabled={systemFontsLoading} title="Load installed system fonts">{systemFontsLoading ? "Loading..." : "Load System Fonts"}</button>
+                  {systemFontsError && <small style={{color:"red"}}>{systemFontsError}</small>}
                   <label title="Font size"><ToolIcon name="text" /><input aria-label="Selected text font size" type="number" min="8" max="200" value={selectedObject.fontSize ?? 36} onFocus={saveHistory} onChange={(event) => updateSelected({ fontSize: Math.max(8, Math.min(200, Number(event.target.value) || 8)) })} /><small>px</small></label>
                   <button type="button" title="Bold" aria-label="Bold" aria-pressed={Boolean(selectedObject.bold)} className={selectedObject.bold ? "is-current" : ""} onClick={() => updateSelectedFromToolbar({ bold: !selectedObject.bold })}><strong>B</strong></button>
                   <button type="button" title="Italic" aria-label="Italic" aria-pressed={Boolean(selectedObject.italic)} className={selectedObject.italic ? "is-current" : ""} onClick={() => updateSelectedFromToolbar({ italic: !selectedObject.italic })}><em>I</em></button>
