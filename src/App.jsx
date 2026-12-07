@@ -1083,6 +1083,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   const objectClipboardRef = useRef([]);
   const projectExtrasRef = useRef({});
   const dragRef = useRef(null);
+  const movedDuringDragRef = useRef(false);
   const lastWorkspacePointRef = useRef(null);
   const canvasPointersRef = useRef(new Map());
   const pinchRef = useRef(null);
@@ -4070,6 +4071,7 @@ function deletePage(pageId) {
   }
 
   function beginCanvasPointer(event, fromPasteboard = false) {
+    movedDuringDragRef.current = false;
     if (event.target.closest(".workspace-ruler, .workspace-guideline-hit-area")) return;
     if (event.pointerType === "touch") {
       if (event.currentTarget === canvasRef.current) return;
@@ -4872,6 +4874,7 @@ function deletePage(pageId) {
     const bounds = canvasRef.current.getBoundingClientRect();
     const point = clientPointToCanvas(event.clientX, event.clientY, bounds, drag.coordinateZoom ?? canvasZoom);
     if (!point) return;
+    movedDuringDragRef.current = true;
       if (drag.type === "resize-shape") {
         const resized = resizeObjectFromCorner({
           ...drag,
@@ -6039,7 +6042,9 @@ function deletePage(pageId) {
           }
           const targetId = liveRoot ? liveRoot.id : rawTargetId;
           if (event.shiftKey || event.ctrlKey || event.metaKey || activeTool === "multi") selectObject(targetId, true);
-          else if (selectedId !== targetId || selectedIds.length !== 1) selectObject(targetId);
+          else if (selectedId !== targetId || selectedIds.length !== 1) {
+            if (!movedDuringDragRef.current) selectObject(targetId);
+          }
         } : undefined}
       >
         <div className={`canvas-object-content${object.type === "image" ? " canvas-object-content--image" : ""}${vectorShape ? " canvas-object-content--vector" : ""}`} style={{
