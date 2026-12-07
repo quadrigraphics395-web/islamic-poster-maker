@@ -97,6 +97,11 @@ test("all eight handles align to the visible rectangle at 34%, other zooms, and 
     if (zoom !== 34) await setDisplayedZoom(page, zoom);
     await assertHandlesMatchVisibleArt(object);
   }
+  const wrapBounds = await page.locator(".canvas-wrap").boundingBox();
+  await page.mouse.move(wrapBounds.x + wrapBounds.width / 2, wrapBounds.y + wrapBounds.height / 2);
+  await page.mouse.wheel(0, -10000);
+  await expect(page.locator(".zoom-readout")).toHaveText("2000%");
+  await assertHandlesMatchVisibleArt(object, 2);
 
   await setDisplayedZoom(page, 34);
   await page.getByRole("button", { name: "Pan tool" }).click();

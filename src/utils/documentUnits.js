@@ -18,13 +18,13 @@ const unitPrecision = { px: 0, mm: 2, cm: 3, in: 4, ft: 5 };
 export function toCssPixels(value, unit = "px") {
   const amount = Number(value);
   const factor = unitFactors[unit];
-  if (!Number.isFinite(amount) || amount <= 0 || !factor) return null;
+  if (!Number.isFinite(amount) || !factor) return null;
   return amount * factor;
 }
 
 export function fromCssPixels(value, unit = "px") {
   const factor = unitFactors[unit];
-  if (!Number.isFinite(value) || value <= 0 || !factor) return null;
+  if (!Number.isFinite(value) || !factor) return null;
   return value / factor;
 }
 
@@ -36,7 +36,7 @@ export function formatUnitValue(cssPixels, unit) {
 
 export function createRulerTicks(cssPixels, unit, targetTickCount = 10) {
   const total = fromCssPixels(cssPixels, unit);
-  if (total == null || !Number.isFinite(targetTickCount) || targetTickCount < 1) return [];
+  if (total == null || total <= 0 || !Number.isFinite(targetTickCount) || targetTickCount < 1) return [];
   const rawStep = total / targetTickCount;
   const magnitude = 10 ** Math.floor(Math.log10(rawStep));
   const normalized = rawStep / magnitude;

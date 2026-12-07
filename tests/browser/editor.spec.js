@@ -31,6 +31,8 @@ async function openMenu(page, menuId) {
 }
 
 async function openTextInput(page) {
+  const textTab = page.getByRole("tab", { name: "text" });
+  if (await textTab.count() && await textTab.isVisible() && !(await textTab.getAttribute("aria-selected") === "true")) await textTab.click();
   const textAccordion = page.locator(".properties-panel details.text-section").filter({
     has: page.locator("summary").filter({ hasText: /^Text$/ }),
   });
@@ -45,6 +47,8 @@ async function addText(page) {
 }
 
 async function selectFont(page, label) {
+  const textTab = page.getByRole("tab", { name: "text" });
+  if (await textTab.count() && await textTab.isVisible() && !(await textTab.getAttribute("aria-selected") === "true")) await textTab.click();
   const fontAccordion = page.locator(".properties-panel details.text-section").filter({
     has: page.locator("summary").filter({ hasText: /^Font$/ }),
   });

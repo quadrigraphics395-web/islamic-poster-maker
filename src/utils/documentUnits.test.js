@@ -18,6 +18,10 @@ test("unit conversions use the exact CSS pixel factors", () => {
   assert.equal(toCssPixels(1, "ft"), CSS_PIXELS_PER_FOOT);
   assert.equal(toCssPixels(25.4, "mm"), 96);
   assert.equal(toCssPixels(2.54, "cm"), 96);
+  assert.equal(toCssPixels(0, "px"), 0);
+  assert.equal(toCssPixels(-12, "px"), -12);
+  assert.equal(fromCssPixels(0, "px"), 0);
+  assert.equal(fromCssPixels(-12, "px"), -12);
   assert.equal(CSS_PIXELS_PER_INCH * 12, CSS_PIXELS_PER_FOOT);
   assert.equal(formatUnitValue(794, "px"), "794");
   assert.equal(formatUnitValue(794, "in"), "8.2708");
