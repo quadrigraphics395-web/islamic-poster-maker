@@ -4739,7 +4739,11 @@ function deletePage(pageId) {
       halfHeight: (objectBounds.height / 2 + 6) / canvasBounds.height * 100,
     };
     const selectionId = liveRoot ? liveRoot.id : target.id;
-    if (!ids.includes(selectionId) || selectedId !== selectionId) selectObject(selectionId);
+    if (liveRoot) {
+      if (!ids.includes(selectionId) || selectedId !== selectionId) selectObject(selectionId);
+    } else if (!(selectedIds.includes(target.id) && selectedIds.length > 1)) {
+      if (!ids.includes(selectionId) || selectedId !== selectionId) selectObject(selectionId);
+    }
   }
 
   function resizeObject(event, object, corner) {
