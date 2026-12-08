@@ -117,9 +117,9 @@ const fontOptions = [
   { label: "Times New Roman (system font)", value: '"Times New Roman", serif', category: "English", sample: "Beautiful Poster Design" },
 ];
 function resolveTextFontFamily(family) {
-  return String(family ?? "Arial, sans-serif")
-    .replace(/"Noto Nastaliq Urdu"/g, '"Noto Nastaliq Urdu Variable"');
-}
+    return (family ?? fontOptions[0].value)
+      .replace(/"Noto Nastaliq Urdu"/g, '"Noto Nastaliq Urdu Variable"');
+  }
 const proportionalShapeIds = new Set(["circle", "circle-outline", "square", "circle-ornament"]);
 const COMPACT_EDITOR_QUERY = "(max-width: 600px), (min-width: 601px) and (max-width: 900px) and (max-height: 500px)";
 
@@ -139,6 +139,10 @@ const textEffectDefaults = {
   strokeColor: "#442d0b",
   strokeWidth: 2,
   strokeLineJoin: "round",
+  effectStrokeEnabled: false,
+  effectStrokeColor: "#17352c",
+  effectStrokeWidth: 2,
+  effectStrokeOpacity: 100,
   shadowEnabled: false,
   shadowColor: "#000000",
   shadowBlur: 8,
@@ -753,7 +757,8 @@ function App() {
   const [mobilePropertiesOpen, setMobilePropertiesOpen] = useState(false);
   const [documentSizeOpen, setDocumentSizeOpen] = useState(false);
   const [flowerPickerOpen, setFlowerPickerOpen] = useState(false);
-  const [desktopPropertiesCollapsed, setDesktopPropertiesCollapsed] = useState(false);
+  const [desktopPropertiesCollapsed, setDesktopPropertiesCollapsed] = useState(() => { try { return localStorage.getItem("qpm-docker-collapsed") === "true"; } catch { return false; } });
+  const [desktopDockerVisible, setDesktopDockerVisible] = useState(() => { try { return localStorage.getItem("qpm-docker-visible") !== "false"; } catch { return true; } });
   const [openEditorMenuId, setOpenEditorMenuId] = useState(null);
   const [viewportWidth, setViewportWidth] = useState(() => typeof window === "undefined" ? 360 : window.innerWidth);
   const [backgroundImage, setBackgroundImage] = useState(null);
@@ -763,7 +768,6 @@ function App() {
   const [selectedIslamicBackgroundId, setSelectedIslamicBackgroundId] = useState(null);
   const [backgroundOverlayEnabled, setBackgroundOverlayEnabled] = useState(false);
   const [backgroundOverlayOpacity, setBackgroundOverlayOpacity] = useState(25);
-  const [objects, setObjects] = useState([]);
   const [canvasTextEdit, setCanvasTextEdit] = useState(null);
   const canvasTextEditRef = useRef(null);
   const canvasTextEditorRef = useRef(null);
@@ -828,6 +832,11 @@ const [fontImportBusy, setFontImportBusy] = useState(false);
 const [fontNotice, setFontNotice] = useState("");
 const personalFontInputRef = useRef(null);
   const [selectedIds, setSelectedIds] = useState([]);
+  useEffect(() => { selectedIdsRef.current = selectedIds; }, [selectedIds]);
+  const selectedIdsRef = useRef([]);
+  const [objects, setObjects] = useState([]);
+  const objectsRef = useRef([]);
+  useEffect(() => { objectsRef.current = objects; }, [objects]);
   const [activeTool, setActiveTool] = useState("select");
   const [curveFlyoutOpen, setCurveFlyoutOpen] = useState(false);
   const [curveFlyoutPosition, setCurveFlyoutPosition] = useState({ top: 0, left: 58 });
@@ -956,6 +965,23 @@ useEffect(() => {
 }, [objects, projectRecoveryReady]);
 
   const [selectedId, setSelectedId] = useState(null);
+  const [dockerTab, setDockerTab] = useState(() => { try { return localStorage.getItem("qpm-docker-tab") || "properties"; } catch { return "properties"; } });
+  useEffect(() => {
+    try {
+      localStorage.setItem("qpm-docker-tab", dockerTab);
+      localStorage.setItem("qpm-docker-visible", String(desktopDockerVisible));
+      localStorage.setItem("qpm-docker-collapsed", String(desktopPropertiesCollapsed));
+    } catch {}
+  }, [dockerTab, desktopDockerVisible, desktopPropertiesCollapsed]);
+  useEffect(() => {
+    const toolTabs = { text: "text", contour: "contour", envelope: "envelope", blend: "blend" };
+    if (!toolTabs[activeTool]) return;
+    setDockerTab(toolTabs[activeTool]);
+    setDesktopDockerVisible(true);
+    setDesktopPropertiesCollapsed(false);
+  }, [activeTool]);
+  const [rotationMode, setRotationMode] = useState(false);
+  useEffect(() => { setRotationMode(false); }, [selectedId, selectedIds]);
   const [editingImageId, setEditingImageId] = useState(null);
   const [templateName, setTemplateName] = useState("Create New Poster");
   const [history, setHistory] = useState([]);
@@ -998,10 +1024,10 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   const skipRecoveryWriteRef = useRef(false);
 
   function getSelectedObjectCopies() {
-    return selectedIds.map((id) => {
-      const object = findObject(objects, id);
+    return selectedIdsRef.current.map((id) => {
+      const object = findObject(objectsRef.current, id);
       if (!object) return null;
-      const parent = findParentGroup(objects, id);
+      const parent = findParentGroup(objectsRef.current, id);
       if (!parent) return object;
       const transformed = transformGroupChild(object, parent);
       delete transformed.groupId;
@@ -1009,7 +1035,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     }).filter(Boolean);
   }
 
-  function cloneObjectWithNewIds(object, prefix = "copy", offset = 5) {
+  function cloneObjectWithNewIds(object, prefix = "copy", offset = 0) {
     return {
       ...object,
       ...(object.type === "group" ? { children: object.children.map((child) => cloneObjectWithNewIds(child, prefix, 0)) } : {}),
@@ -1710,6 +1736,8 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   }
 
   function saveHistory(snapshot = serializeObjectSnapshot(objects), kind = "objects") {
+    // React may pass a pointer event when this function is used directly as a handler.
+    if (typeof snapshot !== "string") snapshot = serializeObjectSnapshot(objects);
     setHistory((previous) => [...previous, { kind, snapshot }]);
     setRedoStack([]);
   }
@@ -2363,6 +2391,7 @@ function deletePage(pageId) {
     let width = Math.abs(end.x - start.x);
     let height = Math.abs(end.y - start.y);
     if (keepSquare) {
+      // Convert to pixel space for aspect-ratio-correct square/circle
       const pageW = dimensions?.width || 1;
       const pageH = dimensions?.height || 1;
       const widthPx = width * pageW / 100;
@@ -2376,12 +2405,15 @@ function deletePage(pageId) {
       height = size;
     }
     if (width < 0.4 || height < 0.4) return null;
+    const x = (start.x + end.x) / 2;
+    const y = (start.y + end.y) / 2;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
     return {
       id: nextObjectId("shape"),
       type: "shape",
       shape: tool,
-      x: (start.x + end.x) / 2,
-      y: (start.y + end.y) / 2,
+      x,
+      y,
       width,
       height,
       ...(tool === "polygon" ? { sides: polygonSides } : {}),
@@ -2404,6 +2436,10 @@ function deletePage(pageId) {
     setShapeDraftState(null);
     if (draft.tool === "knife") {
       performKnifeCut(draft.start, draft.point);
+      return;
+    }
+    if (!draft.start || !draft.point || !Number.isFinite(draft.start.x) || !Number.isFinite(draft.start.y) || !Number.isFinite(draft.point.x) || !Number.isFinite(draft.point.y)) {
+      setVectorMessage("Drag farther to draw a vector shape.");
       return;
     }
     const vector = createPrimitiveObject(draft.tool, draft.start, draft.point, draft.keepSquare);
@@ -3235,9 +3271,9 @@ function deletePage(pageId) {
   }
 
   function deleteSelectedObjects() {
-    if (!selectedIds.length) return;
+    if (!selectedIdsRef.current.length) return;
     saveHistory();
-    setObjects((current) => removeObjectsById(current, new Set(selectedIds)));
+    setObjects((current) => removeObjectsById(current, new Set(selectedIdsRef.current)));
     selectObject(null);
   }
 
@@ -4231,7 +4267,9 @@ function deletePage(pageId) {
     }
     if (drag?.type === "shape-draw" && shapeDraftRef.current && event.buttons) {
       const point = getCanvasPoint(event);
-        setShapeDraftState({ ...shapeDraftRef.current, point, keepSquare: shapeDraftRef.current.keepSquare || event.shiftKey || event.ctrlKey || event.metaKey });
+      if (point) {
+        setShapeDraftState({ ...shapeDraftRef.current, point, keepSquare: event.shiftKey || event.ctrlKey || event.metaKey });
+      }
       return;
     }
     if (drag?.type === "blend-drag" && drag.pointerId === event.pointerId) {
@@ -4359,6 +4397,15 @@ function deletePage(pageId) {
       dragRef.current = null;
       return;
     }
+    if (dragRef.current?.type === "move") {
+      const ids = dragRef.current.ids ?? [];
+      if (ids.length > 1) {
+        setSelectedIds(ids);
+        setSelectedId(ids.at(-1) ?? null);
+      }
+      dragRef.current = null;
+      return;
+    }
     if (dragRef.current?.type === "blend-drag") {
       dragRef.current = null;
       const preview = blendPreviewRef.current;
@@ -4444,7 +4491,7 @@ function deletePage(pageId) {
         finishDrawing();
         return;
       }
-      const typingTarget = event.target.closest("input, textarea, select, [contenteditable='true']");
+      const typingTarget = typeof event.target?.closest === "function" ? event.target.closest("input, textarea, select, [contenteditable='true']") : null;
       if (editor && !typingTarget && (event.ctrlKey || event.metaKey)) {
         if (["+", "="].includes(event.key)) { event.preventDefault(); changeCanvasZoom(1.2); return; }
         if (event.key === "-") { event.preventDefault(); changeCanvasZoom(1 / 1.2); return; }
@@ -4452,6 +4499,7 @@ function deletePage(pageId) {
         if (event.key === "1") { event.preventDefault(); zoomCanvasToActualSize(); return; }
         if (event.shiftKey && event.key.toLowerCase() === "f") { event.preventDefault(); fitSelectionInView(); return; }
         if (event.shiftKey && event.key.toLowerCase() === "a") { event.preventDefault(); fitDrawingInView(); return; }
+        if (event.shiftKey && event.key.toLowerCase() === "d") { event.preventDefault(); setDesktopDockerVisible((prev) => !prev); setDesktopPropertiesCollapsed(false); return; }
       }
       if (pathDraft && (event.key === "Backspace" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z"))) {
         event.preventDefault();
@@ -4473,7 +4521,7 @@ function deletePage(pageId) {
       if (event.key === "Delete" && selectedGuidelineId) {
         event.preventDefault();
         deleteSelectedGuideline();
-      } else if (event.key === "Delete" && selectedIds.length) {
+      } else if (event.key === "Delete" && selectedIdsRef.current.length) {
         event.preventDefault();
         deleteSelectedObjects();
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "g") {
@@ -4739,11 +4787,7 @@ function deletePage(pageId) {
       halfHeight: (objectBounds.height / 2 + 6) / canvasBounds.height * 100,
     };
     const selectionId = liveRoot ? liveRoot.id : target.id;
-    if (liveRoot) {
-      if (!ids.includes(selectionId) || selectedId !== selectionId) selectObject(selectionId);
-    } else if (!(selectedIds.includes(target.id) && selectedIds.length > 1)) {
-      if (!ids.includes(selectionId) || selectedId !== selectionId) selectObject(selectionId);
-    }
+    if (!ids.includes(selectionId) || selectedId !== selectionId) selectObject(selectionId);
   }
 
   function resizeObject(event, object, corner) {
@@ -5674,8 +5718,7 @@ function deletePage(pageId) {
     const fontLoads = outputObjects.filter((object) => object.type === "text").map((object) => {
       const font = `${object.italic ? "italic " : ""}${object.fontWeight ?? (object.bold ? 700 : 400)} ${object.fontSize * scaleX}px ${resolveTextFontFamily(object.fontFamily)}`;
       return document.fonts.load(font, object.text).catch(() => []);
-    });
-
+  });
     Promise.all([pendingBackground, ...images, ...textFillImages, ...fontLoads]).then(async ([loadedBackground, ...loadedAssets]) => {
       const loadedImages = loadedAssets.slice(0, images.length);
       const loadedTextFillImages = loadedAssets.slice(images.length, images.length + textFillImages.length);
@@ -5746,6 +5789,14 @@ function deletePage(pageId) {
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.svgImported ? object.fillOpacity ?? 1 : (object.fillOpacity ?? 100) / 100);
               context.fill(path, object.fillRule ?? "evenodd");
             }
+            if (object.effectStrokeEnabled) {
+              context.strokeStyle = object.effectStrokeColor ?? "#17352c";
+              context.globalAlpha = (object.opacity ?? 100) / 100 * (object.effectStrokeOpacity ?? 100) / 100;
+              context.lineWidth = (object.effectStrokeWidth ?? 2) * 100 / Math.max(width, height);
+              context.lineCap = object.strokeLineCap ?? "butt";
+              context.lineJoin = object.strokeLineJoin ?? "miter";
+              context.stroke(path);
+            }
             if (object.strokeEnabled) {
               context.strokeStyle = object.strokeColor ?? object.color ?? "#17352c";
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.svgImported ? object.strokeOpacity ?? 1 : (object.strokeOpacity ?? 100) / 100);
@@ -5767,6 +5818,12 @@ function deletePage(pageId) {
               context.fillStyle = object.color ?? "#d5ad62";
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.fillOpacity ?? 100) / 100;
               context.fill(path);
+            }
+            if (object.effectStrokeEnabled) {
+              context.strokeStyle = object.effectStrokeColor ?? "#17352c";
+              context.globalAlpha = (object.opacity ?? 100) / 100 * (object.effectStrokeOpacity ?? 100) / 100;
+              context.lineWidth = (object.effectStrokeWidth ?? 2) * 100 / Math.max(width, height);
+              context.stroke(path);
             }
             if (object.strokeEnabled) {
               context.strokeStyle = object.strokeColor ?? "#17352c";
@@ -6048,6 +6105,9 @@ function deletePage(pageId) {
           if (event.shiftKey || event.ctrlKey || event.metaKey || activeTool === "multi") selectObject(targetId, true);
           else if (selectedId !== targetId || selectedIds.length !== 1) {
             if (!movedDuringDragRef.current) selectObject(targetId);
+          } else {
+            // Toggle rotation mode on second click of same object
+            setRotationMode((prev) => !prev);
           }
         } : undefined}
       >
@@ -6077,12 +6137,16 @@ function deletePage(pageId) {
             <span className="canvas-text-layer canvas-text-fill" dir={object.direction ?? "auto"} style={{ ...getTextPreviewStyle({ ...object, strokeEnabled: false, shadowEnabled: false, glowEnabled: false, opacity: 100 }), WebkitTextStroke: "0 transparent", paintOrder: "normal", filter: object.innerShadowEnabled ? `url(#text-inner-${effectId})` : undefined }}>{object.text}</span>
           </span>}
           {vectorShape && primitiveVectorShapes.includes(object.shape) && <svg className="canvas-vector-shape canvas-primitive-vector" viewBox="0 0 100 100" preserveAspectRatio="none">
+            {object.effectStrokeEnabled && object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
+            {object.effectStrokeEnabled && object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
+            {object.effectStrokeEnabled && object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
             {object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
             {object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
             {object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
           </svg>}
           {vectorShape && !primitiveVectorShapes.includes(object.shape) && <ShapeArtwork shape={object.shape} color={object.color} className="canvas-vector-shape" />}
           {object.shape === "custom" && <svg className="canvas-vector-shape canvas-custom-vector" viewBox={(object.svgViewBox ?? [0, 0, 100, 100]).join(" ")} preserveAspectRatio="none">
+            {object.effectStrokeEnabled && <path d={object.svgPathData ?? pathToSvg(object.paths ?? [])} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />}
             <path d={object.svgPathData ?? pathToSvg(object.paths ?? [])} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill={object.fillEnabled === false ? "none" : object.color ?? "#d5ad62"} fillOpacity={object.svgImported ? object.fillOpacity : (object.fillOpacity ?? 100) / 100} fillRule={object.fillRule ?? "evenodd"} stroke={object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={object.svgImported ? object.strokeOpacity : (object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 1} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />
           </svg>}
           {object.type === "shape" && !vectorShape && <span className={`canvas-shape shape-${object.shape ?? "line"}`} style={{ width: `${object.width ?? 140}px`, height: `${object.height ?? 16}px`, backgroundColor: object.shape === "circle-outline" ? "transparent" : object.color, borderColor: object.color }} />}
@@ -6385,15 +6449,23 @@ function deletePage(pageId) {
             </details>
             <details id="editor-menu-effects" className="editor-menu editor-menu-desktop-only" open={openEditorMenuId === "editor-menu-effects"} onClick={closeEditorMenuAfterAction}>
               <summary title="Image effects and filters" onClick={toggleEditorMenu}><ToolIcon name="effects" />Effects</summary>
-              <div className="editor-menu-panel">
-                {selectedObject?.type === "image" ? <>
-                  <label className="editor-menu-label">Image filter preset</label>
-                  <div className="editor-effect-presets">
-                    {Object.entries(IMAGE_FILTER_PRESETS).map(([name, filters]) => <button key={name} type="button" onClick={() => { saveHistory(); updateSelected({ imageFilters: { ...filters } }); }}>{name}</button>)}
-                  </div>
-                  <button type="button" onClick={() => setEditingImageId(selectedObject.id)}>Background Remover</button>
-                </> : <p className="editor-menu-help">Select an image to apply filters or remove its background. Full controls remain in the Properties panel.</p>}
-              </div>
+<div className="editor-menu-panel">
+                 <button type="button" onClick={(event) => { event.stopPropagation(); setDockerTab("effects"); setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}>Open Effect Settings</button>
+                 {selectedObject?.type === "image" ? <>
+                   <label className="editor-menu-label">Image filter preset</label>
+                   <div className="editor-effect-presets">
+                     {Object.entries(IMAGE_FILTER_PRESETS).map(([name, filters]) => <button key={name} type="button" onClick={() => { saveHistory(); updateSelected({ imageFilters: { ...filters } }); }}>{name}</button>)}
+                   </div>
+                   <button type="button" onClick={() => setEditingImageId(selectedObject.id)}>Background Remover</button>
+                 </> : selectedObject?.type === "text" ? <>
+                   <label className="editor-menu-label">Text effects</label>
+                   <button type="button" onClick={() => updateSelected({ shadowEnabled: !selectedObject.shadowEnabled })}>Shadow: {selectedObject.shadowEnabled ? "On" : "Off"}</button>
+                   <button type="button" onClick={() => updateSelected({ glowEnabled: !selectedObject.glowEnabled })}>Glow: {selectedObject.glowEnabled ? "On" : "Off"}</button>
+                   <button type="button" onClick={() => updateSelected({ strokeEnabled: !selectedObject.strokeEnabled })}>Stroke: {selectedObject.strokeEnabled ? "On" : "Off"}</button>
+                 </> : selectedIds.length > 1 ? <>
+                   <p className="editor-menu-help">Multiple objects selected. Select a single object for effects.</p>
+                 </> : <p className="editor-menu-help">Select an image, text, or shape to apply effects. Full controls remain in the Properties panel.</p>}
+               </div>
             </details>
             <details id="editor-menu-help" className="editor-menu editor-menu-desktop-only" open={openEditorMenuId === "editor-menu-help"} onClick={closeEditorMenuAfterAction}>
               <summary title="Editor shortcuts and help" onClick={toggleEditorMenu}><ToolIcon name="help" />Help</summary>
@@ -6525,10 +6597,10 @@ function deletePage(pageId) {
             {selectedObject ? <>
               <span className="context-object-label">{selectedIds.length > 1 ? `${selectedIds.length} objects` : `${selectedObject.type} selected`}</span>
               {selectedIds.length === 1 && <>
-                <label title="Horizontal center position">X<input aria-label="Selected object X position" type="number" step="0.1" value={Number(fromCssPixels(((selectedObject.x ?? 0) / 100) * dimensions.width, sizeUnit).toFixed(2))} onFocus={saveHistory} onChange={(event) => updateSelected({ x: (toCssPixels(event.target.value, sizeUnit) / dimensions.width) * 100 })} /><small>{sizeUnit}</small></label>
-                <label title="Vertical center position">Y<input aria-label="Selected object Y position" type="number" step="0.1" value={Number(fromCssPixels(((selectedObject.y ?? 0) / 100) * dimensions.height, sizeUnit).toFixed(2))} onFocus={saveHistory} onChange={(event) => updateSelected({ y: (toCssPixels(event.target.value, sizeUnit) / dimensions.height) * 100 })} /><small>{sizeUnit}</small></label>
-                {selectedObject.width != null && <label title="Object width">W<input aria-label="Selected object width" type="number" min="0.1" step="0.1" value={Number(fromCssPixels((selectedObject.width / 100) * dimensions.width, sizeUnit).toFixed(2))} onFocus={saveHistory} onChange={(event) => updateSelected({ width: Math.max(0.1, (toCssPixels(event.target.value, sizeUnit) / dimensions.width) * 100) })} /><small>{sizeUnit}</small></label>}
-                {selectedObject.height != null && <label title="Object height">H<input aria-label="Selected object height" type="number" min="0.1" step="0.1" value={Number(fromCssPixels((selectedObject.height / 100) * dimensions.height, sizeUnit).toFixed(2))} onFocus={saveHistory} onChange={(event) => updateSelected({ height: Math.max(0.1, (toCssPixels(event.target.value, sizeUnit) / dimensions.height) * 100) })} /><small>{sizeUnit}</small></label>}
+                <label title="Horizontal center position">X<input aria-label="Selected object X position" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.x ?? 0) / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ x: (px / dimensions.width) * 100 }); }} /><small>{sizeUnit}</small></label>
+                <label title="Vertical center position">Y<input aria-label="Selected object Y position" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.y ?? 0) / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ y: (px / dimensions.height) * 100 }); }} /><small>{sizeUnit}</small></label>
+                {selectedObject.width != null && <label title="Object width">W<input aria-label="Selected object width" type="number" min="0.1" step="0.1" value={Number((fromCssPixels((selectedObject.width / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ width: Math.max(0.1, (px / dimensions.width) * 100) }); }} /><small>{sizeUnit}</small></label>}
+                {selectedObject.height != null && <label title="Object height">H<input aria-label="Selected object height" type="number" min="0.1" step="0.1" value={Number((fromCssPixels((selectedObject.height / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ height: Math.max(0.1, (px / dimensions.height) * 100) }); }} /><small>{sizeUnit}</small></label>}
                 <label title="Rotation"><ToolIcon name="rotate" /><input aria-label="Selected object rotation" type="number" step="1" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /><small>°</small></label>
                 <label title="Object opacity"><ToolIcon name="opacity" /><input aria-label="Selected object opacity" type="number" min="0" max="100" value={selectedObject.opacity ?? 100} onFocus={saveHistory} onChange={(event) => updateSelected({ opacity: Math.max(0, Math.min(100, Number(event.target.value) || 0)) })} /><small>%</small></label>
                 {selectedObject.type === "text" && <>
@@ -6544,9 +6616,12 @@ function deletePage(pageId) {
                   <label title="Text letter spacing"><ToolIcon name="letterSpacing" /><input aria-label="Selected text letter spacing" type="number" min="-20" max="50" step="0.1" value={selectedObject.letterSpacing ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ letterSpacing: Math.max(-20, Math.min(50, Number(event.target.value) || 0)) })} /><small>px</small></label>
                 </>}
                 {selectedObject.color && <label className="context-color" title="Object fill color"><ToolIcon name="fill" /><input type="color" aria-label="Selected object color" value={selectedObject.color} onFocus={saveHistory} onChange={(event) => updateSelected({ color: event.target.value })} /></label>}
+                {selectedObject.color && <button type="button" title="Open Fill settings" onClick={() => { setDockerTab("fill"); setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}>Fill settings</button>}
                 {selectedObject.strokeEnabled !== false && <label title="Object outline width"><ToolIcon name="outline" /><input aria-label="Selected object outline width" type="number" min="0" max="20" step="0.5" value={selectedObject.strokeWidth ?? 1} onFocus={saveHistory} onChange={(event) => { const v = Math.max(0, Number(event.target.value) || 0); saveHistory(); updateSelected({ strokeWidth: v, strokeEnabled: v > 0 }); }} /><small>pt</small></label>}
                 {selectedObject.strokeWidth && selectedObject.strokeEnabled !== false && <label className="context-color" title="Object outline color"><ToolIcon name="outline" /><input type="color" aria-label="Selected object outline color" value={selectedObject.strokeColor} onFocus={saveHistory} onChange={(event) => updateSelected({ strokeColor: event.target.value })} /></label>}
+                {selectedObject.strokeEnabled !== false && <button type="button" title="Open Outline settings" onClick={() => { setDockerTab("outline"); setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}>Outline settings</button>}
                 {selectedObject.type === "image" && <>
+                  <button type="button" title="Open image settings" onClick={() => { setDockerTab("image"); setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}>Image Settings</button>
                   <button type="button" title="Crop selected image" onClick={beginImageCrop}>Crop</button>
                   <button type="button" title="Remove selected image background" onClick={() => setEditingImageId(selectedObject.id)}>Remove BG</button>
                 </>}
@@ -6569,11 +6644,11 @@ function deletePage(pageId) {
               <label className="context-color" title="Page background"><ToolIcon name="fill" /><input type="color" aria-label="Page background color" value={background} onChange={(event) => setBackground(event.target.value)} /></label>
               <span className="context-empty">{activeTool === "select" ? "No object selected" : `Active tool: ${activeTool}`}</span>
             </>}
-            <button type="button" className="properties-collapse-toggle" title={desktopPropertiesCollapsed ? "Show right properties panel" : "Hide right properties panel"} aria-label={desktopPropertiesCollapsed ? "Show properties panel" : "Hide properties panel"} aria-pressed={!desktopPropertiesCollapsed} onClick={() => setDesktopPropertiesCollapsed((collapsed) => !collapsed)}>{desktopPropertiesCollapsed ? "▤" : "▥"}</button>
+            <button type="button" className="properties-collapse-toggle" title={desktopDockerVisible ? "Close Docker" : "Show Docker"} aria-label={desktopDockerVisible ? "Close Docker" : "Show Docker"} aria-pressed={desktopDockerVisible} onClick={() => { if (desktopDockerVisible) setDesktopDockerVisible(false); else setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}>{desktopDockerVisible ? "×" : "▥"}</button>
           </div>
         </div>
 
-        <div className={`editor-workspace${desktopPropertiesCollapsed ? " is-properties-collapsed" : ""}`}>
+        <div className={`editor-workspace${desktopPropertiesCollapsed ? " is-properties-collapsed" : ""}${desktopDockerVisible ? "" : " is-docker-hidden"}`}>
           <aside className="editor-toolbox" aria-label="Drawing and editing tools">
             <span className="toolbox-section-label">EDIT</span>
             <button type="button" className={activeTool === "select" ? "is-current" : ""} title="Pick / Selection — select and transform objects" aria-label="Pick / Selection tool" aria-pressed={activeTool === "select"} onClick={() => { setActiveTool("select"); changePathDraft(null); }}><ToolIcon name="select" /></button>
@@ -6743,11 +6818,20 @@ function deletePage(pageId) {
           </main>
 
           {mobilePropertiesOpen && <button type="button" className="mobile-properties-backdrop" aria-label="Close properties" onClick={closeMobileProperties} />}
-          <aside className={`properties-panel${mobilePropertiesOpen ? " is-mobile-open" : ""}`} onClick={togglePropertyAccordion}>
+          <aside className={`properties-docker${desktopPropertiesCollapsed ? " is-collapsed" : ""}${desktopDockerVisible ? "" : " is-hidden"}`} aria-label="Properties Docker">
+          <nav className="docker-tab-rail" aria-label="Docker tabs">
+            {desktopPropertiesCollapsed && <button type="button" className="docker-expand-tab" aria-label="Expand Docker" title="Expand Docker" onClick={() => setDesktopPropertiesCollapsed(false)}>›</button>}
+            {["properties", "text", "contour", "envelope", "blend", "effects", "fill", "outline", "image", "layers"].map((tab) => (
+              <button key={tab} type="button" role="tab" aria-selected={dockerTab === tab} className={`docker-tab${dockerTab === tab ? " is-active" : ""}`} onClick={() => setDockerTab(tab)} title={tab.charAt(0).toUpperCase() + tab.slice(1)}><span aria-hidden="true">{{properties:"⚙",text:"T",contour:"◉",envelope:"◇",blend:"▧",effects:"✦",fill:"◐",outline:"▱",image:"▣",layers:"▤"}[tab]}</span><small>{tab}</small></button>
+            ))}
+          </nav>
+          <aside className={`properties-panel${mobilePropertiesOpen ? " is-mobile-open" : ""}`} data-docker-tab={dockerTab} onClick={togglePropertyAccordion}>
+            <header className="docker-panel-header"><h2>{dockerTab[0].toUpperCase() + dockerTab.slice(1)}</h2><button type="button" title="Collapse Docker" aria-label="Collapse Docker content" onClick={() => setDesktopPropertiesCollapsed(true)}>›</button><button type="button" title="Close Docker" aria-label="Close Docker" onClick={() => setDesktopDockerVisible(false)}>×</button></header>
             <button type="button" className="mobile-properties-close" aria-label="Close properties" onClick={closeMobileProperties}>×</button>
             <h2>{selectedObject ? `${selectedObject.type === "text" ? "Text" : selectedObject.type === "image" ? "Image" : selectedObject.type === "group" ? "Group" : "Shape"} Properties` : "Properties & Layers"}</h2>
             <p className="panel-hint">{selectedIds.length > 1 ? `${selectedIds.length} objects selected.` : "Select an element on your canvas to edit it."}</p>
-            {objects.length > 0 && <details className="text-section">
+            {selectedObject && dockerTab === "properties" && <details className="text-section" data-docker-section="properties" open><summary>Position &amp; Size</summary><label className="field-label">X ({sizeUnit})<input aria-label="Docker object X position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.x ?? 0) / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ x: (px / dimensions.width) * 100 }); }} /></label><label className="field-label">Y ({sizeUnit})<input aria-label="Docker object Y position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.y ?? 0) / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ y: (px / dimensions.height) * 100 }); }} /></label>{selectedObject.width != null && <label className="field-label">Width<input aria-label="Docker object width" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.width / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ width: Math.max(0.1, (px / dimensions.width) * 100) }); }} /></label>}{selectedObject.height != null && <label className="field-label">Height<input aria-label="Docker object height" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.height / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ height: Math.max(0.1, (px / dimensions.height) * 100) }); }} /></label>}<label className="field-label">Rotation<input aria-label="Docker object rotation" className="number-input" type="number" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /></label></details>}
+            {objects.length > 0 && <details className="text-section" data-docker-section="layers">
               <summary>Arrange & Layers</summary>
               <label className="field-label" htmlFor="canvas-layers">Canvas layers</label>
               <select id="canvas-layers" className="font-select layer-multi-select" multiple size={Math.min(6, Math.max(2, objects.length))} value={selectedIds.map(String)} onChange={selectLayersFromEvent}>
@@ -6777,7 +6861,7 @@ function deletePage(pageId) {
                 {(canvasViewOffset.x || canvasViewOffset.y) !== 0 && <button type="button" onClick={resetCanvasView}>Reset Canvas View</button>}
               </div>
             </details>}
-            {selectedObject && <details className="text-section">
+            {selectedObject && <details className="text-section" data-docker-section="properties">
               <summary>Transparency</summary>
               <label className="field-label" htmlFor="object-opacity">Object opacity <span>{selectedObject.opacity ?? 100}%</span></label>
               <input id="object-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.opacity ?? 100} onPointerDown={saveHistory} onChange={(event) => updateSelected({ opacity: Number(event.target.value) })} />
@@ -6821,7 +6905,7 @@ function deletePage(pageId) {
                 <button type="button" onClick={() => { saveHistory(); updateSelectedTransparencyMask({ stops: [...(selectedObject.transparencyMask.stops ?? defaultTransparencyStops), { id: nextObjectId("opacity-stop"), offset: 50, opacity: 50 }] }); }}>Add gradient stop</button>
               </>}
             </details>}
-            {selectedObject && <details className="text-section">
+            {selectedObject && <details className="text-section" data-docker-section="properties">
               <summary>Transform</summary>
               <label className="field-label" htmlFor="object-rotation">Rotation <span>{selectedObject.rotation ?? 0}°</span></label>
               <input id="object-rotation" className="size-range" type="range" min="-180" max="180" value={selectedObject.rotation ?? 0} onPointerDown={selectedObject.type === "group" ? saveHistory : undefined} onChange={(event) => updateSelected({ rotation: Number(event.target.value) })} />
@@ -6830,7 +6914,7 @@ function deletePage(pageId) {
                 <button type="button" aria-pressed={Boolean(selectedObject.flipVertical)} onClick={() => flipSelected("vertical")}>↕ Flip Vertical</button>
               </div>
             </details>}
-            {selectedObject?.type === "group" && <details className="text-section">
+            {selectedObject?.type === "group" && <details className="text-section" data-docker-section="properties">
               <summary>Group Transform</summary>
               <label className="field-label" htmlFor="group-width">Width <span>{selectedObject.width.toFixed(1)}%</span></label>
               <input id="group-width" className="size-range" type="range" min="2" max="200" value={selectedObject.width} onPointerDown={saveHistory} onChange={(event) => updateSelected({ width: Number(event.target.value) })} />
@@ -6838,12 +6922,12 @@ function deletePage(pageId) {
               <input id="group-height" className="size-range" type="range" min="2" max="200" value={selectedObject.height} onPointerDown={saveHistory} onChange={(event) => updateSelected({ height: Number(event.target.value) })} />
             </details>}
             {selectedObject?.type === "text" && <>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="text">
                 <summary>Text</summary>
                 <label className="field-label" htmlFor="poster-text">Content</label>
                 <textarea id="poster-text" className="text-input" dir={selectedObject.direction ?? "auto"} style={{ fontFamily: resolveTextFontFamily(selectedObject.fontFamily ?? fontOptions[0].value), fontWeight: selectedObject.fontWeight ?? (selectedObject.bold ? 700 : 400), fontStyle: selectedObject.italic ? "italic" : "normal", letterSpacing: `${selectedObject.letterSpacing ?? 0}px`, wordSpacing: `${selectedObject.wordSpacing ?? 0}px`, lineHeight: selectedObject.lineHeight ?? 1.25 }} value={selectedObject.text} onFocus={() => beginTextEdit(selectedObject)} onBlur={() => endTextEdit(selectedObject.id)} onChange={(event) => updateTextFromEditor(event.target.value)} />
               </details>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="text">
                 <summary>Font</summary>
                 <label className="field-label" htmlFor="font-family">Typeface</label>
                 <input aria-label="Search fonts" className="text-input font-search" placeholder="Search fonts" value={fontSearch} onChange={(event) => setFontSearch(event.target.value)} />
@@ -6920,7 +7004,7 @@ function deletePage(pageId) {
                 <label className="field-label" htmlFor="text-direction">Direction</label>
                 <select id="text-direction" className="font-select" value={selectedObject.direction ?? "auto"} onChange={(event) => updateSelected({ direction: event.target.value })}><option value="auto">Automatic</option><option value="rtl">Right to left</option><option value="ltr">Left to right</option></select>
               </details>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="fill">
                 <summary>Fill</summary>
                 <label className="field-label" htmlFor="fill-mode">Fill type</label>
                 <select id="fill-mode" className="font-select" value={selectedObject.fillMode ?? "solid"} onChange={(event) => updateSelected({ fillMode: event.target.value })}><option value="solid">Solid</option><option value="gradient">Gradient</option><option value="image">Image</option></select>
@@ -6948,7 +7032,7 @@ function deletePage(pageId) {
                   </>}
                 </>}
               </details>
-              <details className="text-section text-designs-section">
+              <details className="text-section text-designs-section" data-docker-section="text">
                 <summary>Text Designs</summary>
                 <div className="text-design-grid">
                   {textDesigns.map((design) => <button key={design.label} type="button" className={`text-design-card${selectedObject.textDesignLabel === design.label ? " is-applied" : ""}`} aria-label={`Apply ${design.label} text design`} onClick={() => applyTextDesign(design)}>
@@ -6958,7 +7042,7 @@ function deletePage(pageId) {
                 </div>
                 <button className="reset-text-design" type="button" onClick={resetTextDesign}>Reset Text Design</button>
               </details>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="outline">
                 <summary>Outline</summary>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.strokeEnabled)} onChange={(event) => { saveHistory(); updateSelected({ strokeEnabled: event.target.checked }); }} />Enable outline</label>
                 {selectedObject.strokeEnabled && <>
@@ -6979,7 +7063,7 @@ function deletePage(pageId) {
                   </select>
                 </>}
               </details>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="effects">
                 <summary>Outer Shadow</summary>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.shadowEnabled)} onChange={(event) => { saveHistory(); updateSelected({ shadowEnabled: event.target.checked }); }} />Enable shadow</label>
                 {selectedObject.shadowEnabled && <>
@@ -6990,7 +7074,7 @@ function deletePage(pageId) {
                   <label className="field-label" htmlFor="shadow-opacity">Shadow opacity <span>{selectedObject.shadowOpacity ?? 65}%</span></label><input id="shadow-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.shadowOpacity ?? 65} onPointerDown={saveHistory} onChange={(event) => updateSelected({ shadowOpacity: Number(event.target.value) })} />
                 </>}
               </details>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="effects">
                 <summary>Inner Shadow</summary>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.innerShadowEnabled)} onChange={(event) => { saveHistory(); updateSelected({ innerShadowEnabled: event.target.checked }); }} />Enable inner shadow</label>
                 {selectedObject.innerShadowEnabled && <>
@@ -7001,7 +7085,7 @@ function deletePage(pageId) {
                   <label className="field-label" htmlFor="text-inner-shadow-opacity">Opacity <span>{selectedObject.innerShadowOpacity ?? 55}%</span></label><input id="text-inner-shadow-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.innerShadowOpacity ?? 55} onPointerDown={saveHistory} onChange={(event) => updateSelected({ innerShadowOpacity: Number(event.target.value) })} />
                 </>}
               </details>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="effects">
                 <summary>Glow</summary>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.glowEnabled)} onChange={(event) => updateSelected({ glowEnabled: event.target.checked })} />Enable glow</label>
                 {selectedObject.glowEnabled && <>
@@ -7010,7 +7094,7 @@ function deletePage(pageId) {
                   <label className="field-label" htmlFor="glow-opacity">Glow opacity <span>{selectedObject.glowOpacity ?? 75}%</span></label><input id="glow-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.glowOpacity ?? 75} onChange={(event) => updateSelected({ glowOpacity: Number(event.target.value) })} />
                 </>}
               </details>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="text">
                 <summary>Spacing</summary>
                 <label className="field-label" htmlFor="word-spacing">Word spacing <span>{selectedObject.wordSpacing ?? 0}px</span></label>
                 <div className="font-size-controls"><input id="word-spacing" className="size-range" type="range" min="-20" max="50" step="1" value={selectedObject.wordSpacing ?? 0} onPointerDown={saveHistory} onChange={(event) => updateSelected({ wordSpacing: Number(event.target.value) })} /><input aria-label="Word spacing in pixels" className="number-input" type="number" min="-100" max="200" value={selectedObject.wordSpacing ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ wordSpacing: Number(event.target.value) || 0 })} /><button type="button" onClick={() => { saveHistory(); updateSelected({ wordSpacing: 0 }); }}>Reset</button></div>
@@ -7020,14 +7104,14 @@ function deletePage(pageId) {
                 <label className="field-label" htmlFor="line-height">Line height <span>{(selectedObject.lineHeight ?? 1.25).toFixed(2)}×</span></label>
                 <input id="line-height" className="size-range" type="range" min="0.8" max="3" step="0.05" value={selectedObject.lineHeight ?? 1.25} onPointerDown={saveHistory} onChange={(event) => updateSelected({ lineHeight: Number(event.target.value) })} />
               </details>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="properties">
                 <summary>Position</summary>
                 <label className="field-label" htmlFor="text-position-x">X position (%)</label>
                 <input id="text-position-x" className="number-input" type="number" step="0.1" value={selectedObject.x} onChange={(event) => updateSelected({ x: Number(event.target.value) || 0 })} />
                 <label className="field-label" htmlFor="text-position-y">Y position (%)</label>
                 <input id="text-position-y" className="number-input" type="number" step="0.1" value={selectedObject.y} onChange={(event) => updateSelected({ y: Number(event.target.value) || 0 })} />
               </details>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="layers">
                 <summary>Layer</summary>
                 <div className="text-layer-actions">
                   <button disabled={selectedLayerIndex >= objects.length - 1} onClick={() => moveSelectedLayer(1)}>Bring Forward</button>
@@ -7038,7 +7122,7 @@ function deletePage(pageId) {
               </details>
             </>}
             {selectedObject?.type === "shape" && <>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="shape">
                 <summary>Shape</summary>
               <label className="field-label color-label">Shape color<input type="color" value={selectedObject.color ?? "#d5ad62"} onPointerDown={saveHistory} onChange={(event) => updateSelected({ color: event.target.value })} /></label>
               {(selectedObject.shape === "custom" || primitiveVectorShapes.includes(selectedObject.shape)) && <>
@@ -7051,6 +7135,14 @@ function deletePage(pageId) {
                 <input id="vector-fill-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.fillOpacity == null ? 100 : selectedObject.svgImported ? selectedObject.fillOpacity * 100 : selectedObject.fillOpacity} onPointerDown={saveHistory} onChange={(event) => updateSelected({ fillOpacity: selectedObject.svgImported ? Number(event.target.value) / 100 : Number(event.target.value) })} />
                 <label className="field-label" htmlFor="vector-stroke-opacity">Stroke opacity <span>{selectedObject.strokeOpacity == null ? 100 : Math.round(selectedObject.svgImported ? selectedObject.strokeOpacity * 100 : selectedObject.strokeOpacity)}%</span></label>
                 <input id="vector-stroke-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.strokeOpacity == null ? 100 : selectedObject.svgImported ? selectedObject.strokeOpacity * 100 : selectedObject.strokeOpacity} onPointerDown={saveHistory} onChange={(event) => updateSelected({ strokeOpacity: selectedObject.svgImported ? Number(event.target.value) / 100 : Number(event.target.value) })} />
+                <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.effectStrokeEnabled)} onChange={(event) => { saveHistory(); updateSelected({ effectStrokeEnabled: event.target.checked }); }} />Effects stroke enabled</label>
+                {selectedObject.effectStrokeEnabled && <>
+                  <label className="field-label color-label">Effects stroke color<input type="color" value={selectedObject.effectStrokeColor ?? "#17352c"} onPointerDown={saveHistory} onChange={(event) => updateSelected({ effectStrokeColor: event.target.value })} /></label>
+                  <label className="field-label" htmlFor="effect-stroke-width">Effects stroke width <span>{selectedObject.effectStrokeWidth ?? 2}</span></label>
+                  <input id="effect-stroke-width" className="size-range" type="range" min="0.5" max="12" step="0.5" value={selectedObject.effectStrokeWidth ?? 2} onPointerDown={saveHistory} onChange={(event) => updateSelected({ effectStrokeWidth: Number(event.target.value) })} />
+                  <label className="field-label" htmlFor="effect-stroke-opacity">Effects stroke opacity <span>{selectedObject.effectStrokeOpacity ?? 100}%</span></label>
+                  <input id="effect-stroke-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.effectStrokeOpacity ?? 100} onPointerDown={saveHistory} onChange={(event) => updateSelected({ effectStrokeOpacity: Number(event.target.value) })} />
+                </>}
                 {selectedObject.shape === "custom" && <>
                 <label className="effect-toggle"><input type="checkbox" checked={activeTool === "node"} onChange={(event) => { setActiveTool(event.target.checked ? "node" : "select"); setSelectedNodeIndex(null); }} />Edit vector nodes</label>
                 <div className="editor-menu-actions">
@@ -7075,7 +7167,7 @@ function deletePage(pageId) {
               </details>
             </>}
             {selectedObject?.type === "image" && <>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="image">
                 <summary>Image</summary>
               <button className="replace-image-btn" type="button" onClick={beginImageCrop}>Crop image</button>
               <button className="replace-image-btn" type="button" onClick={() => setEditingImageId(selectedObject.id)}>Edit image / Remove background</button>
@@ -7087,7 +7179,7 @@ function deletePage(pageId) {
               <label className="field-label" htmlFor="image-opacity">Transparency <span>{100 - (selectedObject.opacity ?? 100)}%</span></label>
               <input id="image-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.opacity ?? 100} onPointerDown={saveHistory} onChange={(event) => updateSelected({ opacity: Number(event.target.value) })} />
               </details>
-              <details className="text-section image-filters-section">
+              <details className="text-section image-filters-section" data-docker-section="image">
                 <summary>Image Filters</summary>
                 <div className="image-filter-presets" aria-label="Image filter presets">
                   {Object.entries(IMAGE_FILTER_PRESETS).map(([name, filters]) => <button key={name} type="button" onClick={() => { saveHistory(); updateSelected({ imageFilters: { ...filters } }); }}>{name}</button>)}
@@ -7103,7 +7195,7 @@ function deletePage(pageId) {
                 })}
                 <button type="button" className="replace-image-btn" onClick={() => { saveHistory(); updateSelected({ imageFilters: { ...DEFAULT_IMAGE_FILTERS } }); }}>Reset Filters</button>
               </details>
-              <details className="text-section image-effects-section">
+              <details className="text-section image-effects-section" data-docker-section="effects">
                 <summary>Image Effects</summary>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.imageOutlineEnabled)} onChange={(event) => { saveHistory(); updateSelected({ imageOutlineEnabled: event.target.checked }); }} />Enable outline</label>
                 {selectedObject.imageOutlineEnabled && <>
@@ -7127,7 +7219,7 @@ function deletePage(pageId) {
                   <label className="field-label" htmlFor="image-inner-shadow-opacity">Opacity <span>{selectedObject.imageInnerShadowOpacity ?? 55}%</span></label><input id="image-inner-shadow-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.imageInnerShadowOpacity ?? 55} onPointerDown={saveHistory} onChange={(event) => updateSelected({ imageInnerShadowOpacity: Number(event.target.value) })} />
                 </>}
               </details>
-              <details className="text-section">
+              <details className="text-section" data-docker-section="image">
                 <summary>Position</summary>
                 <label className="field-label" htmlFor="image-position-x">X position (%)</label>
                 <input id="image-position-x" className="number-input" type="number" step="0.1" value={selectedObject.x} onChange={(event) => updateSelected({ x: Number(event.target.value) || 0 })} />
@@ -7136,7 +7228,23 @@ function deletePage(pageId) {
               </details>
               <p className="panel-hint">Drag the image on the canvas to position it.</p>
             </>}
-            {!selectedObject && <p className="panel-empty">Choose a tool to add an element to your poster.</p>}
+            {dockerTab === "contour" && <section className="docker-tool-settings"><h3>Contour</h3><label className="field-label">Distance ({sizeUnit})</label><input className="number-input" aria-label="Contour distance" type="number" min="0.01" value={contourDistanceDisplay} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next) setContourDistance(Math.max(1, Math.min(200, next))); }} /><label className="field-label">Steps</label><input className="number-input" aria-label="Contour steps" type="number" min="1" max="10" value={contourSteps} onChange={(event) => setContourSteps(Math.max(1, Math.min(10, Number(event.target.value) || 1)))} /><label className="field-label">Direction</label><select aria-label="Contour direction" className="font-select" value={contourDirection} onChange={(event) => setContourDirection(event.target.value)}><option value="outward">Outside</option><option value="inward">Inside</option></select><button type="button" onClick={createContours} disabled={!selectedIds.length}>Create Contour</button>{selectedIds.some((id) => Boolean(findContourRoot(objects,id))) && <><button type="button" onClick={releaseContour}>Release</button><button type="button" onClick={expandContour}>Expand</button><button type="button" onClick={breakApartContour}>Break Apart</button></>}</section>}
+            {dockerTab === "blend" && <section className="docker-tool-settings"><h3>Blend</h3>
+              <label className="field-label">Steps<input className="number-input" aria-label="Docker Blend steps" type="number" min="1" max="64" value={blendSteps} onChange={(event) => setBlendSteps(Math.max(1, Math.min(64, Number(event.target.value) || 1)))} /></label>
+              <label className="field-label">Spacing<select aria-label="Docker Blend spacing mode" className="font-select" value={blendSpacingMode} onChange={(event) => setBlendSpacingMode(event.target.value)}><option value="steps">Steps</option><option value="equal-gap">Equal visual gap</option><option value="distance">Path distance</option></select></label>
+              {blendSpacingMode === "distance" && <label className="field-label">Distance<input aria-label="Docker Blend distance" className="number-input" type="number" min="0.1" value={blendDistance} onChange={(event) => setBlendDistance(Math.max(.1, Number(event.target.value) || .1))} /></label>}
+              <label className="field-label">Rotation<input className="number-input" aria-label="Docker Blend rotation" type="number" step="0.1" value={blendRotation} onChange={(event) => setBlendRotation(Number(event.target.value) || 0)} /></label>
+              <label className="field-label">Orientation<select aria-label="Docker Blend orientation" className="font-select" value={blendOrientation} onChange={(event) => setBlendOrientation(event.target.value)}><option value="fixed">Fixed</option><option value="along-path">Along Path</option></select></label>
+              <label className="field-label">Object acceleration<input className="number-input" aria-label="Docker Blend object acceleration" type="number" min="-100" max="100" value={blendObjectAcceleration} onChange={(event) => setBlendObjectAcceleration(Math.max(-100, Math.min(100, Number(event.target.value) || 0)))} /></label>
+              <label className="field-label">Color acceleration<input className="number-input" aria-label="Docker Blend color acceleration" type="number" min="-100" max="100" value={blendColorAcceleration} onChange={(event) => setBlendColorAcceleration(Math.max(-100, Math.min(100, Number(event.target.value) || 0)))} /></label>
+              <label className="field-label">Color progression<select className="font-select" aria-label="Docker Blend color progression" value={blendColorProgression} onChange={(event) => setBlendColorProgression(event.target.value)}><option value="direct">Direct</option><option value="clockwise">Clockwise</option><option value="counterclockwise">Counterclockwise</option></select></label>
+              <label className="field-label">Node mapping<input className="number-input" aria-label="Docker Blend node mapping" type="number" min="-128" max="128" value={blendNodeOffset} onChange={(event) => setBlendNodeOffset(Number(event.target.value) || 0)} /></label>
+              <button type="button" disabled={selectedIds.length !== 2} onClick={() => createBlend()}>Create Blend</button>{selectedBlendRoot && <button type="button" onClick={breakApartBlend}>Break Apart Blend</button>}
+            </section>}
+            {dockerTab === "image" && selectedObject?.type !== "image" && <section className="docker-tool-settings"><h3>Image</h3><p className="panel-hint">Select an image object to edit its dimensions, filters, and effects.</p></section>}
+            {dockerTab === "envelope" && <section className="docker-tool-settings"><h3>Envelope</h3>{selectedObject?.shape === "custom" ? <><p className="panel-hint">Drag the four corner handles on the selected vector to reshape it.</p><button type="button" onClick={activateEnvelopeTool}>Edit Envelope</button></> : <p className="panel-hint">Convert a shape to curves, then select it to edit its envelope.</p>}</section>}
+            {!selectedObject && dockerTab === "properties" && <p className="panel-empty">Choose a tool to add an element to your poster.</p>}
+          </aside>
           </aside>
           <aside className="desktop-color-rail" aria-label="Desktop color palette">{renderColorPalette()}</aside>
         </div>

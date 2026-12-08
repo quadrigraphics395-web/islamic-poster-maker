@@ -92,3 +92,44 @@ test("SVG export includes contour objects that carry svgPathData instead of path
   assert.match(svg, /<path data-object-id="contour-1"/);
   assert.match(svg, /M 10 10 L 90 10 L 90 90 L 10 90 Z/);
 });
+
+test("SVG export keeps native and effect strokes independent", () => {
+  const svg = exportCustomVectorsSvg([{
+    id: "dual-stroke",
+    type: "shape",
+    shape: "custom",
+    strokeEnabled: true,
+    strokeColor: "#ff0000",
+    strokeWidth: 3,
+    strokeOpacity: 40,
+    strokeLineJoin: "sharp",
+    effectStrokeEnabled: true,
+    effectStrokeColor: "#0000ff",
+    effectStrokeWidth: 5,
+    effectStrokeOpacity: 75,
+    paths: [{ closed: true, nodes: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: 100 }] }],
+  }]);
+
+  assert.match(svg, /data-object-id="dual-stroke"[^>]+stroke="#ff0000" stroke-opacity="0\.4" stroke-width="3"/);
+  assert.match(svg, /data-object-id="dual-stroke-effect-stroke"[^>]+fill="none" stroke="#0000ff" stroke-opacity="0\.75" stroke-width="5"/);
+  assert.equal((svg.match(/data-object-id="dual-stroke(?:-effect-stroke)?"/g) ?? []).length, 2);
+  assert.match(svg, /data-object-id="dual-stroke-effect-stroke"[^>]+stroke-linejoin="miter"/);
+  assert.ok(svg.indexOf('data-object-id="dual-stroke-effect-stroke"') < svg.indexOf('data-object-id="dual-stroke"'));
+});
+
+test("SVG export preserves normalized opacity from imported SVG vectors", () => {
+  const svg = exportCustomVectorsSvg([{
+    id: "imported-vector",
+    type: "shape",
+    shape: "custom",
+    svgImported: true,
+    fillOpacity: 1,
+    strokeOpacity: 1,
+    strokeEnabled: true,
+    strokeColor: "#ff0000",
+    svgPathData: "M0 0 L100 0 L50 100 Z",
+  }]);
+
+  assert.match(svg, /fill-opacity="1"/);
+  assert.match(svg, /stroke="#ff0000" stroke-opacity="1"/);
+});
