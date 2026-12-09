@@ -7,7 +7,13 @@ const escapeXml = (value) => String(value ?? "").replace(/[&<>"']/g, (character)
 export function exportCustomVectorsSvg(objects, { width = 100, height = 100 } = {}) {
   const vectors = objects.filter((object) => object?.type === "shape" && object.shape === "custom" && (object.paths?.length || object.svgPathData));
   const content = vectors.map((object) => {
-    const transform = `translate(${object.x ?? 50} ${object.y ?? 50}) rotate(${object.rotation ?? 0}) scale(${(object.width ?? 38) / 100} ${(object.height ?? 38) / 100}) translate(-50 -50)`;
+    const pivotX = Number(object.pivotX ?? 50);
+    const pivotY = Number(object.pivotY ?? 50);
+    const pivotOffsetX = pivotX - 50;
+    const pivotOffsetY = pivotY - 50;
+    const skewX = Number(object.skewX ?? 0);
+    const skewY = Number(object.skewY ?? 0);
+    const transform = `translate(${object.x ?? 50} ${object.y ?? 50}) translate(${pivotOffsetX} ${pivotOffsetY}) rotate(${object.rotation ?? 0}) skewX(${skewX}) skewY(${skewY}) translate(${-pivotOffsetX} ${-pivotOffsetY}) scale(${(object.width ?? 38) / 100} ${(object.height ?? 38) / 100}) translate(-50 -50)`;
     const data = object.svgPathData ? escapeXml(object.svgPathData) : pathToSvg(object.paths);
     const fillOpacityScale = object.svgImported ? 1 : 100;
     const fillOpacity = Math.max(0, Math.min(100, Number(object.fillOpacity ?? 100) / fillOpacityScale));

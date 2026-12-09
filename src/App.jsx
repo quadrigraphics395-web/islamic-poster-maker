@@ -155,6 +155,10 @@ const textEffectDefaults = {
   glowOpacity: 75,
   opacity: 100,
   rotation: 0,
+  pivotX: 50,
+  pivotY: 50,
+  skewX: 0,
+  skewY: 0,
 };
 
 function createTextDesign(label, sample, colors, strokeColor, options = {}) {
@@ -981,7 +985,9 @@ useEffect(() => {
     setDesktopPropertiesCollapsed(false);
   }, [activeTool]);
   const [rotationMode, setRotationMode] = useState(false);
-  useEffect(() => { setRotationMode(false); }, [selectedId, selectedIds]);
+  const [rotationAngle, setRotationAngle] = useState(null);
+  const clickCountRef = useRef(0);
+  useEffect(() => { setRotationMode(false); clickCountRef.current = 0; }, [selectedId, selectedIds]);
   const [editingImageId, setEditingImageId] = useState(null);
   const [templateName, setTemplateName] = useState("Create New Poster");
   const [history, setHistory] = useState([]);
@@ -3054,7 +3060,11 @@ function deletePage(pageId) {
       width: Math.max(root.width, 0.2),
       height: Math.max(root.height, 0.2),
       baseBounds: { x: root.x, y: root.y, width: Math.max(root.width, 0.2), height: Math.max(root.height, 0.2) },
-      rotation: 0,
+  rotation: 0,
+  pivotX: 50,
+  pivotY: 50,
+  skewX: 0,
+  skewY: 0,
       flipHorizontal: false,
       flipVertical: false,
       children: cleanedIntermediates,
@@ -3244,7 +3254,11 @@ function deletePage(pageId) {
           width: Math.max(maxX - minX, 0.2),
           height: Math.max(maxY - minY, 0.2),
         },
-        rotation: 0,
+  rotation: 0,
+  pivotX: 50,
+  pivotY: 50,
+  skewX: 0,
+  skewY: 0,
         flipHorizontal: false,
         flipVertical: false,
         children: chosen,
@@ -3757,7 +3771,11 @@ function deletePage(pageId) {
           x: ((minX + maxX) / 2) / dimensions.width * 100,
           y: ((minY + maxY) / 2) / dimensions.height * 100,
           width: (combined.width / dimensions.width) * 100,
-          rotation: 0,
+  rotation: 0,
+  pivotX: 50,
+  pivotY: 50,
+  skewX: 0,
+  skewY: 0,
           flipHorizontal: false,
           flipVertical: false,
           opacity: 100,
@@ -4372,6 +4390,7 @@ function deletePage(pageId) {
       });
       return;
     }
+    if (drag?.type === "rotate" || drag?.type === "pivot" || drag?.type === "skew") return;
     dragObject(event);
   }
 
@@ -4789,6 +4808,121 @@ function deletePage(pageId) {
     const selectionId = liveRoot ? liveRoot.id : target.id;
     if (!ids.includes(selectionId) || selectedId !== selectionId) selectObject(selectionId);
   }
+
+  function beginRotation(event, object) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!object || object.locked) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const pivotElement = event.currentTarget.parentElement?.querySelector(".pivot-handle");
+    const pivotBounds = pivotElement?.getBoundingClientRect();
+    if (!pivotBounds) return;
+    const centerX = pivotBounds.left + pivotBounds.width / 2;
+    const centerY = pivotBounds.top + pivotBounds.height / 2;
+    const startAngle = Math.atan2(event.clientY - centerY, event.clientX - centerX) * 180 / Math.PI;
+    const startRotation = object.rotation ?? 0;
+    saveHistory();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragRef.current = { type: "rotate", pointerId: event.pointerId, objectId: object.id, startAngle, startRotation, centerX, centerY };
+    const onPointerMove = (e) => {
+      const drag = dragRef.current;
+      if (!drag || drag.type !== "rotate") return;
+      const currentAngle = Math.atan2(e.clientY - drag.centerY, e.clientX - drag.centerX) * 180 / Math.PI;
+      let delta = currentAngle - drag.startAngle;
+      if (delta > 180) delta -= 360;
+      if (delta < -180) delta += 360;
+      const newRotation = drag.startRotation + delta;
+      setRotationAngle(Math.round(newRotation));
+      setObjects((current) => current.map((o) => o.id === drag.objectId ? { ...o, rotation: newRotation } : o));
+    };
+    const onPointerUp = (e) => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      setRotationAngle(null);
+      dragRef.current = null;
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+  }
+
+
+  function beginPivotDrag(event, object) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!object || object.locked) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const objectElement = event.currentTarget.parentElement;
+    if (!objectElement) return;
+    const untransformedWidth = objectElement.offsetWidth;
+    const untransformedHeight = objectElement.offsetHeight;
+    saveHistory();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragRef.current = { type: "pivot", pointerId: event.pointerId, objectId: object.id, startX: event.clientX, startY: event.clientY, startPivotX: object.pivotX ?? 50, startPivotY: object.pivotY ?? 50, width: untransformedWidth, height: untransformedHeight, rotation: object.rotation ?? 0 };
+    const onPointerMove = (e) => {
+      const drag = dragRef.current;
+      if (!drag || drag.type !== "pivot") return;
+      const radians = -drag.rotation * Math.PI / 180;
+      const dx = e.clientX - drag.startX;
+      const dy = e.clientY - drag.startY;
+      const localX = dx * Math.cos(radians) - dy * Math.sin(radians);
+      const localY = dx * Math.sin(radians) + dy * Math.cos(radians);
+      const pivotX = drag.startPivotX + localX / (drag.width * canvasZoom) * 100;
+      const pivotY = drag.startPivotY + localY / (drag.height * canvasZoom) * 100;
+      setObjects((current) => current.map((o) => o.id === drag.objectId ? { ...o, pivotX, pivotY } : o));
+    };
+    const onPointerUp = (e) => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      dragRef.current = null;
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+  }
+
+
+  function beginSkew(event, object, axis) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!object || object.locked) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const objectBounds = event.currentTarget.parentElement?.getBoundingClientRect();
+    if (!objectBounds) return;
+    const startSkew = axis === "horizontal" ? (object.skewX ?? 0) : (object.skewY ?? 0);
+    saveHistory();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragRef.current = { type: "skew", pointerId: event.pointerId, objectId: object.id, axis, startSkew, objectBounds, startX: event.clientX, startY: event.clientY };
+    const onPointerMove = (e) => {
+      const drag = dragRef.current;
+      if (!drag || drag.type !== "skew") return;
+      const bounds = drag.objectBounds;
+      const deltaX = e.clientX - drag.startX;
+      const deltaY = e.clientY - drag.startY;
+      const skewDelta = axis === "horizontal" ? (deltaX / bounds.width) * 45 : (deltaY / bounds.height) * 45;
+      let newSkew = drag.startSkew + skewDelta;
+      newSkew = Math.max(-45, Math.min(45, newSkew));
+      setObjects((current) => current.map((o) => {
+        if (o.id !== drag.objectId) return o;
+        return axis === "horizontal" ? { ...o, skewX: newSkew } : { ...o, skewY: newSkew };
+      }));
+    };
+    const onPointerUp = (e) => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      dragRef.current = null;
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+  }
+
 
   function resizeObject(event, object, corner) {
     event.preventDefault();
@@ -5869,7 +6003,14 @@ function deletePage(pageId) {
             const height = width / aspectRatio;
             context.save();
             context.translate(x, y);
-            context.rotate(((object.rotation ?? 0) * Math.PI) / 180);
+          const _pX = (object.pivotX ?? 50) / 100;
+          const _pY = (object.pivotY ?? 50) / 100;
+          const _eW = ((object.width ?? 38) / 100) * pageOutputWidth;
+          const _eH = ((object.height ?? 38) / 100) * pageOutputHeight;
+          context.translate(_eW * (_pX - 0.5), _eH * (_pY - 0.5));
+          context.rotate(((object.rotation ?? 0) * Math.PI) / 180);
+          context.transform(1, Math.tan(((object.skewY ?? 0) * Math.PI) / 180), Math.tan(((object.skewX ?? 0) * Math.PI) / 180), 1, 0, 0);
+          context.translate(-_eW * (_pX - 0.5), -_eH * (_pY - 0.5));
             context.scale(object.flipHorizontal ? -1 : 1, object.flipVertical ? -1 : 1);
             context.filter = imageFiltersToCss(object.imageFilters);
             if (crop) context.drawImage(loaded.image, crop.x, crop.y, crop.width, crop.height, -width / 2, -height / 2, width, height);
@@ -5886,7 +6027,14 @@ function deletePage(pageId) {
           context.save();
           context.globalCompositeOperation = "destination-in";
           context.translate(x, y);
+          const _pX = (object.pivotX ?? 50) / 100;
+          const _pY = (object.pivotY ?? 50) / 100;
+          const _eW = ((object.width ?? 38) / 100) * pageOutputWidth;
+          const _eH = ((object.height ?? 38) / 100) * pageOutputHeight;
+          context.translate(_eW * (_pX - 0.5), _eH * (_pY - 0.5));
           context.rotate(((object.rotation ?? 0) * Math.PI) / 180);
+          context.transform(1, Math.tan(((object.skewY ?? 0) * Math.PI) / 180), Math.tan(((object.skewX ?? 0) * Math.PI) / 180), 1, 0, 0);
+          context.translate(-_eW * (_pX - 0.5), -_eH * (_pY - 0.5));
           context.scale(object.flipHorizontal ? -1 : 1, object.flipVertical ? -1 : 1);
           context.translate(-width / 2, -height / 2);
           context.scale(width / 100, height / 100);
@@ -5909,7 +6057,14 @@ function deletePage(pageId) {
           context.save();
           context.globalCompositeOperation = "destination-in";
           context.translate(x, y);
+          const _pX = (object.pivotX ?? 50) / 100;
+          const _pY = (object.pivotY ?? 50) / 100;
+          const _eW = ((object.width ?? 38) / 100) * pageOutputWidth;
+          const _eH = ((object.height ?? 38) / 100) * pageOutputHeight;
+          context.translate(_eW * (_pX - 0.5), _eH * (_pY - 0.5));
           context.rotate(((object.rotation ?? 0) * Math.PI) / 180);
+          context.transform(1, Math.tan(((object.skewY ?? 0) * Math.PI) / 180), Math.tan(((object.skewX ?? 0) * Math.PI) / 180), 1, 0, 0);
+          context.translate(-_eW * (_pX - 0.5), -_eH * (_pY - 0.5));
           context.scale(object.flipHorizontal ? -1 : 1, object.flipVertical ? -1 : 1);
           masks.forEach((mask) => {
             const normalized = normalizeTransparencyMask(mask);
@@ -6086,10 +6241,12 @@ function deletePage(pageId) {
           height: vectorShape || object.type === "group" ? `${object.height}%` : undefined,
           aspectRatio: imageAspectRatio,
           transform: `translate(-50%, -50%) rotate(${object.rotation ?? 0}deg)`,
+          transformOrigin: `${object.pivotX ?? 50}% ${object.pivotY ?? 50}%`,
         }}
         onPointerDown={interactive && object.type !== "group" ? (event) => moveObject(event, object) : undefined}
         onClick={interactive && object.type !== "group" && ["select", "multi", "node", "envelope"].includes(activeTool) ? (event) => {
           event.stopPropagation();
+          if (event.target.closest(".rotation-handle, .pivot-handle, .skew-handle, .resize-handle")) return;
           const rawTargetId = object.groupId && !groupEditMode ? object.groupId : object.id;
           const contourRoot = findContourRoot(objects, rawTargetId);
           const blendRoot = findBlendRoot(objects, rawTargetId);
@@ -6104,10 +6261,11 @@ function deletePage(pageId) {
           const targetId = liveRoot ? liveRoot.id : rawTargetId;
           if (event.shiftKey || event.ctrlKey || event.metaKey || activeTool === "multi") selectObject(targetId, true);
           else if (selectedId !== targetId || selectedIds.length !== 1) {
-            if (!movedDuringDragRef.current) selectObject(targetId);
+            if (!movedDuringDragRef.current) { selectObject(targetId); clickCountRef.current = 0; }
           } else {
             // Toggle rotation mode on second click of same object
-            setRotationMode((prev) => !prev);
+            clickCountRef.current += 1;
+            if (clickCountRef.current >= 2) { setRotationMode((prev) => !prev); clickCountRef.current = 0; }
           }
         } : undefined}
       >
@@ -6154,7 +6312,7 @@ function deletePage(pageId) {
             <img className="canvas-image canvas-image--cropped" src={object.src} alt="Cropped poster element" style={{ left: `${-imageCrop.x / imageCrop.width * 100}%`, top: `${-imageCrop.y / imageCrop.height * 100}%`, width: `${100 / imageCrop.width}%`, height: `${100 / imageCrop.height}%`, filter: imageFiltersToCss(object.imageFilters) }} />
           </div> : <img className="canvas-image" src={object.src} alt="Uploaded poster element" style={{ filter: imageFiltersToCss(object.imageFilters) }} />)}
         </div>
-        {selected && !object.locked && resizeCorners.map((corner) => (
+        {selected && !object.locked && !rotationMode && resizeCorners.map((corner) => (
           <button
             key={corner.id}
             type="button"
@@ -6165,6 +6323,13 @@ function deletePage(pageId) {
             onPointerDown={(event) => resizeObject(event, object, corner)}
           ><span className="resize-handle-visual" aria-hidden="true" /></button>
         ))}
+        {interactive && selected && rotationMode && (<>
+        {interactive && selected && rotationMode && (<div className="rotation-angle-display">{Math.round(rotationAngle ?? 0)}&deg;</div>)}
+          {["top-left", "top-right", "bottom-left", "bottom-right"].map((corner) => <button key={corner} type="button" className={`rotation-handle rotation-handle--${corner}`} style={{ "--inverse-canvas-zoom": 1 / canvasZoom }} aria-label={`Rotate selected object from ${corner}`} onPointerDown={(event) => beginRotation(event, object)}><svg className="rotation-handle-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 8.5A8 8 0 1 0 20 13" /><path d="M15.5 8.5h4v-4" /></svg></button>)}
+        </>)}
+        {interactive && selected && rotationMode && (<button type="button" className="pivot-handle" style={{ left: `${object.pivotX ?? 50}%`, top: `${object.pivotY ?? 50}%`, "--inverse-canvas-zoom": 1 / canvasZoom }} aria-label="Move rotation pivot" onPointerDown={(event) => beginPivotDrag(event, object)}><span className="pivot-handle-visual" aria-hidden="true" /></button>)}
+        {interactive && selected && rotationMode && (<button type="button" className="skew-handle skew-handle--horizontal" style={{ "--inverse-canvas-zoom": 1 / canvasZoom }} aria-label="Skew horizontally" onPointerDown={(event) => beginSkew(event, object, "horizontal")}><span className="rotation-handle-visual" aria-hidden="true" /></button>)}
+        {interactive && selected && rotationMode && (<button type="button" className="skew-handle skew-handle--vertical" style={{ "--inverse-canvas-zoom": 1 / canvasZoom }} aria-label="Skew vertically" onPointerDown={(event) => beginSkew(event, object, "vertical")}><span className="rotation-handle-visual" aria-hidden="true" /></button>)}
         {interactive && object.type === "group" && groupSelection && <div className="group-selection-outline" data-group-id={object.id} onPointerDown={(event) => moveObject(event, object)}>
           {resizeCorners.map((corner) => <button key={corner.id} type="button" className={`resize-handle resize-handle--${corner.id}`} style={{ "--inverse-canvas-zoom": 1 / canvasZoom, "--resize-handle-size": `${resizeHandleSize}px` }} data-resize-corner={corner.id} aria-label={`Resize group from ${corner.label}`} onPointerDown={(event) => resizeGroup(event, object, corner)}><span className="resize-handle-visual" aria-hidden="true" /></button>)}
         </div>}
@@ -6830,7 +6995,7 @@ function deletePage(pageId) {
             <button type="button" className="mobile-properties-close" aria-label="Close properties" onClick={closeMobileProperties}>×</button>
             <h2>{selectedObject ? `${selectedObject.type === "text" ? "Text" : selectedObject.type === "image" ? "Image" : selectedObject.type === "group" ? "Group" : "Shape"} Properties` : "Properties & Layers"}</h2>
             <p className="panel-hint">{selectedIds.length > 1 ? `${selectedIds.length} objects selected.` : "Select an element on your canvas to edit it."}</p>
-            {selectedObject && dockerTab === "properties" && <details className="text-section" data-docker-section="properties" open><summary>Position &amp; Size</summary><label className="field-label">X ({sizeUnit})<input aria-label="Docker object X position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.x ?? 0) / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ x: (px / dimensions.width) * 100 }); }} /></label><label className="field-label">Y ({sizeUnit})<input aria-label="Docker object Y position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.y ?? 0) / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ y: (px / dimensions.height) * 100 }); }} /></label>{selectedObject.width != null && <label className="field-label">Width<input aria-label="Docker object width" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.width / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ width: Math.max(0.1, (px / dimensions.width) * 100) }); }} /></label>}{selectedObject.height != null && <label className="field-label">Height<input aria-label="Docker object height" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.height / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ height: Math.max(0.1, (px / dimensions.height) * 100) }); }} /></label>}<label className="field-label">Rotation<input aria-label="Docker object rotation" className="number-input" type="number" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /></label></details>}
+            {selectedObject && dockerTab === "properties" && <details className="text-section" data-docker-section="properties" open><summary>Position &amp; Size</summary><label className="field-label">X ({sizeUnit})<input aria-label="Docker object X position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.x ?? 0) / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ x: (px / dimensions.width) * 100 }); }} /></label><label className="field-label">Y ({sizeUnit})<input aria-label="Docker object Y position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.y ?? 0) / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ y: (px / dimensions.height) * 100 }); }} /></label>{selectedObject.width != null && <label className="field-label">Width<input aria-label="Docker object width" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.width / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ width: Math.max(0.1, (px / dimensions.width) * 100) }); }} /></label>}{selectedObject.height != null && <label className="field-label">Height<input aria-label="Docker object height" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.height / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ height: Math.max(0.1, (px / dimensions.height) * 100) }); }} /></label>}<label className="field-label">Rotation<input aria-label="Docker object rotation" className="number-input" type="number" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /></label></details>}<button type="button" aria-label="Reset rotation pivot to center" onClick={() => updateSelected({ pivotX: 50, pivotY: 50 })}>Reset rotation pivot to center</button>
             {objects.length > 0 && <details className="text-section" data-docker-section="layers">
               <summary>Arrange & Layers</summary>
               <label className="field-label" htmlFor="canvas-layers">Canvas layers</label>
