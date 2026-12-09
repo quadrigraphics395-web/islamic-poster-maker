@@ -160,3 +160,26 @@ For each test, report:
 - Docker tabs: Properties, Text, Contour, Envelope, Blend, Effects, Fill, Outline, Image, Layers.
 CHECKLIST
 Write-Host "Checklist created"
+
+## Rotation Mode Verification
+
+### Implemented
+- Select an object and click it again to enter Rotation Mode.
+- Four curved corner arrows rotate the selected object around the Center of Rotation.
+- Drag the crosshair to move the pivot inside or outside the object. The pivot remains the rotation center.
+- Existing documents without pivot values use the center by default.
+- No rotation shortcut was added; second-click activation is retained.
+
+### Manually verified by the user
+- Object rotation works.
+- The custom pivot can be moved.
+- The object rotates around the moved pivot.
+
+### Browser test status
+- `tests/browser/rotation.spec.js`: latest desktop run had 6 passes and 1 failure in the known multi-selection test. The runner was interrupted during shutdown after all results printed.
+- The previous full run had 7 mobile-emulation failures/timeouts. Mobile rotation tests are not reported as passing.
+
+### Not separately verified
+- Zoom/pan and negative workspace coordinates.
+- Pivot and rotation Undo/Redo, QPM Save/Open, and Copy/Paste.
+- Custom-pivot export behavior across PNG, JPG, PDF, and SVG.
