@@ -1,4 +1,5 @@
-import { useState, useRef, useEffect, useMemo } from "react";
+﻿import { useState, useRef, useEffect, useMemo } from "react";
+import { createPortal } from "react-dom";
 import "./App.css";
 import BackgroundRemover from "./components/BackgroundRemover.jsx";
 import ExportSettings from "./components/ExportSettings.jsx";
@@ -28,7 +29,8 @@ import { createSinglePageJpegPdf } from "./utils/pdfExport.js";
 import { restoreObjectSnapshot, serializeObjectSnapshot } from "./utils/objectHistory.js";
 import { DEFAULT_IMAGE_FILTERS, IMAGE_FILTER_PRESETS, imageFiltersToCss, normalizeImageFilters } from "./utils/imageFilters.js";
 import { clampCanvasPan, clampCanvasPanWithMargins, clampCanvasZoom, fitBoundsInViewport, fitWorkspacePageToViewport, fitWorkspaceZoom, mobilePropertiesWidth, workspaceDimensions, WORKSPACE_EXTENT, zoomOffsetAtPoint } from "./utils/canvasViewport.js";
-import { QADRI_COLOR_PALETTE } from "./utils/colorPalette.js";
+import { QADRI_COLOR_PALETTE, BASE_COLORS, generateShades } from "./utils/colorPalette.js";
+import { ensureColorDataMetadata } from "./utils/colorDataModel.js";
 import { importSvgDocument } from "./utils/svgImport.js";
 import { isEditableKeyboardTarget } from "./utils/editorKeyboard.js";
 import { clampGuidelinePosition, createWorkspaceRulerTicks, normalizeGuidelines } from "./utils/workspaceRuler.js";
@@ -885,6 +887,11 @@ const personalFontInputRef = useRef(null);
   const [vectorStrokeWidth, setVectorStrokeWidth] = useState(2);
   const [vectorOpacity, setVectorOpacity] = useState(100);
   const [paletteTarget, setPaletteTarget] = useState("fill");
+  const [shadeFlyoutColor, setShadeFlyoutColor] = useState(null);
+  const [shadeAnchorEl, setShadeAnchorEl] = useState(null);
+  const [shadeFlyoutStyle, setShadeFlyoutStyle] = useState({});
+  const holdTimerRef = useRef(null);
+  const longPressTriggeredRef = useRef(false);
   const [fillEnabled, setFillEnabled] = useState(false);
   const [strokeEnabled, setStrokeEnabled] = useState(true);
   const [selectionMarquee, setSelectionMarquee] = useState(null);
@@ -2047,6 +2054,48 @@ function deletePage(pageId) {
     setObjects(next);
   }
 
+  // Flyout dimensions constant - must match CSS .shade-flyout min-width
+  const FLYOUT_WIDTH = 216;
+  const FLYOUT_GAP = 8;
+
+  useEffect(() => {
+    if (!shadeFlyoutColor) return;
+    const closeFlyout = () => {
+      longPressTriggeredRef.current = false;
+      setShadeFlyoutColor(null);
+      setShadeAnchorEl(null);
+    };
+    const onKey = (e) => { if (e.key === "Escape") closeFlyout(); };
+    const onPointer = (e) => {
+      const target = e.target;
+      if (target && target.closest && target.closest(".shade-flyout")) return;
+      closeFlyout();
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onPointer, true);
+    return () => { window.removeEventListener("keydown", onKey); window.removeEventListener("pointerdown", onPointer, true); };
+  }, [shadeFlyoutColor]);
+
+  useEffect(() => {
+    if (!shadeFlyoutColor || !shadeAnchorEl) return;
+    const update = () => {
+      const rect = shadeAnchorEl.getBoundingClientRect();
+      if (!rect) return;
+      const railRect = shadeAnchorEl.closest(".desktop-color-rail")?.getBoundingClientRect();
+      let left = (railRect?.left ?? rect.left) - FLYOUT_WIDTH - FLYOUT_GAP;
+      if (left < 8) left = rect.right + FLYOUT_GAP;
+      let top = rect.top;
+      const estimatedHeight = 180;
+      if (top + estimatedHeight > window.innerHeight - 8) top = window.innerHeight - estimatedHeight - 8;
+      if (top < 8) top = 8;
+      const newStyle = { position: "fixed", left: `${left}px`, top: `${top}px`, zIndex: 9999 };
+      setShadeFlyoutStyle(newStyle);
+    };
+    update();
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, [shadeFlyoutColor, shadeAnchorEl]);
+
   function renderColorPalette(compact = false) {
     const currentColor = paletteTarget === "outline"
       ? selectedObject?.strokeColor ?? selectedObject?.imageOutlineColor ?? vectorStroke
@@ -2057,6 +2106,40 @@ function deletePage(pageId) {
     const canApply = selectedIds.length === 0 || selectedObjects.some((object) => paletteTarget === "fill"
       ? object.type === "shape" || object.type === "text"
       : object.type === "shape" || object.type === "text" || object.type === "image");
+
+    const calculateFlyoutStyle = (anchorEl) => {
+      const rect = anchorEl.getBoundingClientRect();
+      const railRect = anchorEl.closest(".desktop-color-rail")?.getBoundingClientRect();
+      let left = (railRect?.left ?? rect.left) - FLYOUT_WIDTH - FLYOUT_GAP;
+      if (left < 8) left = rect.right + FLYOUT_GAP;
+      let top = rect.top;
+      const estimatedHeight = 180;
+      if (top + estimatedHeight > window.innerHeight - 8) top = window.innerHeight - estimatedHeight - 8;
+      if (top < 8) top = 8;
+      return { position: "fixed", left: `${left}px`, top: `${top}px`, zIndex: 9999 };
+    };
+
+    const startHold = (event, hex) => {
+      if (event.button !== 0) return;
+      const anchor = event.currentTarget;
+      longPressTriggeredRef.current = false;
+      if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = window.setTimeout(() => {
+        const initialStyle = calculateFlyoutStyle(anchor);
+        longPressTriggeredRef.current = true;
+        setShadeFlyoutColor(hex);
+        setShadeAnchorEl(anchor);
+        setShadeFlyoutStyle(initialStyle);
+      }, 450);
+    };
+
+    const cancelHold = () => {
+      if (holdTimerRef.current) {
+        window.clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+    };
+
     return <section className={`qadri-color-palette${compact ? " is-compact" : ""}`} aria-label="Color palette" onClick={compact ? (event) => event.stopPropagation() : undefined}>
       <div className="palette-target-switch" role="group" aria-label="Color target">
         <button type="button" className={paletteTarget === "fill" ? "is-active" : ""} aria-pressed={paletteTarget === "fill"} onClick={() => setPaletteTarget("fill")}>Fill</button>
@@ -2070,21 +2153,54 @@ function deletePage(pageId) {
       </div>
       <div className="palette-swatches" role="group" aria-label="Named colors">
         <button type="button" className={`palette-swatch palette-swatch-none${noPaint ? " is-active" : ""}`} aria-label={paletteTarget === "fill" ? "No fill" : "No outline"} title={paletteTarget === "fill" ? "No fill" : "No outline"} disabled={!canApply} onClick={() => applyPaletteColor("none")} onContextMenu={(event) => { event.preventDefault(); applyPaletteColor("none", "outline"); }}><span>∕</span></button>
-        {QADRI_COLOR_PALETTE.map((color) => <button
+        {BASE_COLORS.map((color) => <button
           key={color.hex}
           type="button"
           className={`palette-swatch${!noPaint && currentColor?.toLowerCase() === color.hex ? " is-active" : ""}`}
           style={{ "--swatch-color": color.hex }}
           aria-label={`${paletteTarget === "fill" ? "Fill" : "Outline"} ${color.name}`}
-          title={`${color.name} · ${color.hex} (right-click for outline)`}
+          title={`${color.name} · ${color.hex} (press and hold for shades)`}
           disabled={!canApply}
-          onClick={() => applyPaletteColor(color.hex)}
+          onClick={() => {
+            if (longPressTriggeredRef.current) {
+              longPressTriggeredRef.current = false;
+              return;
+            }
+            applyPaletteColor(color.hex);
+          }}
           onContextMenu={(event) => { event.preventDefault(); applyPaletteColor(color.hex, "outline"); }}
+          onPointerDown={(event) => startHold(event, color.hex)}
+          onPointerUp={cancelHold}
+          onPointerLeave={cancelHold}
+          onPointerCancel={cancelHold}
         />)}
       </div>
       <small>{selectedIds.length ? `${selectedIds.length} selected · click applies ${paletteTarget}` : `Click to set drawing ${paletteTarget}`}</small>
     </section>;
   }
+
+  // Render flyout once at app level (not per palette)
+  const canApply = selectedIds.length === 0 || selectedObjects.some((object) => paletteTarget === "fill"
+    ? object.type === "shape" || object.type === "text"
+    : object.type === "shape" || object.type === "text" || object.type === "image");
+  const flyoutPortal = shadeFlyoutColor ? createPortal(
+    <div className="shade-flyout" role="menu" aria-label="Shade variants" style={shadeFlyoutStyle}>
+      {generateShades(shadeFlyoutColor, 30).map((shade, index) => (
+        <button
+          key={index}
+          type="button"
+          className="shade-swatch"
+          style={{ "--swatch-color": shade.hex }}
+          aria-label={`Apply shade ${shade.hex}`}
+          title={shade.hex}
+          disabled={!canApply}
+          onClick={() => { longPressTriggeredRef.current = false; applyPaletteColor(shade.hex); setShadeFlyoutColor(null); setShadeAnchorEl(null); }}
+          onContextMenu={(event) => { event.preventDefault(); longPressTriggeredRef.current = false; applyPaletteColor(shade.hex, "outline"); setShadeFlyoutColor(null); setShadeAnchorEl(null); }}
+        />
+      ))}
+    </div>,
+    document.body
+  ) : null;
 
   function beginImageCrop() {
     if (selectedObject?.type === "image") setCropImageId(selectedObject.id);
@@ -6660,29 +6776,29 @@ function deletePage(pageId) {
 
         <div className="editor-command-bar" aria-label="Main toolbar">
           <div className="editor-command-actions" role="group" aria-label="Project and view commands">
-            <button type="button" title="New project" onClick={createNewProject}><ToolIcon name="new" /><span className="command-label">New</span></button>
-            <button type="button" title="Open project file" onClick={openProjectFile}><ToolIcon name="open" /><span className="command-label">Open</span></button>
-            <button type="button" title="Save project file" onClick={saveProjectFile}><ToolIcon name="save" /><span className="command-label">Save</span></button>
-            <button type="button" title="Save project as a new QPM file" onClick={saveProjectAs}><ToolIcon name="save" /><span className="command-label">Save As</span></button>
+            <span className="editor-command-item"><button id="command-new-action" type="button" title="New project" aria-label="New" onClick={createNewProject}><ToolIcon name="new" /></button><label className="command-label" htmlFor="command-new-action">New</label></span>
+            <span className="editor-command-item"><button id="command-open-action" type="button" title="Open project file" aria-label="Open" onClick={openProjectFile}><ToolIcon name="open" /></button><label className="command-label" htmlFor="command-open-action">Open</label></span>
+            <span className="editor-command-item"><button id="command-save-action" type="button" title="Save project file" aria-label="Save" onClick={saveProjectFile}><ToolIcon name="save" /></button><label className="command-label" htmlFor="command-save-action">Save</label></span>
+            <span className="editor-command-item"><button id="command-save-as-action" type="button" title="Save project as a new QPM file" aria-label="Save As" onClick={saveProjectAs}><ToolIcon name="save" /></button><label className="command-label" htmlFor="command-save-as-action">Save As</label></span>
             <span className="command-divider" />
-            <button type="button" title="Undo" aria-label="Undo" disabled={!history.length && !pathDraft?.length} onClick={undo}><ToolIcon name="undo" /><span className="command-label">Undo</span></button>
-            <button type="button" title="Redo" aria-label="Redo" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /><span className="command-label">Redo</span></button>
+            <span className="editor-command-item"><button id="command-undo-action" type="button" title="Undo" aria-label="Undo" disabled={!history.length && !pathDraft?.length} onClick={undo}><ToolIcon name="undo" /></button><label className="command-label" htmlFor="command-undo-action">Undo</label></span>
+            <span className="editor-command-item"><button id="command-redo-action" type="button" title="Redo" aria-label="Redo" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /></button><label className="command-label" htmlFor="command-redo-action">Redo</label></span>
             <span className="command-divider" />
-            <button type="button" title="Import image" onClick={() => uploadRef.current?.click()}><ToolIcon name="image" /><span className="command-label">Image</span></button>
-            <button type="button" title="Open flower collection" onClick={() => setFlowerPickerOpen(true)}><ToolIcon name="flowers" /><span className="command-label">Flowers</span></button>
-            <button type="button" title="Import editable SVG" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}><ToolIcon name="vector" /><span className="command-label">SVG</span></button>
-            <button type="button" title="Export poster" onClick={() => openExport("png")}><ToolIcon name="export" /><span className="command-label">Export</span></button>
+            <span className="editor-command-item"><button id="command-image-action" type="button" title="Import image" aria-label="Image" onClick={() => uploadRef.current?.click()}><ToolIcon name="image" /></button><label className="command-label" htmlFor="command-image-action">Image</label></span>
+            <span className="editor-command-item"><button id="command-flowers-action" type="button" title="Open flower collection" aria-label="Flowers" onClick={() => setFlowerPickerOpen(true)}><ToolIcon name="flowers" /></button><label className="command-label" htmlFor="command-flowers-action">Flowers</label></span>
+            <span className="editor-command-item"><button id="command-svg-action" type="button" title="Import editable SVG" aria-label="SVG" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}><ToolIcon name="vector" /></button><label className="command-label" htmlFor="command-svg-action">SVG</label></span>
+            <span className="editor-command-item"><button id="command-export-action" type="button" title="Export poster" aria-label="Export" onClick={() => openExport("png")}><ToolIcon name="export" /></button><label className="command-label" htmlFor="command-export-action">Export</label></span>
             <span className="command-divider" />
-            <button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /></button>
+            <span className="editor-command-item"><button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /></button></span>
             <span className="command-zoom-value">{Math.round(canvasZoom * fittedCanvas.scale * 100)}%</span>
-            <button type="button" aria-label="Fit Selection" title="Fit selection (Ctrl+Shift+F)" disabled={!selectedIds.length} onClick={fitSelectionInView}><ToolIcon name="fitSelection" /><span className="command-label">Fit Sel.</span></button>
-            <button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /></button>
-            <button type="button" title="Fit page to workspace" aria-label="Fit page" onClick={resetCanvasView}><ToolIcon name="fit" /><span className="command-label">Fit Page</span></button>
-            <button type="button" title="Fit complete workspace" aria-label="Fit Workspace" onClick={fitWorkspaceInView}><ToolIcon name="workspace" /><span className="command-label">Workspace</span></button>
-            <button type="button" title="Show document at actual pixel size" aria-label="Actual size" onClick={zoomCanvasToActualSize}><span aria-hidden="true">1:1</span><span className="command-label">Actual</span></button>
+            <span className="editor-command-item"><button id="command-fit-selection" type="button" aria-label="Fit Selection" title="Fit selection (Ctrl+Shift+F)" disabled={!selectedIds.length} onClick={fitSelectionInView}><ToolIcon name="fitSelection" /></button><label className="command-label" htmlFor="command-fit-selection">Fit Sel.</label></span>
+            <span className="editor-command-item"><button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /></button></span>
+            <span className="editor-command-item"><button id="command-fit-page" type="button" title="Fit page to workspace" aria-label="Fit page" onClick={resetCanvasView}><ToolIcon name="fit" /></button><label className="command-label" htmlFor="command-fit-page">Fit Page</label></span>
+            <span className="editor-command-item"><button id="command-fit-workspace" type="button" title="Fit complete workspace" aria-label="Fit Workspace" onClick={fitWorkspaceInView}><ToolIcon name="workspace" /></button><label className="command-label" htmlFor="command-fit-workspace">Workspace</label></span>
+            <span className="editor-command-item"><button id="command-actual-size" type="button" title="Show document at actual pixel size" aria-label="Actual size" onClick={zoomCanvasToActualSize}><span className="command-symbol" aria-hidden="true">1:1</span></button><label className="command-label" htmlFor="command-actual-size">Actual</label></span>
             <span className="command-divider" />
-            <button type="button" title="Add a page" onClick={addPage}><ToolIcon name="new" /><span className="command-label">Add Page</span></button>
-            <button type="button" className="page-setup-action" title="Document size, units, print resolution, and background" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}><ToolIcon name="settings" /><span className="command-label">Page Setup</span><small>{pageSizeSummary} · {printDpi} DPI</small></button>
+            <span className="editor-command-item"><button id="command-add-page" type="button" title="Add a page" aria-label="Add Page" onClick={addPage}><ToolIcon name="new" /></button><label className="command-label" htmlFor="command-add-page">Add Page</label></span>
+            <span className="editor-command-item"><button id="command-page-setup" type="button" className="page-setup-action" title="Document size, units, print resolution, and background" aria-label="Page Setup" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}><ToolIcon name="settings" /></button><label className="command-label" htmlFor="command-page-setup">Page Setup<small className="page-setup-meta">{pageSizeSummary} · {printDpi} DPI</small></label></span>
           </div>
         </div>
         <div className="editor-property-bar">
@@ -6834,7 +6950,7 @@ function deletePage(pageId) {
             <div className="toolbox-flyout-anchor">
               <button type="button" className={["contour", "blend", "envelope", "knife"].includes(activeTool) ? "is-current" : ""} title="Advanced vector tools — contour, blend, envelope, knife" aria-label="Open advanced vector tools" aria-expanded={advancedFlyoutOpen} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setAdvancedFlyoutPosition({ top: Math.max(8, Math.min(rect.top, window.innerHeight - 180)), left: rect.right + 6 }); setAdvancedFlyoutOpen((open) => !open); }}><ToolIcon name="layers" /><ToolIcon name="chevronRight" size={11} /></button>
               {advancedFlyoutOpen && <div className="toolbox-flyout advanced-toolbox-flyout" style={advancedFlyoutPosition} role="group" aria-label="Advanced vector tools">
-                {[{ id: "contour", label: "Contour", icon: "outline", tip: "Create editable inward or outward offset bands" }, { id: "blend", label: "Blend", icon: "blend", tip: "Interpolate editable shapes with matching paths" }, { id: "envelope", label: "Envelope", icon: "envelope", tip: "Drag the four envelope corners to deform a custom vector" }, { id: "knife", label: "Knife", icon: "knife", tip: "Drag a cut line through selected closed vectors" }].map((tool) => <button key={tool.id} type="button" className={activeTool === tool.id ? "is-current" : ""} title={tool.tip} aria-pressed={activeTool === tool.id} disabled={tool.id === "envelope" && selectedObject?.shape !== "custom"} onClick={() => { if (tool.id === "envelope") activateEnvelopeTool(); else setActiveTool(tool.id); setAdvancedFlyoutOpen(false); }}><ToolIcon name={tool.icon} /><span>{tool.label}</span></button>)}
+                {[{ id: "contour", label: "Contour", icon: "outline", tip: "Create editable inward or outward offset bands" }, { id: "blend", label: "Blend", icon: "blend", tip: "Interpolate editable shapes with matching paths" }, { id: "envelope", label: "Envelope", icon: "envelope", tip: "Drag the four envelope corners to deform a custom vector" }, { id: "knife", label: "Knife", icon: "knife", tip: "Drag a cut line through selected closed vectors" }].map((tool) => <div className="toolbox-flyout-item" key={tool.id}><button id={`toolbox-${tool.id}-action`} type="button" className={activeTool === tool.id ? "is-current" : ""} title={tool.tip} aria-label={tool.label} aria-pressed={activeTool === tool.id} disabled={tool.id === "envelope" && selectedObject?.shape !== "custom"} onClick={() => { if (tool.id === "envelope") activateEnvelopeTool(); else setActiveTool(tool.id); setAdvancedFlyoutOpen(false); }}><ToolIcon name={tool.icon} /></button><label htmlFor={`toolbox-${tool.id}-action`}>{tool.label}</label></div>)}
               </div>}
             </div>
             <span className="toolbox-divider" />
@@ -7411,6 +7527,7 @@ function deletePage(pageId) {
             {!selectedObject && dockerTab === "properties" && <p className="panel-empty">Choose a tool to add an element to your poster.</p>}
           </aside>
           </aside>
+          {flyoutPortal}
           <aside className="desktop-color-rail" aria-label="Desktop color palette">{renderColorPalette()}</aside>
         </div>
         {documentSizeOpen && <div className="document-size-backdrop" role="presentation">

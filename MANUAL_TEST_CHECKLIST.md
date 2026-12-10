@@ -183,3 +183,29 @@ Write-Host "Checklist created"
 - Zoom/pan and negative workspace coordinates.
 - Pivot and rotation Undo/Redo, QPM Save/Open, and Copy/Paste.
 - Custom-pivot export behavior across PNG, JPG, PDF, and SVG.
+
+## Professional Color System — Phase 1 Data Architecture
+
+### Implemented
+- Project snapshots add versioned `colorData` metadata (`schemaVersion: 1`, `representation: "hex-rgb"`). Existing object `color`, `strokeColor`, image outline, and opacity properties remain authoritative and independent.
+- Missing legacy metadata receives the descriptor on capture. Unknown metadata is preserved and not interpreted.
+- Drawing Fill/Outline defaults remain transient because their document-versus-application ownership is unresolved.
+
+### Automated tested
+- `src/utils/colorDataModel.test.js`: schema creation/inspection, HEX normalization compatibility, unknown metadata preservation, and legacy/versioned QPM round-trips with separate fill, outline, and opacity values.
+
+### Browser/manual status
+- Browser tested: Existing `phase3-task4-ui.spec.js` desktop palette test passed for shape Fill/Outline, text Fill/Outline, image Outline, and undo/redo. The five-test file run reported a failure in the unrelated zoom test; the runner was interrupted before a final report, so its cause and remaining completion status are unknown.
+- Phase 1 browser verification: incomplete. An additional workflow attempt reached the Fill/Outline/custom HEX steps, then its opacity assertion did not observe a changed SVG opacity value. No conclusion about the app's opacity behavior or `.qpm` round-trip was drawn from that incomplete run. Legacy/new metadata round-trip currently has automated coverage only.
+- Manually verified: No.
+- Not yet implemented: palette redesign, recents/custom palettes, shade flyout, document color modes, ICC management, and CMYK PDF output.
+- Not yet verified: visible artwork equivalence in browser and across exports. No UI or export behavior was intentionally changed.
+
+### Palette layout verification update (2026-12-10)
+- PASS in desktop Edge browser: current app served from `http://127.0.0.1:4173/`, with `/src/App.jsx` and `/src/App.css` loaded and no service-worker controller.
+- PASS: desktop color rail measures 54px; palette swatches and shade buttons measure 38×38px.
+- PASS: shade flyout opens to the left of the rail and displays 30 unique shades in a 5-column × 6-row grid, ordered light to dark for red, blue, green, and yellow.
+- PASS: exact 32 base palette HEX values were asserted; quick click applies the base fill, long press opens shades without applying the base fill, right click sets outline, shade selection applies, Escape closes, and an outside click closes.
+- PASS: Page Size controls display the multiplication sign (`×`).
+- Screenshots: `palette-family-5x6.png`, `palette-rail.png`, `palette-rail-38px.png`, and `page-size-controls.png` are in `%TEMP%\qadri-playwright-phase2-task3`.
+- Note: earlier Phase 1 entries above describe a different, incomplete color-data workflow. They are not evidence of this palette layout verification.
