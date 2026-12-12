@@ -89,7 +89,9 @@ export function validateTemplateProject(project) {
     if (required && (typeof source !== "string" || !source)) {
       throw new Error(`The ${assetName} is missing. Reimport it into the editor before saving this template.`);
     }
-    if (source != null && (typeof source !== "string" || source.startsWith("blob:") || !source.startsWith("data:image/"))) {
+    const isAssetRef = typeof source === "string" && source.startsWith("asset:") && source.length > "asset:".length;
+    const isEmbeddedImage = typeof source === "string" && source.startsWith("data:image/");
+    if (source != null && (typeof source !== "string" || source.startsWith("blob:") || (!isAssetRef && !isEmbeddedImage))) {
       throw new Error(`The ${assetName} is not stored as persistent image data. Reimport it into the editor before saving this template.`);
     }
   });

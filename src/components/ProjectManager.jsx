@@ -26,9 +26,9 @@ export default function ProjectManager({
   const [editingId, setEditingId] = useState(null);
   const [renameValue, setRenameValue] = useState("");
 
-  function save(overwriteId = null) {
+  async function save(overwriteId = null) {
     try {
-      onSave(name.trim(), overwriteId);
+      await onSave(name.trim(), overwriteId);
       setPendingOverwrite(null);
       setError("");
     } catch (saveError) {
@@ -108,9 +108,9 @@ export default function ProjectManager({
             <p>Update “{projects.find((project) => project.id === pendingUpdate)?.name}” with the current canvas?</p>
             <div>
               <button type="button" onClick={() => setPendingUpdate(null)}>Cancel</button>
-              <button type="button" className="project-primary-button" onClick={() => {
+              <button type="button" className="project-primary-button" onClick={async () => {
                 try {
-                  onUpdate(pendingUpdate);
+                  await onUpdate(pendingUpdate);
                   setPendingUpdate(null);
                   setError("");
                 } catch (updateError) {

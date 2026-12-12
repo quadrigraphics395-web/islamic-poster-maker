@@ -563,19 +563,7 @@ export default function BackgroundRemover({ imageSrc, onApply, onCancel }) {
           else reject(new Error("Could not encode the edited image as a transparent PNG."));
         }, "image/png");
       });
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === "string") onApply(reader.result);
-        else {
-          setError("Could not read the edited PNG.");
-          setBusy(false);
-        }
-      };
-      reader.onerror = () => {
-        setError("Could not read the edited PNG.");
-        setBusy(false);
-      };
-      reader.readAsDataURL(blob);
+      onApply(blob);
     } catch (applyError) {
       setError(applyError.name === "SecurityError"
         ? "The browser could not read this image's pixels. Try opening a PNG, JPEG, or WebP copy."

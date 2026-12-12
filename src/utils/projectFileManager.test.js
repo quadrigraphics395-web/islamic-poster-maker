@@ -1,17 +1,27 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import { importSvgDocument } from "./svgImport.js";
+import test, { beforeEach } from "node:test";
+import {
+  clearImageAssets,
+  dataUrlToBlob,
+  registerImageBlob,
+} from "./imageAssetStore.js";
 import {
   chooseProjectOpenFile,
   chooseProjectSaveHandle,
+  collectProjectFileBlob,
+  collectProjectJsonBlob,
   confirmProjectReplacement,
+  dedupeCurrentPageInProject,
   downloadProjectFile,
   parseProjectFile,
   readProjectFile,
   serializeProjectFile,
   suggestedProjectFileName,
   writeProjectFileHandle,
+  writeProjectFileWithAssets,
+  writeProjectFileWithAssetsToHandle,
 } from "./projectFileManager.js";
+import { importSvgDocument } from "./svgImport.js";
 
 const editableProject = {
   version: 2,
@@ -25,6 +35,124 @@ const editableProject = {
   ],
   pages: [{ id: 1, name: "Page 1", objects: [] }],
 };
+
+beforeEach(() => {
+  clearImageAssets();
+});
+
+test("dedupeCurrentPageInProject empties only the current page without mutating the input", () => {
+  const project = {
+    objects: [{ id: "current" }],
+    pages: [
+      { id: 1, objects: [{ id: "current" }] },
+      { id: 2, objects: [{ id: "other" }] },
+    ],
+    currentPageId: 1,
+  };
+  const deduped = dedupeCurrentPageInProject(project);
+  assert.deepEqual(deduped.pages[0].objects, []);
+  assert.deepEqual(deduped.pages[1].objects, [{ id: "other" }]);
+  assert.deepEqual(deduped.objects, [{ id: "current" }]);
+  assert.equal(project.pages[0].objects.length, 1);
+  assert.deepEqual(dedupeCurrentPageInProject({ objects: [] }), { objects: [] });
+});
+
+test("streaming QPM embeds asset refs as data URLs and round-trips through parseProjectFile", async () => {
+  const bytes = new Uint8Array([0, 1, 2, 250, 255, 10, 20]);
+  const asset = registerImageBlob(new Blob([bytes], { type: "image/png" }), { name: "tiny.png" });
+  const fill = registerImageBlob(new Blob(["fill-bytes"], { type: "image/jpeg" }), { name: "fill.jpg" });
+  const project = {
+    backgroundImage: asset.ref,
+    objects: [
+      { id: "1", type: "image", src: asset.ref },
+      { id: "2", type: "text", fillMode: "image", imageFillSrc: fill.ref, text: "quotes \" arabic عربي newline\n tab\t" },
+    ],
+    pages: [{ id: 1, objects: [{ id: "1", type: "image", src: asset.ref }] }],
+    currentPageId: 1,
+  };
+  const chunks = [];
+  await writeProjectFileWithAssets(project, async (chunk) => { chunks.push(chunk); });
+  assert.equal(chunks.length > 3, true);
+  const text = chunks.join("");
+  assert.match(text, /^\{"format":"qadri-poster-maker-project","formatVersion":1,"project":\{/);
+  const parsed = parseProjectFile(text);
+  assert.match(parsed.backgroundImage, /^data:image\/png;base64,/);
+  assert.deepEqual([...new Uint8Array(await dataUrlToBlob(parsed.objects[0].src).arrayBuffer())], [...bytes]);
+  assert.match(parsed.objects[1].imageFillSrc, /^data:image\/jpeg;base64,/);
+  assert.equal(parsed.objects[1].text, project.objects[1].text);
+  assert.deepEqual(parsed.pages[0].objects, []);
+  assert.equal(parsed.objects.length, 2);
+});
+
+test("streaming QPM preserves embedded data URLs and plain JSON values", async () => {
+  const project = {
+    objects: [
+      { id: "1", type: "image", src: "data:image/png;base64,iVBORw0KGgo=", opacity: 0.5, visible: true, meta: null },
+    ],
+    pages: [{ id: 1, objects: [] }],
+    currentPageId: 1,
+    count: 3,
+  };
+  const blob = await collectProjectFileBlob(project);
+  const parsed = parseProjectFile(await blob.text());
+  assert.equal(parsed.objects[0].src, "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(parsed.count, 3);
+  assert.equal(parsed.objects[0].opacity, 0.5);
+});
+
+test("streaming QPM fails for missing session assets", async () => {
+  await assert.rejects(
+    writeProjectFileWithAssets({ objects: [{ id: "1", type: "image", src: "asset:img-missing" }] }, async () => {}),
+    /missing from this session/,
+  );
+});
+
+test("bare JSON streaming collects a parseable project blob", async () => {
+  const asset = registerImageBlob(new Blob(["abc"], { type: "image/png" }));
+  const blob = await collectProjectJsonBlob({
+    objects: [{ id: "1", type: "image", src: asset.ref }],
+    pages: [{ id: 1, objects: [{ id: "1", type: "image", src: asset.ref }] }],
+    currentPageId: 1,
+  });
+  const parsed = JSON.parse(await blob.text());
+  assert.match(parsed.objects[0].src, /^data:image\/png;base64,/);
+  assert.deepEqual(parsed.pages[0].objects, []);
+});
+
+test("writeProjectFileWithAssetsToHandle closes on success and aborts on failure", async () => {
+  const asset = registerImageBlob(new Blob(["handle-bytes"], { type: "image/png" }));
+  const project = { objects: [{ id: "1", type: "image", src: asset.ref }] };
+
+  const successWrites = [];
+  let closed = false;
+  let aborted = false;
+  const successHandle = {
+    createWritable: async () => ({
+      write: async (chunk) => { successWrites.push(chunk); },
+      close: async () => { closed = true; },
+      abort: async () => { aborted = true; },
+    }),
+  };
+  await writeProjectFileWithAssetsToHandle(successHandle, project);
+  assert.equal(closed, true);
+  assert.equal(aborted, false);
+  assert.match(successWrites.join(""), /qadri-poster-maker-project/);
+
+  let failureAborted = false;
+  let writeCount = 0;
+  const failureHandle = {
+    createWritable: async () => ({
+      write: async () => {
+        writeCount += 1;
+        if (writeCount > 1) throw new Error("disk full");
+      },
+      close: async () => {},
+      abort: async () => { failureAborted = true; },
+    }),
+  };
+  await assert.rejects(writeProjectFileWithAssetsToHandle(failureHandle, project), /could not be saved: disk full/);
+  assert.equal(failureAborted, true);
+});
 
 test("QPM serialization preserves the full editable document, SVG, groups, and embedded assets", () => {
   const parsed = parseProjectFile(serializeProjectFile(editableProject));

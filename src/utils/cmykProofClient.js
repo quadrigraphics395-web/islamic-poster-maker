@@ -1,0 +1,30 @@
+export function createCmykProofClient() {
+  const worker = new Worker(new URL("./cmykProof.worker.js", import.meta.url), { type: "module" });
+  let nextId = 0;
+  const pending = new Map();
+  worker.onmessage = ({ data }) => {
+    const task = pending.get(data.id);
+    if (!task) return;
+    pending.delete(data.id);
+    if (data.ok) task.resolve(data.result);
+    else task.reject(new Error(data.error || "ICC color processing failed."));
+  };
+  worker.onerror = (event) => {
+    for (const task of pending.values()) task.reject(new Error(event.message || "ICC color worker failed."));
+    pending.clear();
+  };
+  return {
+    request(type, payload = [], transfer = []) {
+      const id = ++nextId;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        worker.postMessage({ id, type, payload }, transfer);
+      });
+    },
+    terminate() {
+      worker.terminate();
+      for (const task of pending.values()) task.reject(new Error("ICC color worker was closed."));
+      pending.clear();
+    },
+  };
+}

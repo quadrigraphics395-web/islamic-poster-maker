@@ -26,16 +26,19 @@ import { cropRectToSource, getCroppedImageAspectRatio, normalizeCropRect } from 
 import { CSS_PIXELS_PER_INCH, DEFAULT_PRINT_DPI, formatUnitValue, getExportBackgroundMode, getJpegQuality, getPrintExportDimensions, getPresetPhysicalSize, readProjectDocumentMeta, toCssPixels, fromCssPixels } from "./utils/documentUnits.js";
 import { getWorkspaceExportDimensions } from "./utils/workspaceExport.js";
 import { createSinglePageJpegPdf } from "./utils/pdfExport.js";
-import { restoreObjectSnapshot, serializeObjectSnapshot } from "./utils/objectHistory.js";
+import { pushHistoryEntry, restoreObjectSnapshot, serializeObjectSnapshot } from "./utils/objectHistory.js";
+import { collectImageRefsFromObjects, collectImageRefsFromProject, convertProjectRefsToDataUrls, ensureProjectAssetsLoaded, materializeProjectDataUrls, persistProjectImageAssets, probeImageAssetDimensions, projectHasEmbeddedImages, pruneImageAssets, registerImageBlob, requestPersistentImageStorage, resolveDisplayImageSource, resolveImageSource, subscribeImageDerivatives } from "./utils/imageAssetStore.js";
 import { DEFAULT_IMAGE_FILTERS, IMAGE_FILTER_PRESETS, imageFiltersToCss, normalizeImageFilters } from "./utils/imageFilters.js";
 import { clampCanvasPan, clampCanvasPanWithMargins, clampCanvasZoom, fitBoundsInViewport, fitWorkspacePageToViewport, fitWorkspaceZoom, mobilePropertiesWidth, workspaceDimensions, WORKSPACE_EXTENT, zoomOffsetAtPoint } from "./utils/canvasViewport.js";
 import { QADRI_COLOR_PALETTE, BASE_COLORS, generateShades } from "./utils/colorPalette.js";
-import { ensureColorDataMetadata } from "./utils/colorDataModel.js";
+import { COLOR_PAINT_FIELDS, applyProofColors, cmykToRgbHex, collectArtworkColors, collectNativeCmykColors, createDocumentColorSettings, createNativeCmykColorSpace, ensureColorDataMetadata, ensureDocumentColorSettings, getNativeColorSpace, normalizeCmykValues, rgbHexToCmyk, withNativeColorSpace, withoutNativeColorSpaces } from "./utils/colorDataModel.js";
+import { createCmykProofClient } from "./utils/cmykProofClient.js";
+import { listIccProfiles, readIccProfile, saveIccProfile } from "./utils/iccProfileStore.js";
 import { importSvgDocument } from "./utils/svgImport.js";
 import { isEditableKeyboardTarget } from "./utils/editorKeyboard.js";
 import { clampGuidelinePosition, createWorkspaceRulerTicks, normalizeGuidelines } from "./utils/workspaceRuler.js";
 
-import { chooseProjectOpenFile, chooseProjectSaveHandle, confirmProjectReplacement, downloadProjectFile, parseProjectFile, readProjectFile, serializeProjectFile, suggestedProjectFileName, writeProjectFileHandle } from "./utils/projectFileManager.js";
+import { chooseProjectOpenFile, chooseProjectSaveHandle, collectProjectFileBlob, collectProjectJsonBlob, confirmProjectReplacement, dedupeCurrentPageInProject, downloadProjectBlob, parseProjectFile, readProjectFile, suggestedProjectFileName, writeProjectFileWithAssetsToHandle } from "./utils/projectFileManager.js";
 import { readProjectRecovery, writeProjectRecovery } from "./utils/projectRecovery.js";
 import { restoreProjectFileHandle, storeProjectFileHandle } from "./utils/projectFileHandleStore.js";
 import { advanceLogoClickSequence, adminSessionRemainingMs, publishedGalleryTemplates, readAdminSessionToken, shouldShowSaveAsTemplate } from "./utils/adminExperience.js";
@@ -347,7 +350,7 @@ function getTextPreviewStyle(object) {
   };
   if (object.fillMode === "image" && object.imageFillSrc) {
     const scale = object.imageFillScale ?? 100;
-    style.backgroundImage = `url("${object.imageFillSrc}")`;
+    style.backgroundImage = `url("${resolveDisplayImageSource(object.imageFillSrc)}")`;
     style.backgroundSize = `${scale}% ${scale}%`;
     style.backgroundPosition = `${50 + (object.imageFillX ?? 0)}% ${50 + (object.imageFillY ?? 0)}%`;
     style.backgroundRepeat = "no-repeat";
@@ -753,6 +756,17 @@ function App() {
   const [customHeight, setCustomHeight] = useState(canvasSizes["ISO A4 Portrait"].height);
   const [sizeUnit, setSizeUnit] = useState("mm");
   const [printDpi, setPrintDpi] = useState(DEFAULT_PRINT_DPI);
+  const [colorSettings, setColorSettings] = useState(() => createDocumentColorSettings());
+  const [iccProfiles, setIccProfiles] = useState([]);
+  const [proofColors, setProofColors] = useState({});
+  const [cmykDisplayColors, setCmykDisplayColors] = useState({});
+  const [proofStatus, setProofStatus] = useState("RGB preview");
+  const [proofEnabled, setProofEnabled] = useState(false);
+  const [proofMetrics, setProofMetrics] = useState(null);
+  const proofClientRef = useRef(null);
+  const proofRequestRef = useRef(0);
+  const cmykProfileInputRef = useRef(null);
+  const profileBytesRef = useRef(new Map());
   const [dimensionError, setDimensionError] = useState("");
   const [background, setBackground] = useState("#ffffff");
   const [backgroundMode, setBackgroundMode] = useState("solid");
@@ -898,6 +912,8 @@ const personalFontInputRef = useRef(null);
   const [canvasViewOffset, setCanvasViewOffset] = useState({ x: 0, y: 0 });
   const [canvasZoom, setCanvasZoom] = useState(1);
   const [clipboardReady, setClipboardReady] = useState(false);
+  const [imageDerivativeVersion, setImageDerivativeVersion] = useState(0);
+  useEffect(() => subscribeImageDerivatives(() => setImageDerivativeVersion((version) => version + 1)), []);
   const [canvasViewportSize, setCanvasViewportSize] = useState({ width: 0, height: 0 });
   const [guidelines, setGuidelines] = useState([]);
   const [selectedGuidelineId, setSelectedGuidelineId] = useState(null);
@@ -924,6 +940,91 @@ const personalFontInputRef = useRef(null);
 
 const [currentPageId, setCurrentPageId] = useState(1);
 const [projectRecoveryReady, setProjectRecoveryReady] = useState(false);
+useEffect(() => {
+  document.querySelector(".workspace-page-tabs .page-tab[aria-selected='true']")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}, [currentPageId]);
+useEffect(() => { listIccProfiles().then(setIccProfiles).catch(() => {}); }, []);
+useEffect(() => {
+  proofRequestRef.current += 1;
+  setProofColors({});
+  setCmykDisplayColors({});
+  setProofMetrics(null);
+  setProofEnabled(false);
+  if (colorSettings.mode !== "cmyk") {
+    proofClientRef.current?.terminate();
+    proofClientRef.current = null;
+    setProofStatus("RGB preview");
+    return undefined;
+  }
+  if (!colorSettings.profileId) {
+    proofClientRef.current?.terminate();
+    proofClientRef.current = null;
+    setProofStatus("Choose a CMYK ICC profile to start proofing.");
+    return undefined;
+  }
+  let active = true;
+  const client = createCmykProofClient();
+  proofClientRef.current = client;
+  setProofStatus("Starting ICC proof worker…");
+  (async () => {
+    const profile = await readIccProfile(colorSettings.profileId);
+    if (!profile) throw new Error("The selected ICC profile is missing from this device. Re-import it to enable proofing.");
+    profileBytesRef.current.set(colorSettings.profileId, profile.bytes);
+    await client.request("init");
+    const result = await client.request("set-profile", { bytes: profile.bytes, name: profile.name });
+    if (active) { setProofEnabled(true); setProofStatus(`ICC soft proof ready · ${result.name}`); }
+  })().catch((error) => { if (active) setProofStatus(`Soft proof unavailable · ${error.message}`); });
+  return () => {
+    active = false;
+    if (proofClientRef.current === client) proofClientRef.current = null;
+    client.terminate();
+  };
+}, [colorSettings.mode, colorSettings.profileId]);
+useEffect(() => {
+  if (colorSettings.mode !== "cmyk" || !proofEnabled || !proofClientRef.current) return undefined;
+  const client = proofClientRef.current;
+  const request = ++proofRequestRef.current;
+  const colors = collectArtworkColors(objects, [background, ...backgroundGradientColors, ...BASE_COLORS.map((color) => color.hex), ...(shadeFlyoutColor ? generateShades(shadeFlyoutColor, 30).map((shade) => shade.hex) : [])]);
+  const rgb = new Uint8Array(colors.length * 3);
+  colors.forEach((hex, index) => {
+    rgb[index * 3] = Number.parseInt(hex.slice(1, 3), 16);
+    rgb[index * 3 + 1] = Number.parseInt(hex.slice(3, 5), 16);
+    rgb[index * 3 + 2] = Number.parseInt(hex.slice(5, 7), 16);
+  });
+  const nativeEntries = collectNativeCmykColors(objects);
+  const timer = window.setTimeout(async () => {
+    setProofStatus("Updating ICC proof preview…");
+    try {
+      const result = await client.request("proof", { keys: colors, rgb: rgb.buffer, options: { profileId: colorSettings.profileId, renderingIntent: colorSettings.renderingIntent ?? "relative", proofingIntent: colorSettings.proofingIntent ?? "relative", blackPointCompensation: colorSettings.blackPointCompensation !== false } }, [rgb.buffer]);
+      if (request !== proofRequestRef.current) return;
+      setProofColors(result.colors);
+      setProofMetrics(result);
+      setProofStatus(`ICC soft proof ready · ${result.profileName}`);
+      if (nativeEntries.length) {
+        try {
+          const groupsByProfile = new Map();
+          for (const entry of nativeEntries) {
+            if (!entry.profileId) continue;
+            if (!groupsByProfile.has(entry.profileId)) {
+              const cachedBytes = profileBytesRef.current.get(entry.profileId);
+              const bytes = cachedBytes ?? (await readIccProfile(entry.profileId))?.bytes;
+              if (bytes) profileBytesRef.current.set(entry.profileId, bytes);
+              groupsByProfile.set(entry.profileId, { profileId: entry.profileId, bytes, values: [] });
+            }
+            const group = groupsByProfile.get(entry.profileId);
+            if (group.bytes) group.values.push({ key: entry.key, ...entry.cmyk });
+          }
+          const groups = [...groupsByProfile.values()].filter((group) => group.bytes && group.values.length);
+          if (groups.length && request === proofRequestRef.current) {
+            const nativeResult = await client.request("cmyk-to-rgb", { groups, options: { renderingIntent: colorSettings.renderingIntent ?? "relative", blackPointCompensation: colorSettings.blackPointCompensation !== false } });
+            if (request === proofRequestRef.current) setCmykDisplayColors(nativeResult.colors);
+          }
+        } catch { /* Native display falls back to the stored HEX equivalent. */ }
+      }
+    } catch (error) { if (request === proofRequestRef.current) setProofStatus(`Soft proof unavailable · ${error.message}`); }
+  }, 35);
+  return () => window.clearTimeout(timer);
+}, [colorSettings, proofEnabled, objects, background, backgroundGradientColors, shadeFlyoutColor]);
 useEffect(() => {
   let active = true;
   listPersonalFonts().then(async (fonts) => {
@@ -999,6 +1100,8 @@ useEffect(() => {
   const [templateName, setTemplateName] = useState("Create New Poster");
   const [history, setHistory] = useState([]);
 const [redoStack, setRedoStack] = useState([]);
+const pageHistoryRef = useRef(new Map());
+const pageRedoHistoryRef = useRef(new Map());
   const historySelectionSnapshotsRef = useRef(new Map());
   const textEditSessionRef = useRef(null);
 const [snapGridEnabled, setSnapGridEnabled] = useState(true);
@@ -1033,6 +1136,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   const [adminLoginEntryVisible, setAdminLoginEntryVisible] = useState(false);
   const logoClickSequenceRef = useRef({ count: 0, startedAt: 0 });
   const recoveryPromptHandledRef = useRef(false);
+  const recoveryCheckGenerationRef = useRef(0);
   const baselinePendingRef = useRef(true);
   const skipRecoveryWriteRef = useRef(false);
 
@@ -1107,6 +1211,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
       if (!active) return;
       setSavedTemplates((current) => [...templates, ...current.filter((template) => template.source === "online")]);
       setTemplateStorageError("");
+      void migrateLegacyLocalTemplates(templates);
     }).catch((loadError) => {
       if (active) setTemplateStorageError(loadError.message || "Saved templates could not be loaded.");
     }).finally(() => { if (active) setTemplateStorageLoading(false); });
@@ -1236,8 +1341,8 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   const previewExportDimensions = getPrintExportDimensions(dimensions.width, dimensions.height, printDpi);
   const projectSnapshot = useMemo(() => JSON.stringify(captureProject()), [
     canvasSize, customWidth, customHeight, sizeUnit, printDpi, background, backgroundMode, backgroundImage,
-    backgroundGradientColors, backgroundGradientThirdEnabled, backgroundGradientAngle, selectedIslamicBackgroundId,
-    backgroundOverlayEnabled, backgroundOverlayOpacity, objects, pages, currentPageId, templateName, snapGridEnabled, guidelines,
+    backgroundGradientColors, backgroundGradientThirdEnabled, backgroundGradientAngle, selectedIslamicBackgroundId, colorSettings,
+    backgroundOverlayEnabled, backgroundOverlayOpacity, objects, pages, currentPageId, templateName, snapGridEnabled, guidelines, imageDerivativeVersion,
   ]);
   const hasUnsavedProjectChanges = projectFileBaseline !== undefined && projectSnapshot !== projectFileBaseline;
   const publicGalleryTemplates = publishedGalleryTemplates(savedTemplates);
@@ -1421,14 +1526,64 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   }, [dimensions.width, dimensions.height]);
   const selectedIslamicBackground = islamicBackgrounds.find((design) => design.id === selectedIslamicBackgroundId);
   const activeBackgroundImage = backgroundMode === "upload"
-    ? backgroundImage
+    ? resolveImageSource(backgroundImage)
     : backgroundMode === "islamic" && selectedIslamicBackground
       ? getIslamicBackgroundSvg(selectedIslamicBackground)
       : null;
+  const displayBackgroundImage = backgroundMode === "upload"
+    ? resolveDisplayImageSource(backgroundImage, fittedCanvas.width * canvasZoom * (window.devicePixelRatio || 1))
+    : activeBackgroundImage;
   const activeGradientColors = backgroundGradientThirdEnabled
     ? backgroundGradientColors
     : backgroundGradientColors.slice(0, 2);
-  const backgroundGradientCss = getCssBackgroundGradient(activeGradientColors, backgroundGradientAngle);
+  const getDisplayColor = (color) => colorSettings.mode === "cmyk" ? proofColors[color?.toLowerCase()] ?? color : color;
+  const displayGradientColors = activeGradientColors.map(getDisplayColor);
+  const displayBackground = getDisplayColor(background);
+  const backgroundGradientCss = getCssBackgroundGradient(displayGradientColors, backgroundGradientAngle);
+
+  function assignNativeCmyk(field) {
+    const cmyk = rgbHexToCmyk(selectedObject?.[field]);
+    if (!cmyk || !colorSettings.profileId) return;
+    saveHistory();
+    const entry = createNativeCmykColorSpace(cmyk, colorSettings.profileId);
+    updateSelected({ [field]: cmykToRgbHex(entry.cmyk), colorSpaces: withNativeColorSpace(selectedObject, field, entry).colorSpaces });
+  }
+
+  function updateNativeCmykValue(field, channel, rawValue) {
+    const entry = getNativeColorSpace(selectedObject, field);
+    if (!entry) return;
+    const value = Number(rawValue);
+    const cmyk = normalizeCmykValues({ ...entry.cmyk, [channel]: Number.isFinite(value) ? value : entry.cmyk[channel] });
+    const nextEntry = createNativeCmykColorSpace(cmyk, entry.profileId);
+    updateSelected({ [field]: cmykToRgbHex(cmyk), colorSpaces: withNativeColorSpace(selectedObject, field, nextEntry).colorSpaces });
+  }
+
+  function clearNativeCmykValue(field) {
+    if (!getNativeColorSpace(selectedObject, field)) return;
+    saveHistory();
+    updateSelected({ colorSpaces: withoutNativeColorSpaces(selectedObject, [field]).colorSpaces });
+  }
+
+  function renderNativeCmykFields(field) {
+    if (colorSettings.mode !== "cmyk" || !selectedObject) return null;
+    const hex = selectedObject[field];
+    const entry = getNativeColorSpace(selectedObject, field);
+    if (!entry) {
+      return <div className="native-cmyk-fields">
+        <small>RGB HEX {typeof hex === "string" ? hex : "—"}</small>
+        <button type="button" disabled={!colorSettings.profileId} onClick={() => assignNativeCmyk(field)}>Assign CMYK values</button>
+      </div>;
+    }
+    const profileName = iccProfiles.find((profile) => profile.id === entry.profileId)?.name;
+    return <div className="native-cmyk-fields">
+      <small>Native CMYK{profileName ? ` · ${profileName}` : " · profile missing"}</small>
+      <div className="native-cmyk-inputs">
+        {["c", "m", "y", "k"].map((channel) => <label key={channel}>{channel.toUpperCase()}<input aria-label={`Native CMYK ${channel.toUpperCase()} for ${field}`} type="number" min="0" max="100" step="1" value={entry.cmyk[channel]} onFocus={saveHistory} onChange={(event) => updateNativeCmykValue(field, channel, event.target.value)} /></label>)}
+      </div>
+      <small>HEX preview {typeof hex === "string" ? hex : "—"}</small>
+      <button type="button" onClick={() => clearNativeCmykValue(field)}>Use RGB HEX</button>
+    </div>;
+  }
 
   function selectObject(id, additive = false) {
     if (id == null) {
@@ -1687,7 +1842,14 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
 
   function updateObjectById(items, id, updates) {
     return items.map((item) => {
-      if (item.id === id) return { ...item, ...updates };
+      if (item.id === id) {
+        let next = { ...item, ...updates };
+        if (!("colorSpaces" in updates)) {
+          const clearedFields = COLOR_PAINT_FIELDS.filter((field) => field in updates && typeof updates[field] === "string");
+          if (clearedFields.length) next = withoutNativeColorSpaces(next, clearedFields);
+        }
+        return next;
+      }
       if (item.type === "group") return { ...item, children: updateObjectById(item.children ?? [], id, updates) };
       return item;
     });
@@ -1751,7 +1913,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   function saveHistory(snapshot = serializeObjectSnapshot(objects), kind = "objects") {
     // React may pass a pointer event when this function is used directly as a handler.
     if (typeof snapshot !== "string") snapshot = serializeObjectSnapshot(objects);
-    setHistory((previous) => [...previous, { kind, snapshot }]);
+    setHistory((previous) => pushHistoryEntry(previous, { kind, snapshot }));
     setRedoStack([]);
   }
 
@@ -1823,7 +1985,7 @@ function undo() {
     setGuidelines(restoredGuidelines);
     setSelectedGuidelineId((current) => restoredGuidelines.some((guide) => guide.id === current) ? current : restoredGuidelines.at(-1)?.id ?? null);
   } else {
-    setRedoStack((previous) => [...previous, { kind: "objects", snapshot: serializeObjectSnapshot(objects) }]);
+    setRedoStack((previous) => pushHistoryEntry(previous, { kind: "objects", snapshot: serializeObjectSnapshot(objects) }));
     const restored = restoreObjectSnapshot(last.snapshot);
     setObjects(restored);
     const rememberedSelection = historySelectionSnapshotsRef.current.get(last.snapshot);
@@ -1848,7 +2010,7 @@ function redo() {
     setGuidelines(restoredGuidelines);
     setSelectedGuidelineId((current) => restoredGuidelines.some((guide) => guide.id === current) ? current : restoredGuidelines.at(-1)?.id ?? null);
   } else {
-    setHistory((previous) => [...previous, { kind: "objects", snapshot: serializeObjectSnapshot(objects) }]);
+    setHistory((previous) => pushHistoryEntry(previous, { kind: "objects", snapshot: serializeObjectSnapshot(objects) }));
     const restored = restoreObjectSnapshot(last.snapshot);
     setObjects(restored);
     const rememberedSelection = historySelectionSnapshotsRef.current.get(last.snapshot);
@@ -1864,9 +2026,17 @@ function redo() {
 
 function addPage() {
 
+  const nextPageNumber = pages.reduce((highest, page) => {
+    const match = String(page.name ?? "").match(/^Page\s+(\d+)$/i);
+    return match ? Math.max(highest, Number(match[1])) : highest;
+  }, 0) + 1;
+  const nextPageId = pages.reduce((highest, page) => {
+    const id = Number(page.id);
+    return Number.isSafeInteger(id) ? Math.max(highest, id + 1) : highest;
+  }, Date.now());
   const newPage = {
-    id: Date.now(),
-    name: `Page ${pages.length + 1}`,
+    id: nextPageId,
+    name: `Page ${nextPageNumber}`,
     objects: []
   };
 
@@ -1875,7 +2045,7 @@ function addPage() {
     newPage
   ]);
 
-  setCurrentPageId(newPage.id);
+  switchPage(newPage.id);
 }
 
 function renamePage(pageId) {
@@ -1908,12 +2078,53 @@ function deletePage(pageId) {
     );
 
   setPages(remainingPages);
+  pageHistoryRef.current.delete(String(pageId));
+  pageRedoHistoryRef.current.delete(String(pageId));
 
   if (currentPageId === pageId) {
-    setCurrentPageId(
-      remainingPages[0].id
-    );
+    const nextId = remainingPages[0].id;
+    setHistory(pageHistoryRef.current.get(String(nextId)) ?? []);
+    setRedoStack(pageRedoHistoryRef.current.get(String(nextId)) ?? []);
+    setSelectedId(null);
+    setSelectedIds([]);
+    setGroupEditMode(false);
+    setGroupEditGroupId(null);
+    setCurrentPageId(nextId);
   }
+}
+
+function switchPage(pageId) {
+  if (String(pageId) === String(currentPageId)) return;
+  pageHistoryRef.current.set(String(currentPageId), history);
+  pageRedoHistoryRef.current.set(String(currentPageId), redoStack);
+  setPages((current) => current.map((page) => (
+    String(page.id) === String(currentPageId) ? { ...page, objects } : page
+  )));
+  setHistory(pageHistoryRef.current.get(String(pageId)) ?? []);
+  setRedoStack(pageRedoHistoryRef.current.get(String(pageId)) ?? []);
+  setSelectedId(null);
+  setSelectedIds([]);
+  setGroupEditMode(false);
+  setGroupEditGroupId(null);
+  setCurrentPageId(pageId);
+}
+
+function renderPageTabs(compact = false) {
+  return <nav className={`page-tabs${compact ? " is-compact" : ""}`} aria-label="Document pages">
+    <div className="page-tabs-list" role="tablist" aria-label="Pages">
+      {pages.map((page, index) => <button
+        key={page.id}
+        type="button"
+        role="tab"
+        aria-selected={currentPageId === page.id}
+        aria-label={page.name}
+        title={page.name}
+        className={`page-tab${currentPageId === page.id ? " is-current" : ""}`}
+        onClick={() => switchPage(page.id)}
+      >{compact ? `${index + 1}` : page.name}</button>)}
+    </div>
+    <button type="button" className="page-tab-add" aria-label="Add Page" title="Add Page" onClick={addPage}>+</button>
+  </nav>;
 }
 
   function resetPoster() {
@@ -1957,6 +2168,7 @@ function deletePage(pageId) {
     resetPoster();
     setSizeUnit("mm");
     setPrintDpi(DEFAULT_PRINT_DPI);
+    setColorSettings(createDocumentColorSettings());
     setDimensionError("");
     setCanvasViewOffset({ x: 0, y: 0 });
     setPages([{ id: 1, name: "Page 1", objects: [] }]);
@@ -1968,6 +2180,8 @@ function deletePage(pageId) {
     setSnapGridEnabled(true);
     setHistory([]);
     setRedoStack([]);
+    pageHistoryRef.current.clear();
+    pageRedoHistoryRef.current.clear();
     setActiveProjectId(null);
     setActiveProjectName("");
     setProjectFileHandle(null);
@@ -2044,6 +2258,8 @@ function deletePage(pageId) {
         updates = color === "none" ? { strokeEnabled: false } : { strokeColor: color, strokeEnabled: true };
       }
       if (!updates) return item;
+      const nativeField = target === "fill" ? "color" : item.type === "image" ? "imageOutlineColor" : "strokeColor";
+      if (nativeField in updates) updates = { ...updates, colorSpaces: withoutNativeColorSpaces(item, [nativeField]).colorSpaces };
       if (Object.entries(updates).every(([key, value]) => item[key] === value)) return item;
       changed = true;
       return { ...item, ...updates };
@@ -2055,7 +2271,7 @@ function deletePage(pageId) {
   }
 
   // Flyout dimensions constant - must match CSS .shade-flyout min-width
-  const FLYOUT_WIDTH = 216;
+  const FLYOUT_WIDTH = 113;
   const FLYOUT_GAP = 8;
 
   useEffect(() => {
@@ -2147,7 +2363,7 @@ function deletePage(pageId) {
       </div>
       <div className="palette-current-color">
         <span>{paletteTarget === "fill" ? "Current fill" : "Current outline"}</span>
-        <label title="Choose a custom color" style={{ backgroundColor: noPaint ? "transparent" : currentColor }}>
+        <label title="Choose a custom color" style={{ backgroundColor: noPaint ? "transparent" : getDisplayColor(currentColor) }}>
           <input type="color" aria-label={`Custom ${paletteTarget} color`} value={/^#[\da-f]{6}$/i.test(currentColor ?? "") ? currentColor : "#000000"} disabled={!canApply} onChange={(event) => applyPaletteColor(event.target.value)} />
         </label>
       </div>
@@ -2157,7 +2373,7 @@ function deletePage(pageId) {
           key={color.hex}
           type="button"
           className={`palette-swatch${!noPaint && currentColor?.toLowerCase() === color.hex ? " is-active" : ""}`}
-          style={{ "--swatch-color": color.hex }}
+          style={{ "--swatch-color": getDisplayColor(color.hex) }}
           aria-label={`${paletteTarget === "fill" ? "Fill" : "Outline"} ${color.name}`}
           title={`${color.name} · ${color.hex} (press and hold for shades)`}
           disabled={!canApply}
@@ -2190,7 +2406,7 @@ function deletePage(pageId) {
           key={index}
           type="button"
           className="shade-swatch"
-          style={{ "--swatch-color": shade.hex }}
+          style={{ "--swatch-color": getDisplayColor(shade.hex) }}
           aria-label={`Apply shade ${shade.hex}`}
           title={shade.hex}
           disabled={!canApply}
@@ -2233,6 +2449,24 @@ function deletePage(pageId) {
     setCustomWidth(nextWidth);
     setCustomHeight(nextHeight);
     setDimensionError("");
+  }
+
+  function changeDocumentColorMode(mode) {
+    if (mode === colorSettings.mode) return;
+    if (!window.confirm("Changing document color mode can change the displayed appearance. Original artwork colors will be preserved and can be restored by switching back to RGB. Continue?")) return;
+    setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), mode, profileId: mode === "cmyk" ? current.profileId ?? null : null }));
+  }
+
+  async function importCmykProfile(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const profile = await saveIccProfile(file);
+      profileBytesRef.current.set(profile.id, profile.bytes);
+      setIccProfiles(await listIccProfiles());
+      setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), mode: "cmyk", profileId: profile.id }));
+    } catch (error) { setProofStatus(`ICC profile import failed · ${error.message}`); }
   }
 
   function changeCanvasSize(nextSize) {
@@ -4039,6 +4273,9 @@ function deletePage(pageId) {
     saveHistory(before);
     historySelectionSnapshotsRef.current.set(before, previousSelection);
     historySelectionSnapshotsRef.current.set(serializeObjectSnapshot(next), nextSelection);
+    while (historySelectionSnapshotsRef.current.size > 100) {
+      historySelectionSnapshotsRef.current.delete(historySelectionSnapshotsRef.current.keys().next().value);
+    }
     setRedoStack([]);
     setObjects(next);
     setSelectedIds(nextSelection);
@@ -4737,31 +4974,38 @@ function deletePage(pageId) {
       setProjectFileMessage("Choose an image file.");
       return;
     }
+    let asset;
+    try {
+      asset = registerImageBlob(file, { name: file.name });
+    } catch {
+      setProjectFileMessage("The selected image could not be read.");
+      return;
+    }
     const id = replaceId ?? nextObjectId("image");
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result !== "string") {
-        setProjectFileMessage("The selected image could not be read.");
-        return;
-      }
-      saveHistory();
-      if (replaceId) {
-        setObjects((current) => updateObjectById(current, replaceId, { src: reader.result }));
-        return;
-      }
-      setObjects((current) => [...current, {
-        id,
-        type: "image",
-        locked: false,
-        src: reader.result,
-        x: point?.x ?? 50,
-        y: point?.y ?? 50,
-        width: 36,
-      }]);
-      selectObject(id);
-    };
-    reader.onerror = () => setProjectFileMessage("The selected image could not be read.");
-    reader.readAsDataURL(file);
+    const targetId = replaceId ?? id;
+    void probeImageAssetDimensions(asset.ref).then((dimensions) => {
+      if (!dimensions) return;
+      setObjects((current) => {
+        const existing = findObject(current, targetId);
+        if (!existing || existing.src !== asset.ref) return current;
+        return updateObjectById(current, targetId, { naturalWidth: dimensions.width, naturalHeight: dimensions.height });
+      });
+    });
+    saveHistory();
+    if (replaceId) {
+      setObjects((current) => updateObjectById(current, replaceId, { src: asset.ref }));
+      return;
+    }
+    setObjects((current) => [...current, {
+      id,
+      type: "image",
+      locked: false,
+      src: asset.ref,
+      x: point?.x ?? 50,
+      y: point?.y ?? 50,
+      width: 36,
+    }]);
+    selectObject(id);
   }
 
   function uploadImage(event) {
@@ -4786,7 +5030,7 @@ function deletePage(pageId) {
       const target = point ?? { x: sourceObject.x, y: sourceObject.y };
       const offsetX = target.x - sourceObject.x;
       const offsetY = target.y - sourceObject.y;
-      const positionedObjects = imported.objects.map((object) => ({ ...object, x: object.x + offsetX, y: object.y + offsetY }));
+      const positionedObjects = materializeProjectDataUrls({ objects: imported.objects.map((object) => ({ ...object, x: object.x + offsetX, y: object.y + offsetY })) }).objects;
       saveHistory();
       setObjects((current) => [...current, ...positionedObjects]);
       selectObject(positionedObjects[0].id);
@@ -4830,22 +5074,25 @@ function deletePage(pageId) {
     }
   }
 
-  function applyImageEdit(src) {
+  function applyImageEdit(source) {
     saveHistory();
-    setObjects((current) => updateObjectById(current, editingImageId, { src }));
+    const ref = source instanceof Blob
+      ? registerImageBlob(source).ref
+      : source;
+    setObjects((current) => updateObjectById(current, editingImageId, { src: ref }));
     setEditingImageId(null);
   }
 
   function uploadBackgroundImage(event) {
     const file = event.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      setBackgroundImage(reader.result);
-      setBackgroundMode("upload");
-    };
-    reader.readAsDataURL(file);
     event.target.value = "";
+    if (!file) return;
+    try {
+      setBackgroundImage(registerImageBlob(file, { name: file.name }).ref);
+      setBackgroundMode("upload");
+    } catch {
+      setProjectFileMessage("The background image could not be read.");
+    }
   }
 
   function uploadTextFillImage(event) {
@@ -4855,9 +5102,12 @@ function deletePage(pageId) {
     const extension = file.name.split(".").pop()?.toLowerCase();
     if (!allowedTypes.includes(file.type) && !["jpg", "jpeg", "png", "webp"].includes(extension)) return;
     const targetId = selectedId;
-    const reader = new FileReader();
-    reader.onload = () => setObjects((current) => updateObjectById(current, targetId, { imageFillSrc: reader.result }));
-    reader.readAsDataURL(file);
+    try {
+      const ref = registerImageBlob(file, { name: file.name }).ref;
+      setObjects((current) => updateObjectById(current, targetId, { imageFillSrc: ref }));
+    } catch {
+      setProjectFileMessage("The text fill image could not be read.");
+    }
     event.target.value = "";
   }
 
@@ -5269,6 +5519,8 @@ function deletePage(pageId) {
       canvasSize,
       customWidth,
       customHeight,
+      colorSettings,
+      colorData: ensureColorDataMetadata(projectExtrasRef.current.colorData),
       documentMeta: {
         sizeUnit,
         printDpi,
@@ -5295,13 +5547,96 @@ function deletePage(pageId) {
     };
   }
 
-  function persistProject(name, overwriteId = null) {
+  async function projectForStorage(project = captureProject()) {
+    const converted = await convertProjectRefsToDataUrls(project);
+    return dedupeCurrentPageInProject(converted);
+  }
+
+  function projectForPersistence(project = captureProject()) {
+    return dedupeCurrentPageInProject(project);
+  }
+
+  async function persistProjectAssetsForSave(project) {
+    await persistProjectImageAssets(project);
+    void requestPersistentImageStorage();
+  }
+
+  async function ensureProjectAssetsOrThrow(project) {
+    const missing = await ensureProjectAssetsLoaded(project);
+    if (missing.length > 0) {
+      throw new Error(`This poster references ${missing.length} image asset${missing.length === 1 ? "" : "s"} that ${missing.length === 1 ? "is" : "are"} not stored on this device. Open the project file or reimport the image${missing.length === 1 ? "" : "s"} to continue.`);
+    }
+  }
+
+  async function migrateLegacySavedProjects(projects) {
+    const migratedById = new Map();
+    for (const record of projects ?? []) {
+      if (!record?.project || !projectHasEmbeddedImages(record.project)) continue;
+      try {
+        const deduped = dedupeCurrentPageInProject(materializeProjectDataUrls(record.project));
+        await persistProjectImageAssets(deduped);
+        migratedById.set(record.id, deduped);
+      } catch {
+      }
+    }
+    if (migratedById.size === 0) return;
+    try {
+      const fresh = readProjects().map((record) => (
+        migratedById.has(record.id) ? { ...record, project: migratedById.get(record.id) } : record
+      ));
+      writeProjects(fresh);
+      setSavedProjects(fresh);
+    } catch {
+    }
+  }
+
+  async function migrateLegacyLocalTemplates(templates) {
+    const migratedById = new Map();
+    for (const template of templates ?? []) {
+      if (!template?.project || !projectHasEmbeddedImages(template.project)) continue;
+      try {
+        const deduped = dedupeCurrentPageInProject(materializeProjectDataUrls(template.project));
+        await persistProjectImageAssets(deduped);
+        const updated = createTemplateRecord(
+          template.name,
+          template.category,
+          deduped,
+          template.preview,
+          template.id,
+          template.order ?? 0,
+          template.updatedAt ?? Date.now(),
+        );
+        updated.createdAt = template.createdAt ?? updated.createdAt;
+        await writeTemplate(updated);
+        migratedById.set(template.id, deduped);
+      } catch {
+      }
+    }
+    if (migratedById.size === 0) return;
+    setSavedTemplates((current) => current.map((template) => (
+      migratedById.has(template.id) ? { ...template, project: migratedById.get(template.id) } : template
+    )));
+  }
+
+  async function writeRecoveryForCurrentProject(fileHandleKey) {
+    try {
+      const result = await writeProjectRecovery(captureProject(), { fileHandleKey });
+      if (result.saved) void requestPersistentImageStorage();
+      return result;
+    } catch {
+      return { saved: false, error: "Automatic local recovery is unavailable in this browser." };
+    }
+  }
+
+  async function persistProject(name, overwriteId = null) {
     const projects = readProjects();
     const existing = overwriteId ? projects.find((project) => project.id === overwriteId) : null;
     if (overwriteId && !existing) throw new Error("That saved project no longer exists. Refresh the project list and try again.");
-    const record = createProjectRecord(name, captureProject(), existing?.id ?? null);
+    const project = projectForPersistence();
+    await persistProjectAssetsForSave(project);
+    const record = createProjectRecord(name, project, existing?.id ?? null);
     const nextProjects = existing
-      ? projects.map((project) => project.id === existing.id ? record : project)
+      ? projects.map((item) => item.id === existing.id ? record : item)
       : [...projects, record];
     writeProjects(nextProjects);
     setSavedProjects(nextProjects);
@@ -5316,6 +5651,7 @@ function deletePage(pageId) {
       const online = await listOnlineTemplates(canEditTemplates);
       setSavedTemplates([...templates, ...online]);
       setTemplateStorageError("");
+      void migrateLegacyLocalTemplates(templates);
       return templates;
     } finally { setOnlineTemplatesLoading(false); }
   }
@@ -5345,7 +5681,7 @@ function deletePage(pageId) {
         ? resolve()
         : reject(new Error("A template image asset has no valid image dimensions."));
       image.onerror = () => reject(new Error("A template image asset could not be decoded. The template data was left unchanged."));
-      image.src = source;
+      image.src = resolveImageSource(source);
     })));
   }
 
@@ -5353,7 +5689,7 @@ function deletePage(pageId) {
     if (!canEditTemplates || target !== "online") return;
     setTemplateStorageError("");
     try {
-      await verifyTemplateAssets(captureProject());
+      await verifyTemplateAssets(await projectForStorage());
       setTemplatePreview(await createTemplatePreview());
       setTemplateSaveTarget(target);
       setTemplateSaveOpen(true);
@@ -5364,7 +5700,7 @@ function deletePage(pageId) {
 
   async function persistTemplate(name, category) {
     if (!canEditTemplates || templateSaveTarget !== "online") throw new Error("Only a verified administrator can create shared templates.");
-    const project = captureProject();
+    const project = await projectForStorage();
     await verifyTemplateAssets(project);
     if (!canEditTemplates) throw new Error("Sign in as an administrator to manage shared templates.");
     try {
@@ -5410,7 +5746,7 @@ function deletePage(pageId) {
   async function replaceTemplate(template) {
     if (template.source === "online") {
       if (!canEditTemplates) throw new Error("Sign in as an administrator to manage shared templates.");
-      const project = captureProject();
+      const project = await projectForStorage();
       await verifyTemplateAssets(project);
       await saveOnlineTemplate({ ...template, project, preview: await createTemplatePreview() }, template.id);
       await refreshTemplateList();
@@ -5419,9 +5755,11 @@ function deletePage(pageId) {
     const templates = await readTemplates();
     const existing = templates.find((item) => item.id === template.id);
     if (!existing) throw new Error("That template no longer exists. Refresh the template list and try again.");
+    await ensureProjectAssetsOrThrow(existing.project);
     await verifyTemplateAssets(existing.project);
     const preview = await createTemplatePreview();
-    const project = captureProject();
+    const project = projectForPersistence();
+    await persistProjectAssetsForSave(project);
     await verifyTemplateAssets(project);
     const updated = createTemplateRecord(
       existing.name,
@@ -5464,7 +5802,7 @@ function deletePage(pageId) {
       await verifyTemplateAssets(project);
       const workingCopy = JSON.parse(JSON.stringify(project));
       workingCopy.templateName = template.name;
-      applyProject(workingCopy, null, "");
+      await applyProject(workingCopy, null, "");
     setProjectFileHandle(null);
     setProjectFileMessage("");
     setProjectFileMessage("");
@@ -5475,10 +5813,11 @@ function deletePage(pageId) {
     const storedTemplates = await readTemplates();
     const storedTemplate = storedTemplates.find((item) => item.id === template.id);
     if (!storedTemplate) throw new Error("That template no longer exists. Refresh the gallery and try again.");
+    await ensureProjectAssetsOrThrow(storedTemplate.project);
     await verifyTemplateAssets(storedTemplate.project);
     const workingCopy = JSON.parse(JSON.stringify(storedTemplate.project));
     workingCopy.templateName = storedTemplate.name;
-    applyProject(workingCopy, null, "");
+    await applyProject(workingCopy, null, "");
     setProjectFileHandle(null);
     setProjectFileMessage("");
     setProjectFileMessage("");
@@ -5511,12 +5850,14 @@ function deletePage(pageId) {
     finally { setAdminLoginBusy(false); }
   }
 
-  function updateProject(projectId) {
+  async function updateProject(projectId) {
     const projects = readProjects();
     const existing = projects.find((project) => project.id === projectId);
     if (!existing) throw new Error("That saved project no longer exists. Refresh the project list and try again.");
-    const updated = createProjectRecord(existing.name, captureProject(), existing.id);
-    const nextProjects = projects.map((project) => project.id === projectId ? updated : project);
+    const project = projectForPersistence();
+    await persistProjectAssetsForSave(project);
+    const updated = createProjectRecord(existing.name, project, existing.id);
+    const nextProjects = projects.map((item) => item.id === projectId ? updated : item);
     writeProjects(nextProjects);
     setSavedProjects(nextProjects);
     setActiveProjectId(updated.id);
@@ -5555,6 +5896,7 @@ function deletePage(pageId) {
     setSavedProjects(projects);
     setProjectStorageError(error);
     setProjectDialogOpen(true);
+    if (!error) void migrateLegacySavedProjects(projects);
   }
 
   function saveProject() {
@@ -5563,26 +5905,27 @@ function deletePage(pageId) {
 
   async function saveProjectAs() {
     const snapshot = projectSnapshot;
-    const contents = serializeProjectFile(JSON.parse(snapshot));
     try {
+      const project = projectForPersistence();
       const handle = await chooseProjectSaveHandle(window, suggestedProjectFileName(activeProjectName || templateName));
       if (handle) {
         const existing = await handle.getFile();
         if (existing.size > 0 && !window.confirm(`Replace the existing file "${existing.name}"?`)) return;
-        await writeProjectFileHandle(handle, contents);
+        await writeProjectFileWithAssetsToHandle(handle, project);
         setProjectFileHandle(handle);
         setProjectFileBaseline(snapshot);
-        const recovery = writeProjectRecovery(JSON.parse(snapshot), { fileHandleKey: "current" });
+        const recovery = await writeRecoveryForCurrentProject("current");
         setProjectRecoveryStatus(recovery.saved ? "Recovery saved locally" : recovery.error);
         try { await storeProjectFileHandle(handle); }
         catch { setProjectFileMessage("Saved to the selected file. This browser could not remember its file connection for later."); return; }
         setProjectFileMessage("Saved to the selected project file.");
         return;
       }
-      const name = downloadProjectFile(contents, suggestedProjectFileName(activeProjectName || templateName), window);
+      const blob = await collectProjectFileBlob(project);
+      const name = downloadProjectBlob(blob, suggestedProjectFileName(activeProjectName || templateName), window);
       setProjectFileHandle(null);
       setProjectFileBaseline(snapshot);
-      const recovery = writeProjectRecovery(JSON.parse(snapshot), { fileHandleKey: null });
+      const recovery = await writeRecoveryForCurrentProject(null);
       setProjectRecoveryStatus(recovery.saved ? "Recovery saved locally" : recovery.error);
       setProjectFileMessage(`Downloaded ${name}. This browser cannot reconnect to the downloaded file; use Save As for future saves.`);
     } catch (error) {
@@ -5594,22 +5937,23 @@ function deletePage(pageId) {
     if (!projectFileHandle) { await saveProjectAs(); return; }
     const snapshot = projectSnapshot;
     try {
-      await writeProjectFileHandle(projectFileHandle, serializeProjectFile(JSON.parse(snapshot)));
+      await writeProjectFileWithAssetsToHandle(projectFileHandle, projectForPersistence());
       setProjectFileBaseline(snapshot);
-      const recovery = writeProjectRecovery(JSON.parse(snapshot), { fileHandleKey: "current" });
+      const recovery = await writeRecoveryForCurrentProject("current");
       setProjectRecoveryStatus(recovery.saved ? "Recovery saved locally" : recovery.error);
       setProjectFileMessage("Saved to the selected project file.");
     } catch (error) { setProjectFileMessage(error.message || "The project file could not be saved. Use Save As to choose it again."); }
   }
   async function openProjectSelection(file, handle = null) {
     try {
-      const project = await readProjectFile(file);
+      const parsedProject = await readProjectFile(file);
       if (!confirmProjectReplacement(hasUnsavedProjectChanges)) return;
-      applyProject(project);
+      const project = materializeProjectDataUrls(parsedProject);
+      await applyProject(project);
       setProjectFileHandle(handle);
       baselinePendingRef.current = true;
       setProjectFileBaseline(undefined);
-      const recovery = writeProjectRecovery(project, { fileHandleKey: handle ? "current" : null });
+      const recovery = await writeProjectRecovery(project, { fileHandleKey: handle ? "current" : null });
       setProjectRecoveryStatus(recovery.saved ? "Recovery saved locally" : recovery.error);
       setProjectFileMessage(handle ? `Opened ${file.name}.` : `Opened ${file.name}; use Save As to save changes to a file.`);
       try { await storeProjectFileHandle(handle); } catch { /* Current session can still use the selected handle. */ }
@@ -5709,9 +6053,11 @@ function deletePage(pageId) {
     }, 0);
   }
 
-  function applyProject(project, projectId = null, projectName = "") {
+  async function applyProject(project, projectId = null, projectName = "") {
     if (!project || typeof project !== "object") throw new Error("This project file does not contain a valid poster.");
-    const projectFields = new Set(["version", "canvasSize", "customWidth", "customHeight", "documentMeta", "background", "backgroundMode", "backgroundImage", "backgroundGradientColors", "backgroundGradientThirdEnabled", "backgroundGradientAngle", "selectedIslamicBackgroundId", "backgroundOverlayEnabled", "backgroundOverlayOpacity", "objects", "guidelines", "pages", "currentPageId", "templateName", "snapGridEnabled"]);
+    project = materializeProjectDataUrls(project);
+    await ensureProjectAssetsOrThrow(project);
+    const projectFields = new Set(["version", "canvasSize", "customWidth", "customHeight", "documentMeta", "colorSettings", "background", "backgroundMode", "backgroundImage", "backgroundGradientColors", "backgroundGradientThirdEnabled", "backgroundGradientAngle", "selectedIslamicBackgroundId", "backgroundOverlayEnabled", "backgroundOverlayOpacity", "objects", "guidelines", "pages", "currentPageId", "templateName", "snapGridEnabled"]);
     projectExtrasRef.current = Object.fromEntries(Object.entries(project).filter(([key]) => !projectFields.has(key)));
     if (Array.isArray(project.customFonts)) {
       project.customFonts.forEach((font) => {
@@ -5733,6 +6079,7 @@ function deletePage(pageId) {
     const documentMeta = readProjectDocumentMeta(project);
     setSizeUnit(documentMeta.sizeUnit);
     setPrintDpi(documentMeta.printDpi);
+    setColorSettings(ensureDocumentColorSettings(project.colorSettings));
     setDimensionError("");
     setBackground(project.background || "#ffffff");
     setBackgroundMode(project.backgroundMode || "solid");
@@ -5768,9 +6115,12 @@ function deletePage(pageId) {
       ? importedPages.find((page) => String(page.id) === String(project.currentPageId)).id
       : importedPages[0].id;
     const activePage = importedPages.find((page) => page.id === pageId);
-    setPages(importedPages);
+    const activeObjects = Array.isArray(project.pages) && project.pages.length
+      ? (activePage.objects.length || !importedObjects.length ? activePage.objects : importedObjects)
+      : importedObjects;
+    setPages(importedPages.map((page) => (page === activePage ? { ...page, objects: activeObjects } : page)));
     setCurrentPageId(pageId);
-    setObjects(Array.isArray(project.pages) && project.pages.length ? activePage.objects : importedObjects);
+    setObjects(activeObjects);
     setSelectedId(null);
     setSelectedIds([]);
     changePathDraft(null);
@@ -5781,27 +6131,34 @@ function deletePage(pageId) {
     setGroupEditGroupId(null);
     setHistory([]);
     setRedoStack([]);
+    pageHistoryRef.current.clear();
+    pageRedoHistoryRef.current.clear();
     setTemplateName(project.templateName || "Create New Poster");
     setSnapGridEnabled(project.snapGridEnabled ?? true);
     setActiveProjectId(projectId);
     setActiveProjectName(projectName);
     setEditor(true);
     setProjectDialogOpen(false);
+    const keepRefs = collectImageRefsFromProject(project);
+    for (const ref of collectImageRefsFromObjects(objectClipboardRef.current)) keepRefs.add(ref);
+    pruneImageAssets(keepRefs);
   }
 
   useEffect(() => {
-    let active = true;
-    if (recoveryPromptHandledRef.current) return undefined;
-    recoveryPromptHandledRef.current = true;
+    const generation = recoveryCheckGenerationRef.current + 1;
+    recoveryCheckGenerationRef.current = generation;
+    const isCurrent = () => recoveryCheckGenerationRef.current === generation;
     const checkRecovery = async () => {
       let record = null;
       let recoveryReadFailed = false;
-      try { record = readProjectRecovery(); }
+      try { record = await readProjectRecovery(); }
       catch (error) {
+        if (!isCurrent()) return;
         recoveryReadFailed = true;
         setProjectRecoveryStatus(error.message || "Local recovery could not be read.");
         skipRecoveryWriteRef.current = true;
       }
+      if (!isCurrent()) return;
       if (record) {
         let recoveryProject;
         try { recoveryProject = parseProjectFile(JSON.stringify(record.project)); }
@@ -5811,15 +6168,29 @@ function deletePage(pageId) {
           setProjectRecoveryReady(true);
           return;
         }
+        if (recoveryPromptHandledRef.current) {
+          setProjectRecoveryReady(true);
+          return;
+        }
+        recoveryPromptHandledRef.current = true;
         const recover = window.confirm("A locally recovered poster is available. Restore it now?");
         if (recover) {
-          applyProject(recoveryProject, null, "Recovered poster");
+          try {
+            await applyProject(recoveryProject, null, "Recovered poster");
+          } catch (error) {
+            if (!isCurrent()) return;
+            setProjectRecoveryStatus(error.message || "The local recovery copy could not be restored.");
+            skipRecoveryWriteRef.current = true;
+            setProjectRecoveryReady(true);
+            return;
+          }
+          if (!isCurrent()) return;
           baselinePendingRef.current = false;
           setProjectFileBaseline("");
           setProjectFileHandle(null);
           if (record.fileHandleKey === "current") {
             try { setProjectFileHandle(await restoreProjectFileHandle()); }
-            catch { setProjectFileMessage("The saved file connection could not be restored. Use Save As to choose the file again."); }
+            catch { if (isCurrent()) setProjectFileMessage("The saved file connection could not be restored. Use Save As to choose the file again."); }
           }
           setProjectRecoveryStatus("Recovered locally; save to a project file when ready.");
         } else {
@@ -5829,12 +6200,14 @@ function deletePage(pageId) {
       } else if (!recoveryReadFailed) {
         setProjectRecoveryStatus("Recovery will save on this device.");
       }
-      if (active) {
+      if (isCurrent()) {
         setProjectRecoveryReady(true);
       }
     };
     void checkRecovery();
-    return () => { active = false; };
+    return () => {
+      if (recoveryCheckGenerationRef.current === generation) recoveryCheckGenerationRef.current = generation + 1;
+    };
   }, []);
   useEffect(() => {
     if (!projectRecoveryReady || !baselinePendingRef.current) return;
@@ -5848,23 +6221,27 @@ function deletePage(pageId) {
         skipRecoveryWriteRef.current = false;
         return;
       }
-      const result = writeProjectRecovery(JSON.parse(projectSnapshot), { fileHandleKey: projectFileHandle ? "current" : null });
-      setProjectRecoveryStatus(result.saved ? "Recovery saved locally" : result.error);
+      void writeRecoveryForCurrentProject(projectFileHandle ? "current" : null)
+        .then((result) => setProjectRecoveryStatus(result.saved ? "Recovery saved locally" : result.error));
     }, 850);
     return () => window.clearTimeout(timer);
   }, [projectSnapshot, projectFileHandle, editor, projectRecoveryReady]);
 
-  function downloadProjectBackup() {
-    const blob = new Blob([JSON.stringify(captureProject(), null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    const safeName = Array.from(activeProjectName || templateName || "islamic-poster", (character) => (
-      /[<>:"/\\|?*]/.test(character) || character.charCodeAt(0) < 32 ? "-" : character
-    )).join("");
-    link.download = `${safeName}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
+  async function downloadProjectBackup() {
+    try {
+      const blob = await collectProjectJsonBlob(captureProject());
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      const safeName = Array.from(activeProjectName || templateName || "islamic-poster", (character) => (
+        /[<>:"/\\|?*]/.test(character) || character.charCodeAt(0) < 32 ? "-" : character
+      )).join("");
+      link.download = `${safeName}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      setProjectFileMessage(error.message || "The project backup could not be created.");
+    }
   }
 
 
@@ -5955,7 +6332,7 @@ function deletePage(pageId) {
       image.onerror = () => resolve(null);
       image.src = object.type === "shape"
         ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(getShapeSvgMarkup(object.shape, object.color))}`
-        : object.src;
+        : resolveImageSource(object.src);
     }));
     const pendingTextFillImages = outputObjects.filter((object) => object.type === "text" && object.fillMode === "image" && object.imageFillSrc);
     const textFillImages = pendingTextFillImages.map((object) => new Promise((resolve) => {
@@ -5963,7 +6340,7 @@ function deletePage(pageId) {
       image.crossOrigin = "anonymous";
       image.onload = () => resolve({ object, image });
       image.onerror = () => resolve(null);
-      image.src = object.imageFillSrc;
+      image.src = resolveImageSource(object.imageFillSrc);
     }));
     const fontLoads = outputObjects.filter((object) => object.type === "text").map((object) => {
       const font = `${object.italic ? "italic " : ""}${object.fontWeight ?? (object.bold ? 700 : 400)} ${object.fontSize * scaleX}px ${resolveTextFontFamily(object.fontFamily)}`;
@@ -6317,7 +6694,8 @@ function deletePage(pageId) {
     });
   }
 
-  function renderCanvasObject(object, interactive) {
+  function renderCanvasObject(sourceObject, interactive) {
+    const object = colorSettings.mode === "cmyk" ? applyProofColors(sourceObject, proofColors, cmykDisplayColors) : sourceObject;
     const vectorShape = object.type === "shape" && (object.shape === "custom" || primitiveVectorShapes.includes(object.shape) || islamicShapes.some((shape) => shape.id === object.shape));
     const imageCrop = object.type === "image" && object.crop ? normalizeCropRect(object.crop) : null;
     const imageAspectRatio = imageCrop
@@ -6425,8 +6803,8 @@ function deletePage(pageId) {
           </svg>}
           {object.type === "shape" && !vectorShape && <span className={`canvas-shape shape-${object.shape ?? "line"}`} style={{ width: `${object.width ?? 140}px`, height: `${object.height ?? 16}px`, backgroundColor: object.shape === "circle-outline" ? "transparent" : object.color, borderColor: object.color }} />}
           {object.type === "image" && (imageCrop ? <div className="canvas-image-viewport" style={{ aspectRatio: imageAspectRatio }}>
-            <img className="canvas-image canvas-image--cropped" src={object.src} alt="Cropped poster element" style={{ left: `${-imageCrop.x / imageCrop.width * 100}%`, top: `${-imageCrop.y / imageCrop.height * 100}%`, width: `${100 / imageCrop.width}%`, height: `${100 / imageCrop.height}%`, filter: imageFiltersToCss(object.imageFilters) }} />
-          </div> : <img className="canvas-image" src={object.src} alt="Uploaded poster element" style={{ filter: imageFiltersToCss(object.imageFilters) }} />)}
+            <img className="canvas-image canvas-image--cropped" src={resolveDisplayImageSource(object.src, estimatedWidth * canvasZoom * (window.devicePixelRatio || 1))} alt="Cropped poster element" decoding="async" style={{ left: `${-imageCrop.x / imageCrop.width * 100}%`, top: `${-imageCrop.y / imageCrop.height * 100}%`, width: `${100 / imageCrop.width}%`, height: `${100 / imageCrop.height}%`, filter: imageFiltersToCss(object.imageFilters) }} />
+          </div> : <img className="canvas-image" src={resolveDisplayImageSource(object.src, estimatedWidth * canvasZoom * (window.devicePixelRatio || 1))} alt="Uploaded poster element" decoding="async" style={{ filter: imageFiltersToCss(object.imageFilters) }} />)}
         </div>
         {selected && !object.locked && !rotationMode && resizeCorners.map((corner) => (
           <button
@@ -6518,6 +6896,7 @@ function deletePage(pageId) {
             <details id="editor-menu-vector" className="editor-menu" open={openEditorMenuId === "editor-menu-vector"} onClick={closeEditorMenuAfterAction}>
               <summary title="Draw, edit nodes and combine vector shapes" onClick={toggleEditorMenu}><ToolIcon name="vector" />Vector</summary>
               <div className="editor-menu-panel editor-menu-panel-wide vector-menu-panel">
+                {renderPageTabs(true)}
                 {renderColorPalette(true)}
                 <div className="vector-tool-row">
                   <button type="button" className={activeTool === "select" ? "is-current" : ""} onClick={() => { setActiveTool("select"); changePathDraft(null); }}>Select</button>
@@ -6682,11 +7061,11 @@ function deletePage(pageId) {
                 <p className="project-file-state" role="status">File: {hasUnsavedProjectChanges ? "Unsaved changes" : projectFileHandle ? "Saved" : "Not saved to a project file"}</p>
                 {projectFileMessage && <p className="project-file-message" role="status">{projectFileMessage}</p>}
                 <p className="project-file-state" role="status">{projectRecoveryStatus}</p>
-                <button type="button" onClick={addPage}>Add Page</button>
+                <button type="button" className="mobile-page-add" onClick={addPage}>Add Page</button>
                 <label className="editor-menu-label">Pages</label>
                 {pages.map((page) => (
                   <div className="editor-page-row" key={page.id}>
-                    <button type="button" className={currentPageId === page.id ? "is-current" : ""} onClick={() => setCurrentPageId(page.id)}>{page.name}</button>
+                    <button type="button" className={currentPageId === page.id ? "is-current" : ""} onClick={() => switchPage(page.id)}>{page.name}</button>
                     <button type="button" aria-label={`Rename ${page.name}`} onClick={() => renamePage(page.id)}><ToolIcon name="edit" size={14} /></button>
                     <button type="button" aria-label={`Delete ${page.name}`} disabled={pages.length === 1} onClick={() => deletePage(page.id)}><ToolIcon name="delete" size={14} /></button>
                   </div>
@@ -6797,7 +7176,6 @@ function deletePage(pageId) {
             <span className="editor-command-item"><button id="command-fit-workspace" type="button" title="Fit complete workspace" aria-label="Fit Workspace" onClick={fitWorkspaceInView}><ToolIcon name="workspace" /></button><label className="command-label" htmlFor="command-fit-workspace">Workspace</label></span>
             <span className="editor-command-item"><button id="command-actual-size" type="button" title="Show document at actual pixel size" aria-label="Actual size" onClick={zoomCanvasToActualSize}><span className="command-symbol" aria-hidden="true">1:1</span></button><label className="command-label" htmlFor="command-actual-size">Actual</label></span>
             <span className="command-divider" />
-            <span className="editor-command-item"><button id="command-add-page" type="button" title="Add a page" aria-label="Add Page" onClick={addPage}><ToolIcon name="new" /></button><label className="command-label" htmlFor="command-add-page">Add Page</label></span>
             <span className="editor-command-item"><button id="command-page-setup" type="button" className="page-setup-action" title="Document size, units, print resolution, and background" aria-label="Page Setup" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}><ToolIcon name="settings" /></button><label className="command-label" htmlFor="command-page-setup">Page Setup<small className="page-setup-meta">{pageSizeSummary} · {printDpi} DPI</small></label></span>
           </div>
         </div>
@@ -6873,7 +7251,7 @@ function deletePage(pageId) {
               <button type="button" disabled={selectedIds.length !== 2} onClick={() => createBlend()}>Create Blend</button>
             </>}
             {activeTool === "envelope" && selectedObject?.shape === "custom" && <span className="context-object-label">Drag the four corner handles to deform the vector</span>}
-            {selectedObject && primitiveVectorShapes.includes(selectedObject.shape) && <button type="button" title="Convert the selected primitive to editable path nodes" onClick={convertSelectedToCurves}>Convert to Curves</button>}
+            {selectedObject && primitiveVectorShapes.includes(selectedObject.shape) && <button type="button" aria-label="Convert to Curves" title="Convert the selected primitive to editable path nodes" onClick={convertSelectedToCurves}><ToolIcon name="vector" /></button>}
             {selectedObject?.shape === "custom" && activeTool !== "envelope" && <button type="button" title="Deform this custom vector with four envelope corners" onClick={activateEnvelopeTool}>Envelope</button>}
             {selectedObject ? <>
               <span className="context-object-label">{selectedIds.length > 1 ? `${selectedIds.length} objects` : `${selectedObject.type} selected`}</span>
@@ -6897,16 +7275,16 @@ function deletePage(pageId) {
                   <label title="Text letter spacing"><ToolIcon name="letterSpacing" /><input aria-label="Selected text letter spacing" type="number" min="-20" max="50" step="0.1" value={selectedObject.letterSpacing ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ letterSpacing: Math.max(-20, Math.min(50, Number(event.target.value) || 0)) })} /><small>px</small></label>
                 </>}
                 {selectedObject.color && <label className="context-color" title="Object fill color"><ToolIcon name="fill" /><input type="color" aria-label="Selected object color" value={selectedObject.color} onFocus={saveHistory} onChange={(event) => updateSelected({ color: event.target.value })} /></label>}
-                {selectedObject.color && <button type="button" title="Open Fill settings" onClick={() => { setDockerTab("fill"); setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}>Fill settings</button>}
+                {selectedObject.color && <button type="button" aria-label="Fill settings" title="Open Fill settings" onClick={() => { setDockerTab("fill"); setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}><ToolIcon name="fill" /></button>}
                 {selectedObject.strokeEnabled !== false && <label title="Object outline width"><ToolIcon name="outline" /><input aria-label="Selected object outline width" type="number" min="0" max="20" step="0.5" value={selectedObject.strokeWidth ?? 1} onFocus={saveHistory} onChange={(event) => { const v = Math.max(0, Number(event.target.value) || 0); saveHistory(); updateSelected({ strokeWidth: v, strokeEnabled: v > 0 }); }} /><small>pt</small></label>}
                 {selectedObject.strokeWidth && selectedObject.strokeEnabled !== false && <label className="context-color" title="Object outline color"><ToolIcon name="outline" /><input type="color" aria-label="Selected object outline color" value={selectedObject.strokeColor} onFocus={saveHistory} onChange={(event) => updateSelected({ strokeColor: event.target.value })} /></label>}
-                {selectedObject.strokeEnabled !== false && <button type="button" title="Open Outline settings" onClick={() => { setDockerTab("outline"); setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}>Outline settings</button>}
+                {selectedObject.strokeEnabled !== false && <button type="button" aria-label="Outline settings" title="Open Outline settings" onClick={() => { setDockerTab("outline"); setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}><ToolIcon name="outline" /></button>}
                 {selectedObject.type === "image" && <>
-                  <button type="button" title="Open image settings" onClick={() => { setDockerTab("image"); setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}>Image Settings</button>
-                  <button type="button" title="Crop selected image" onClick={beginImageCrop}>Crop</button>
-                  <button type="button" title="Remove selected image background" onClick={() => setEditingImageId(selectedObject.id)}>Remove BG</button>
+                  <button type="button" aria-label="Image Settings" title="Open image settings" onClick={() => { setDockerTab("image"); setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}><ToolIcon name="image" /></button>
+                  <button type="button" aria-label="Crop" title="Crop selected image" onClick={beginImageCrop}><ToolIcon name="crop" /></button>
+                  <button type="button" aria-label="Remove background" title="Remove selected image background" onClick={() => setEditingImageId(selectedObject.id)}><ToolIcon name="image" /></button>
                 </>}
-                <button type="button" className="context-delete-action" title="Delete selected object" onClick={deleteSelectedObjects}>Delete</button>
+                <button type="button" className="context-delete-action" aria-label="Delete selected object" title="Delete selected object" onClick={deleteSelectedObjects}><ToolIcon name="delete" /></button>
               </>}
               {selectedIds.length > 1 && <>
                 <button type="button" title="Group selected objects" onClick={groupSelected}>Group</button>
@@ -7008,9 +7386,9 @@ function deletePage(pageId) {
                 />
                 {guidePlacementAxis && <div className="guideline-placement-status" role="status">{`Tap or click the workspace to place a ${guidePlacementAxis} guideline. Press Esc to cancel.`}</div>}
               <div className="workspace-plane" role="group" aria-label="Pasteboard workspace" data-workspace-extent={WORKSPACE_EXTENT} style={{ width: `${workspaceCanvas.width}px`, height: `${workspaceCanvas.height}px`, transform: "translate(-50%, -50%)" }}>
-          <div ref={canvasRef} className={`poster-canvas tool-${activeTool}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: background, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) dragRef.current = null; blendPreviewRef.current = null; setSelectionMarquee(null); setShapeDraftState(null); envelopeDragRef.current = null; }}>
+          <div ref={canvasRef} className={`poster-canvas tool-${activeTool}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: displayBackground, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) dragRef.current = null; blendPreviewRef.current = null; setSelectionMarquee(null); setShapeDraftState(null); envelopeDragRef.current = null; }}>
                 <div className="poster-artwork">
-                  {activeBackgroundImage && <img className="poster-background-image" src={activeBackgroundImage} alt="" draggable="false" />}
+                  {displayBackgroundImage && <img className="poster-background-image" src={displayBackgroundImage} alt="" draggable="false" decoding="async" />}
                   {backgroundOverlayEnabled && <div className="poster-background-overlay" style={{ opacity: backgroundOverlayOpacity / 100 }} />}
                   {renderableObjects
                     .filter((object) => !(object.type === "text" && object.id === canvasTextEdit?.objectId))
@@ -7289,11 +7667,13 @@ function deletePage(pageId) {
                 <summary>Fill</summary>
                 <label className="field-label" htmlFor="fill-mode">Fill type</label>
                 <select id="fill-mode" className="font-select" value={selectedObject.fillMode ?? "solid"} onChange={(event) => updateSelected({ fillMode: event.target.value })}><option value="solid">Solid</option><option value="gradient">Gradient</option><option value="image">Image</option></select>
-                {(selectedObject.fillMode ?? "solid") === "solid" ? <label className="field-label color-label">Text color<input type="color" value={selectedObject.color ?? "#17352c"} onPointerDown={saveHistory} onChange={(event) => updateSelected({ color: event.target.value })} /></label> : selectedObject.fillMode === "gradient" ? <>
+                {(selectedObject.fillMode ?? "solid") === "solid" ? <><label className="field-label color-label">Text color<input type="color" value={selectedObject.color ?? "#17352c"} onPointerDown={saveHistory} onChange={(event) => updateSelected({ color: event.target.value })} /></label>{renderNativeCmykFields("color")}</> : selectedObject.fillMode === "gradient" ? <>
                   <label className="field-label color-label">Gradient color 1<input type="color" value={selectedObject.gradientColor1 ?? "#e7c36f"} onChange={(event) => updateSelected({ gradientColor1: event.target.value })} /></label>
+                  {renderNativeCmykFields("gradientColor1")}
                   <label className="field-label color-label">Gradient color 2<input type="color" value={selectedObject.gradientColor2 ?? "#a97826"} onChange={(event) => updateSelected({ gradientColor2: event.target.value })} /></label>
+                  {renderNativeCmykFields("gradientColor2")}
                   <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.gradientColor3Enabled)} onChange={(event) => updateSelected({ gradientColor3Enabled: event.target.checked })} />Use third color</label>
-                  {selectedObject.gradientColor3Enabled && <label className="field-label color-label">Gradient color 3<input type="color" value={selectedObject.gradientColor3 ?? "#ffffff"} onChange={(event) => updateSelected({ gradientColor3: event.target.value })} /></label>}
+                  {selectedObject.gradientColor3Enabled && <><label className="field-label color-label">Gradient color 3<input type="color" value={selectedObject.gradientColor3 ?? "#ffffff"} onChange={(event) => updateSelected({ gradientColor3: event.target.value })} /></label>{renderNativeCmykFields("gradientColor3")}</>}
                   <label className="field-label" htmlFor="gradient-angle">Gradient angle <span>{selectedObject.gradientAngle ?? 0}°</span></label>
                   <input id="gradient-angle" className="size-range" type="range" min="-180" max="180" value={selectedObject.gradientAngle ?? 0} onChange={(event) => updateSelected({ gradientAngle: Number(event.target.value) })} />
                 </> : <>
@@ -7328,6 +7708,7 @@ function deletePage(pageId) {
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.strokeEnabled)} onChange={(event) => { saveHistory(); updateSelected({ strokeEnabled: event.target.checked }); }} />Enable outline</label>
                 {selectedObject.strokeEnabled && <>
                   <label className="field-label color-label">Outline color<input type="color" value={selectedObject.strokeColor ?? "#442d0b"} onPointerDown={saveHistory} onChange={(event) => updateSelected({ strokeColor: event.target.value })} /></label>
+                  {renderNativeCmykFields("strokeColor")}
                   <label className="field-label" htmlFor="stroke-width">Stroke width <span>{selectedObject.strokeWidth ?? 2}px</span></label>
                   <input id="stroke-width" className="size-range" type="range" min="0" max="12" step="0.5" value={selectedObject.strokeWidth ?? 2} onPointerDown={saveHistory} onChange={(event) => updateSelected({ strokeWidth: Number(event.target.value) })} />
                   <label className="field-label" htmlFor="stroke-line-join">Corner style</label>
@@ -7406,10 +7787,12 @@ function deletePage(pageId) {
               <details className="text-section" data-docker-section="shape">
                 <summary>Shape</summary>
               <label className="field-label color-label">Shape color<input type="color" value={selectedObject.color ?? "#d5ad62"} onPointerDown={saveHistory} onChange={(event) => updateSelected({ color: event.target.value })} /></label>
+              {renderNativeCmykFields("color")}
               {(selectedObject.shape === "custom" || primitiveVectorShapes.includes(selectedObject.shape)) && <>
                 <label className="effect-toggle"><input type="checkbox" checked={selectedObject.fillEnabled !== false} onChange={(event) => updateSelected({ fillEnabled: event.target.checked })} />Fill enabled</label>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.strokeEnabled)} onChange={(event) => updateSelected({ strokeEnabled: event.target.checked })} />Stroke enabled</label>
                 <label className="field-label color-label">Stroke color<input type="color" value={selectedObject.strokeColor ?? "#17352c"} onPointerDown={saveHistory} onChange={(event) => updateSelected({ strokeColor: event.target.value })} /></label>
+                {renderNativeCmykFields("strokeColor")}
                 <label className="field-label" htmlFor="custom-stroke-width">Stroke width <span>{selectedObject.strokeWidth ?? 1}</span></label>
                 <input id="custom-stroke-width" className="size-range" type="range" min="0.5" max="12" step="0.5" value={selectedObject.strokeWidth ?? 1} onChange={(event) => updateSelected({ strokeWidth: Number(event.target.value) })} />
                 <label className="field-label" htmlFor="vector-fill-opacity">Fill opacity <span>{selectedObject.fillOpacity == null ? 100 : Math.round(selectedObject.svgImported ? selectedObject.fillOpacity * 100 : selectedObject.fillOpacity)}%</span></label>
@@ -7528,11 +7911,17 @@ function deletePage(pageId) {
           </aside>
           </aside>
           {flyoutPortal}
-          <aside className="desktop-color-rail" aria-label="Desktop color palette">{renderColorPalette()}</aside>
+          <aside className="desktop-color-rail" aria-label="Desktop color palette">
+            {renderColorPalette()}
+          </aside>
+        </div>
+        <div className="editor-workspace-footer">
+          <div className="workspace-page-tabs">{renderPageTabs()}</div>
+          <section className="document-used-colors" aria-label="Document used colors"><span>Used colors</span><div className="document-used-colors-list">{collectArtworkColors(pages.flatMap((page) => String(page.id) === String(currentPageId) ? objects : page.objects ?? []), [background, ...backgroundGradientColors]).map((color) => <button key={color} type="button" aria-label={`Apply ${color} to ${paletteTarget}`} title={`${color} · Apply ${paletteTarget}`} style={{ "--swatch-color": getDisplayColor(color) }} onClick={() => applyPaletteColor(color)} />)}</div></section>
         </div>
         {documentSizeOpen && <div className="document-size-backdrop" role="presentation">
           <section className="document-size-dialog" role="dialog" aria-modal="true" aria-labelledby="document-size-title">
-            <header className="document-size-header"><div><span>DOCUMENT</span><h2 id="document-size-title">Page Setup</h2><p>Page size, print resolution, units, and background</p></div><button type="button" aria-label="Close Page Setup" onClick={closePageSetup}>×</button></header>
+            <header className="document-size-header"><div><span>DOCUMENT</span><h2 id="document-size-title">Page Setup</h2><p>Page size, print resolution, units, color, and background</p></div><button type="button" aria-label="Close Page Setup" onClick={closePageSetup}>×</button></header>
             <div className="size-picker mobile-size-picker">
               <label htmlFor="mobile-canvas-size">Canvas size<select id="mobile-canvas-size" value={canvasSize} onChange={(event) => { changeCanvasSize(event.target.value); if (window.matchMedia(COMPACT_EDITOR_QUERY).matches && event.target.value !== "Custom") setDocumentSizeOpen(false); }}>{Object.keys(canvasSizes).map((size) => <option key={size}>{size}</option>)}<option value="Custom">Custom dimensions</option></select></label>
               <label htmlFor="page-orientation">Orientation<select id="page-orientation" aria-label="Page orientation" value={pageOrientation} onChange={(event) => updatePageOrientation(event.target.value)}><option value="portrait">Portrait</option><option value="landscape">Landscape</option><option value="square">Square</option></select></label>
@@ -7542,6 +7931,22 @@ function deletePage(pageId) {
               <label htmlFor="mobile-print-dpi">Print resolution<select id="mobile-print-dpi" value={printDpi} onChange={(event) => setPrintDpi(Number(event.target.value))}><option value="150">150 DPI</option><option value="300">300 DPI</option><option value="600">600 DPI</option></select></label>
               <span className="size-picker-print">Print export: {previewExportDimensions.width} × {previewExportDimensions.height} px at {Math.round(previewExportDimensions.effectiveDpi)} DPI{previewExportDimensions.wasLimited ? " (memory limit applied)" : ""}</span><small className="size-picker-help">Editor dimensions use 96 CSS pixels per inch. Print resolution changes export pixels, not the editor canvas.</small>{dimensionError && <span className="size-picker-error" role="alert">{dimensionError}</span>}
             </div>
+            <section className="page-setup-color">
+              <h3>Color &amp; Soft Proof</h3>
+              <div className="page-setup-color-fields">
+                <label htmlFor="document-color-mode">Color mode<select id="document-color-mode" value={colorSettings.mode} onChange={(event) => changeDocumentColorMode(event.target.value)}><option value="rgb">RGB</option><option value="cmyk">CMYK soft proof</option></select></label>
+                {colorSettings.mode === "cmyk" && <>
+                  <label htmlFor="cmyk-icc-profile">CMYK ICC profile<select id="cmyk-icc-profile" value={colorSettings.profileId ?? ""} onChange={(event) => setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), profileId: event.target.value || null }))}><option value="" disabled>Choose a CMYK profile</option>{iccProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></label>
+                  <label htmlFor="cmyk-rendering-intent">Rendering intent<select id="cmyk-rendering-intent" value={colorSettings.renderingIntent} onChange={(event) => setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), renderingIntent: event.target.value }))}>{[["relative", "Relative colorimetric"], ["perceptual", "Perceptual"], ["saturation", "Saturation"], ["absolute", "Absolute colorimetric"]].map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>
+                  <label htmlFor="cmyk-proofing-intent">Proofing intent<select id="cmyk-proofing-intent" value={colorSettings.proofingIntent} onChange={(event) => setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), proofingIntent: event.target.value }))}>{[["relative", "Relative colorimetric"], ["perceptual", "Perceptual"], ["saturation", "Saturation"], ["absolute", "Absolute colorimetric"]].map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>
+                  <label className="effect-toggle"><input type="checkbox" checked={colorSettings.blackPointCompensation !== false} onChange={(event) => setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), blackPointCompensation: event.target.checked }))} />Black point compensation</label>
+                  <button type="button" className="page-setup-color-import" onClick={() => cmykProfileInputRef.current?.click()}>Import CMYK ICC profile</button>
+                  <input ref={cmykProfileInputRef} type="file" accept=".icc,.icm" hidden aria-label="Import CMYK ICC profile" onChange={importCmykProfile} />
+                </>}
+              </div>
+              <small className="page-setup-color-status" role="status">{proofStatus}{colorSettings.mode === "cmyk" && proofMetrics ? ` · proof ${proofMetrics.elapsedMs.toFixed(1)} ms · cache ${proofMetrics.cacheSize}` : ""}</small>
+              <small className="size-picker-help">CMYK soft proof changes the editor preview only. Original HEX artwork colors and PDF export are unchanged; switch back to RGB to restore the exact screen colors.</small>
+            </section>
             <section className="page-setup-background">
             <details
               className="text-section background-properties"
@@ -7617,7 +8022,7 @@ function deletePage(pageId) {
           </div>
         )}        {editingImageId != null && objects.find((object) => object.id === editingImageId)?.type === "image" && (
           <BackgroundRemover
-            imageSrc={objects.find((object) => object.id === editingImageId).src}
+            imageSrc={resolveImageSource(objects.find((object) => object.id === editingImageId).src)}
             onApply={applyImageEdit}
             onCancel={() => setEditingImageId(null)}
           />
@@ -7630,7 +8035,7 @@ function deletePage(pageId) {
             initialError={projectStorageError}
             onClose={() => setProjectDialogOpen(false)}
             onSave={persistProject}
-            onOpen={(project) => { if (!confirmProjectReplacement(hasUnsavedProjectChanges)) return; applyProject(project.project, project.id, project.name); setProjectFileHandle(null); setProjectFileMessage(""); setProjectFileBaseline(undefined); baselinePendingRef.current = true; }}
+            onOpen={async (project) => { if (!confirmProjectReplacement(hasUnsavedProjectChanges)) return; try { await applyProject(project.project, project.id, project.name); } catch (error) { setProjectFileMessage(error.message || "This saved project could not be opened."); return; } setProjectFileHandle(null); setProjectFileMessage(""); setProjectFileBaseline(undefined); baselinePendingRef.current = true; }}
             onUpdate={updateProject}
             onRename={renameProject}
             onDelete={deleteProject}
@@ -7668,7 +8073,7 @@ function deletePage(pageId) {
         )}
         {cropImageId && findObject(objects, cropImageId)?.type === "image" && (
           <ImageCropEditor
-            src={findObject(objects, cropImageId).src}
+            src={resolveImageSource(findObject(objects, cropImageId).src)}
             initialCrop={findObject(objects, cropImageId).crop}
             onApply={applyImageCrop}
             onCancel={() => setCropImageId(null)}

@@ -49,6 +49,27 @@ test("template validation rejects temporary blob URLs without mutating saved dat
   }), /not stored as persistent image data/);
 });
 
+test("template validation accepts asset refs and embedded images but rejects empty asset refs", () => {
+  const assetProject = {
+    backgroundImage: "asset:img-bg",
+    objects: [
+      { id: "image-1", type: "image", src: "asset:img-main" },
+      { id: "text-1", type: "text", fillMode: "image", imageFillSrc: "asset:img-fill" },
+      { id: "group-1", type: "group", children: [{ id: "image-2", type: "image", src: "data:image/png;base64,AA==" }] },
+    ],
+    pages: [{ id: 1, objects: [] }],
+  };
+  assert.doesNotThrow(() => validateTemplateProject(assetProject));
+  const record = createTemplateRecord("Asset Template", "Occasions", assetProject, "data:image/png;base64,AA==", "template-asset");
+  assert.equal(record.project.objects[0].src, "asset:img-main");
+  assert.throws(() => validateTemplateProject({
+    objects: [{ id: "image-1", type: "image", src: "asset:" }],
+  }), /not stored as persistent image data/);
+  assert.throws(() => validateTemplateProject({
+    objects: [{ id: "image-1", type: "image", src: "https://example.com/a.png" }],
+  }), /not stored as persistent image data/);
+});
+
 test("invalid template names and preview data are rejected", () => {
   assert.throws(() => createTemplateRecord(" ", "Other", project, "data:image/png;base64,AA=="), /template name/);
   assert.throws(() => createTemplateRecord("Design", "Other", project, "blob:preview"), /persistent preview/);
