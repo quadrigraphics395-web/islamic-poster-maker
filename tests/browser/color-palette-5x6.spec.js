@@ -22,21 +22,21 @@ test.describe('Color Palette - 5x6 Color Family Flyout', () => {
     return shape.locator('.canvas-primitive-vector rect');
   }
 
-  test('desktop toolbar and toolbox controls are 19px square and remain usable', async ({ page }, testInfo) => {
+  test('desktop command toolbar icons are compact and toolbox controls remain usable', async ({ page }, testInfo) => {
     const commandButtons = page.locator('.editor-command-actions .editor-command-item > button');
     const toolboxButtons = page.locator('.editor-toolbox > button');
     await expect(commandButtons.first()).toBeVisible();
     await expect(toolboxButtons.first()).toBeVisible();
 
-    for (const [label, buttons] of [['top actions', commandButtons], ['left toolbox', toolboxButtons]]) {
+    for (const [label, buttons, expectedSize] of [['top actions', commandButtons, 30], ['left toolbox', toolboxButtons, 19]]) {
       const boxes = await buttons.evaluateAll((elements) => elements.map((button) => {
         const rect = button.getBoundingClientRect();
         return { width: rect.width, height: rect.height };
       }));
       expect(boxes.length, `${label} button count`).toBeGreaterThan(0);
       for (const box of boxes) {
-        expect(box.width, `${label} width`).toBe(19);
-        expect(box.height, `${label} height`).toBe(19);
+        expect(box.width, `${label} width`).toBe(expectedSize);
+        expect(box.height, `${label} height`).toBe(expectedSize);
       }
 
       const iconRects = await buttons.locator('svg.tool-icon').evaluateAll((icons) => icons.map((icon) => {
@@ -47,14 +47,14 @@ test.describe('Color Palette - 5x6 Color Family Flyout', () => {
       for (const icon of iconRects) {
         expect(icon.width).toBeGreaterThan(0);
         expect(icon.height).toBeGreaterThan(0);
-        expect(icon.width).toBeLessThanOrEqual(13);
-        expect(icon.height).toBeLessThanOrEqual(13);
+        expect(icon.width).toBeLessThanOrEqual(label === 'top actions' ? 17 : 13);
+        expect(icon.height).toBeLessThanOrEqual(label === 'top actions' ? 17 : 13);
         expect(icon.x).toBeGreaterThanOrEqual(icon.parentX);
         expect(icon.y).toBeGreaterThanOrEqual(icon.parentY);
         expect(icon.x + icon.width).toBeLessThanOrEqual(icon.parentRight);
         expect(icon.y + icon.height).toBeLessThanOrEqual(icon.parentBottom);
       }
-      console.log(`${label}: ${boxes.length} button surfaces at 19x19; ${iconRects.length} contained icons`);
+      console.log(`${label}: ${boxes.length} button surfaces at ${expectedSize}x${expectedSize}; ${iconRects.length} contained icons`);
     }
 
     const zoom = page.locator('.editor-command-actions').getByRole('button', { name: 'Zoom in', exact: true });
@@ -386,7 +386,7 @@ test.describe('Color Palette - 5x6 Color Family Flyout', () => {
     expect(text).not.toContain('�');
 
     // Also check the Page Setup dialog
-    await pageSetupItem.locator('label.command-label').click();
+    await pageSetupItem.locator('button#command-page-setup').click();
     await page.waitForTimeout(500);
 
     const dialog = page.locator('.document-size-dialog, .size-picker-physical').first();

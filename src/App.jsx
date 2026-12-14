@@ -320,6 +320,14 @@ function getShapeSvgMarkup(shape, color) {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" color="${color}" fill="currentColor">${definition.svg}</svg>`;
 }
 
+function getShapeClipMarkup(shape) {
+  const definition = islamicShapes.find((item) => item.id === shape);
+  if (!definition) return null;
+  const tags = definition.svg.match(/<[^>]+>/g) ?? [];
+  const filled = tags.filter((tag) => !tag.includes('fill="none"')).join("");
+  return filled || null;
+}
+
 function colorWithOpacity(color, opacity) {
   const hex = color.replace("#", "");
   const normalized = hex.length === 3 ? [...hex].map((part) => `${part}${part}`).join("") : hex;
@@ -724,7 +732,7 @@ function drawTextObject(context, object, x, y, scaleX, scaleY, maxWidth, imageFi
   context.restore();
 }
 
-function ShapeArtwork({ shape, color, className }) {
+function ShapeArtwork({ shape, color, className, suppressStroke = false, strokeOnly = false }) {
   const definition = islamicShapes.find(
     (item) => item.id === shape
   );
@@ -743,7 +751,9 @@ function ShapeArtwork({ shape, color, className }) {
         fill: "currentColor",
       }}
       dangerouslySetInnerHTML={{
-        __html: definition.svg,
+        __html: definition.svg
+          .replace(/\s+stroke=(['"]).*?\1/gi, suppressStroke ? "" : "$&")
+          .replace(/\s+fill=(['"]).*?\1/gi, strokeOnly ? " fill=\"none\"" : "$&"),
       }}
     />
   );
@@ -1094,8 +1104,14 @@ useEffect(() => {
   }, [activeTool]);
   const [rotationMode, setRotationMode] = useState(false);
   const [rotationAngle, setRotationAngle] = useState(null);
+  const [powerClipPlacementImageId, setPowerClipPlacementImageId] = useState(null);
+  const [powerClipEditContainerId, setPowerClipEditContainerId] = useState(null);
+  const powerClipEditContainerIdRef = useRef(null);
+  useEffect(() => { powerClipEditContainerIdRef.current = powerClipEditContainerId; }, [powerClipEditContainerId]);
+  const [objectContextMenu, setObjectContextMenu] = useState(null);
   const clickCountRef = useRef(0);
   useEffect(() => { setRotationMode(false); clickCountRef.current = 0; }, [selectedId, selectedIds]);
+  useEffect(() => { setPowerClipPlacementImageId(null); setPowerClipEditContainerId(null); setObjectContextMenu(null); }, [currentPageId]);
   const [editingImageId, setEditingImageId] = useState(null);
   const [templateName, setTemplateName] = useState("Create New Poster");
   const [history, setHistory] = useState([]);
@@ -1152,14 +1168,310 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     }).filter(Boolean);
   }
 
-  function cloneObjectWithNewIds(object, prefix = "copy", offset = 0) {
-    return {
+  function cloneObjectWithNewIds(object, prefix = "copy", offset = 0, idMap = null) {
+    const cloned = {
       ...object,
-      ...(object.type === "group" ? { children: object.children.map((child) => cloneObjectWithNewIds(child, prefix, 0)) } : {}),
-      id: nextObjectId(prefix),
+      ...(object.type === "group" ? { children: object.children.map((child) => cloneObjectWithNewIds(child, prefix, 0, idMap)) } : {}),
+      id: idMap?.get(object.id) ?? nextObjectId(prefix),
       x: object.x + offset,
       y: object.y + offset,
     };
+    if (!idMap) {
+      delete cloned.powerClipImageId;
+      delete cloned.powerClipContainerId;
+    }
+    return cloned;
+  }
+
+  function collectObjectIds(items, ids = []) {
+    for (const item of items ?? []) {
+      ids.push(item.id);
+      if (item.type === "group") collectObjectIds(item.children ?? [], ids);
+    }
+    return ids;
+  }
+
+  function buildCloneIdMap(items, prefix) {
+    const map = new Map();
+    for (const id of collectObjectIds(items)) {
+      if (!map.has(id)) map.set(id, nextObjectId(prefix));
+    }
+    return map;
+  }
+
+  function remapPowerClipFields(items, idMap) {
+    return (items ?? []).map((item) => {
+      let next = item;
+      if (item.type === "group") next = { ...next, children: remapPowerClipFields(item.children ?? [], idMap) };
+      const imageId = item.powerClipImageId ? idMap.get(item.powerClipImageId) : null;
+      const containerId = item.powerClipContainerId ? idMap.get(item.powerClipContainerId) : null;
+      if (item.powerClipImageId || item.powerClipContainerId) {
+        next = { ...next };
+        if (imageId) next.powerClipImageId = imageId; else delete next.powerClipImageId;
+        if (containerId) next.powerClipContainerId = containerId; else delete next.powerClipContainerId;
+      }
+      return next;
+    });
+  }
+
+  function isPowerClipContainer(object) {
+    return Boolean(object?.type === "shape" && (object.shape === "custom" || primitiveVectorShapes.includes(object.shape) || islamicShapes.some((shape) => shape.id === object.shape)));
+  }
+
+  function findFlattenedObject(items, id) {
+    return flattenGroups(items ?? []).find((object) => object.id === id) ?? null;
+  }
+
+  function sanitizePowerClipObjects(items) {
+    const byId = new Map();
+    const collect = (list) => {
+      for (const item of list ?? []) {
+        byId.set(item.id, item);
+        if (item.type === "group") collect(item.children ?? []);
+      }
+    };
+    collect(items);
+    const clean = (list) => (list ?? []).map((item) => {
+      let next = item;
+      if (item.type === "group") {
+        const children = clean(item.children ?? []);
+        if (children.some((child, index) => child !== (item.children ?? [])[index])) next = { ...next, children };
+      }
+      let needsClean = false;
+      if ("powerClipImageId" in item) {
+        const content = item.powerClipImageId ? byId.get(item.powerClipImageId) : null;
+        if (!item.powerClipImageId || !content || content.powerClipContainerId !== item.id) needsClean = true;
+      }
+      if ("powerClipContainerId" in item) {
+        const container = item.powerClipContainerId ? byId.get(item.powerClipContainerId) : null;
+        if (!item.powerClipContainerId || !container || container.powerClipImageId !== item.id) needsClean = true;
+      }
+      if (needsClean) {
+        next = { ...next };
+        if ("powerClipImageId" in item) {
+          const content = item.powerClipImageId ? byId.get(item.powerClipImageId) : null;
+          if (!item.powerClipImageId || !content || content.powerClipContainerId !== item.id) delete next.powerClipImageId;
+        }
+        if ("powerClipContainerId" in item) {
+          const container = item.powerClipContainerId ? byId.get(item.powerClipContainerId) : null;
+          if (!item.powerClipContainerId || !container || container.powerClipImageId !== item.id) delete next.powerClipContainerId;
+        }
+      }
+      return next;
+    });
+    return clean(items);
+  }
+
+  function powerClipPageRect(object) {
+    const width = ((object.width ?? 36) / 100) * dimensions.width;
+    let height;
+    if (object.type === "image") {
+      const imageCrop = object.crop ? normalizeCropRect(object.crop) : null;
+      const aspectRatio = imageCrop
+        ? getCroppedImageAspectRatio(imageCrop, object.naturalWidth ?? 1, object.naturalHeight ?? 1)
+        : (object.naturalWidth && object.naturalHeight ? object.naturalWidth / object.naturalHeight : null);
+      height = aspectRatio ? width / aspectRatio : ((object.height ?? 36) / 100) * dimensions.height;
+    } else {
+      height = ((object.height ?? 36) / 100) * dimensions.height;
+    }
+    return {
+      cx: (object.x ?? 50) / 100 * dimensions.width,
+      cy: (object.y ?? 50) / 100 * dimensions.height,
+      width,
+      height,
+      rotation: (object.rotation ?? 0) * Math.PI / 180,
+      flipX: object.flipHorizontal ? -1 : 1,
+      flipY: object.flipVertical ? -1 : 1,
+    };
+  }
+
+  function powerClipPointToContainerLocal(container, pageX, pageY) {
+    const rect = powerClipPageRect(container);
+    let dx = pageX - rect.cx;
+    let dy = pageY - rect.cy;
+    const cos = Math.cos(-rect.rotation);
+    const sin = Math.sin(-rect.rotation);
+    const rotatedX = dx * cos - dy * sin;
+    const rotatedY = dx * sin + dy * cos;
+    return {
+      x: (rotatedX * rect.flipX / Math.max(rect.width, 0.001) + 0.5) * 100,
+      y: (rotatedY * rect.flipY / Math.max(rect.height, 0.001) + 0.5) * 100,
+    };
+  }
+
+  function powerClipContainerFramePoint(container, pageX, pageY) {
+    const rect = powerClipPageRect(container);
+    let dx = pageX - rect.cx;
+    let dy = pageY - rect.cy;
+    const cos = Math.cos(-rect.rotation);
+    const sin = Math.sin(-rect.rotation);
+    return {
+      x: (dx * cos - dy * sin) * rect.flipX / Math.max(rect.width, 0.001),
+      y: (dx * sin + dy * cos) * rect.flipY / Math.max(rect.height, 0.001),
+    };
+  }
+
+  function powerClipFrameToPagePoint(container, frameX, frameY) {
+    const rect = powerClipPageRect(container);
+    const localX = frameX * rect.flipX * rect.width;
+    const localY = frameY * rect.flipY * rect.height;
+    const cos = Math.cos(rect.rotation);
+    const sin = Math.sin(rect.rotation);
+    return {
+      x: rect.cx + localX * cos - localY * sin,
+      y: rect.cy + localX * sin + localY * cos,
+    };
+  }
+
+  function powerClipImageCorners(content) {
+    const rect = powerClipPageRect(content);
+    const cos = Math.cos(rect.rotation);
+    const sin = Math.sin(rect.rotation);
+    return [[-0.5, -0.5], [0.5, -0.5], [-0.5, 0.5], [0.5, 0.5]].map(([fx, fy]) => {
+      const localX = fx * rect.flipX * rect.width;
+      const localY = fy * rect.flipY * rect.height;
+      return {
+        x: rect.cx + localX * cos - localY * sin,
+        y: rect.cy + localX * sin + localY * cos,
+      };
+    });
+  }
+
+  function mapPowerClipContentWithContainer(previousContainer, nextContainer, startContent) {
+    const previousRect = powerClipPageRect(previousContainer);
+    const nextRect = powerClipPageRect(nextContainer);
+    const scaleX = nextRect.width / Math.max(previousRect.width, 0.001);
+    const scaleY = nextRect.height / Math.max(previousRect.height, 0.001);
+    const corners = powerClipImageCorners(startContent);
+    const mapped = corners.map((corner) => {
+      const frame = powerClipContainerFramePoint(previousContainer, corner.x, corner.y);
+      return powerClipFrameToPagePoint(nextContainer, frame.x * scaleX, frame.y * scaleY);
+    });
+    const centerFrame = powerClipContainerFramePoint(previousContainer, (startContent.x ?? 50) / 100 * dimensions.width, (startContent.y ?? 50) / 100 * dimensions.height);
+    const center = powerClipFrameToPagePoint(nextContainer, centerFrame.x * scaleX, centerFrame.y * scaleY);
+    const widthPx = Math.hypot(mapped[1].x - mapped[0].x, mapped[1].y - mapped[0].y);
+    const updates = {
+      x: center.x / dimensions.width * 100,
+      y: center.y / dimensions.height * 100,
+      width: Math.max(0.1, widthPx / dimensions.width * 100),
+    };
+    const rotationDelta = (nextContainer.rotation ?? 0) - (previousContainer.rotation ?? 0);
+    if (rotationDelta) {
+      const flipSign = Boolean(startContent.flipHorizontal) !== Boolean(startContent.flipVertical) ? -1 : 1;
+      updates.rotation = (startContent.rotation ?? 0) + rotationDelta * flipSign;
+    }
+    return updates;
+  }
+
+  function isTopLevelObject(items, id) {
+    return (items ?? []).some((item) => item.id === id);
+  }
+
+  function startPowerClipPlacement(imageObject) {
+    if (!imageObject || imageObject.type !== "image") return;
+    if (imageObject.powerClipContainerId) {
+      setProjectFileMessage("This image is already inside a PowerClip container. Remove its PowerClip before placing it again.");
+      return;
+    }
+    setObjectContextMenu(null);
+    setPowerClipEditContainerId(null);
+    setPowerClipPlacementImageId(imageObject.id);
+    setProjectFileMessage("PowerClip: click a vector shape container on this page. Press Esc to cancel.");
+  }
+
+  function cancelPowerClipPlacement(message = "PowerClip placement cancelled.") {
+    setPowerClipPlacementImageId(null);
+    if (message) setProjectFileMessage(message);
+  }
+
+  function completePowerClipPlacement(containerObject) {
+    const imageId = powerClipPlacementImageId;
+    if (!imageId || !containerObject) return;
+    if (containerObject.id === imageId) {
+      setProjectFileMessage("Choose a container different from the image itself.");
+      return;
+    }
+    if (!isPowerClipContainer(containerObject)) {
+      setProjectFileMessage("PowerClip containers must be vector shapes. Groups and non-vector shapes cannot be containers. Click an eligible vector shape or press Esc to cancel.");
+      return;
+    }
+    if (containerObject.powerClipImageId) {
+      setProjectFileMessage("That container already has PowerClip contents. Remove the existing PowerClip before placing another image inside it.");
+      return;
+    }
+    saveHistory();
+    setObjects((current) => {
+      const image = findObject(current, imageId);
+      const container = findObject(current, containerObject.id);
+      if (!image || !container || image.powerClipContainerId || container.powerClipImageId) return current;
+      const flatImage = findFlattenedObject(current, imageId);
+      const flatContainer = findFlattenedObject(current, container.id);
+      let centerUpdates = {};
+      if (flatImage && flatContainer) {
+        centerUpdates = positionAfterCanvasDelta(image, flatContainer.x - flatImage.x, flatContainer.y - flatImage.y, findParentGroup(current, imageId));
+      }
+      let next = updateObjectById(current, container.id, { powerClipImageId: imageId });
+      next = updateObjectById(next, imageId, { powerClipContainerId: container.id, ...centerUpdates });
+      const containerIndex = next.findIndex((object) => object.id === container.id);
+      const imageIndex = next.findIndex((object) => object.id === imageId);
+      if (containerIndex >= 0 && imageIndex >= 0 && containerIndex !== imageIndex) {
+        const [imageObject] = next.splice(imageIndex, 1);
+        const nextContainerIndex = next.findIndex((object) => object.id === container.id);
+        next.splice(nextContainerIndex + 1, 0, imageObject);
+      }
+      return next;
+    });
+    setPowerClipPlacementImageId(null);
+    setPowerClipEditContainerId(containerObject.id);
+    powerClipEditContainerIdRef.current = containerObject.id;
+    selectObject(imageId);
+    setProjectFileMessage("PowerClip placed and centered. Drag the image inside the container, then press Esc or click outside to finish editing.");
+  }
+
+  function enterPowerClipEdit(containerObject) {
+    if (!containerObject?.powerClipImageId) return;
+    setObjectContextMenu(null);
+    setPowerClipEditContainerId(containerObject.id);
+    powerClipEditContainerIdRef.current = containerObject.id;
+    selectObject(containerObject.powerClipImageId);
+  }
+
+  function exitPowerClipEdit() {
+    const containerId = powerClipEditContainerIdRef.current ?? powerClipEditContainerId;
+    powerClipEditContainerIdRef.current = null;
+    setPowerClipEditContainerId(null);
+    if (!containerId) return;
+    const contentId = findObject(objectsRef.current, containerId)?.powerClipImageId;
+    if (contentId && selectedIdsRef.current.includes(contentId)) selectObject(containerId);
+  }
+
+  function removePowerClipForObject(object) {
+    if (!object) return;
+    const flatContainer = object.powerClipImageId ? object : null;
+    const container = flatContainer ?? findFlattenedObject(objectsRef.current, object.powerClipContainerId);
+    const imageId = object.type === "image" ? object.id : object.powerClipImageId;
+    const containerId = container?.id ?? object.powerClipContainerId;
+    if (!imageId && !containerId) return;
+    saveHistory();
+    setObjects((current) => {
+      let next = current;
+      if (imageId) next = updateObjectById(next, imageId, { powerClipContainerId: null });
+      if (containerId) next = updateObjectById(next, containerId, { powerClipImageId: null });
+      next = sanitizePowerClipObjects(next);
+      return next;
+    });
+    if (containerId) setPowerClipEditContainerId(null);
+    setObjectContextMenu(null);
+    setProjectFileMessage("PowerClip removed. The image and container remain on the page.");
+  }
+
+  function handleObjectContextMenu(event, object) {
+    event.preventDefault();
+    event.stopPropagation();
+    const target = findFlattenedObject(objectsRef.current, object.id) ?? findObject(objectsRef.current, object.id);
+    if (!target) return;
+    selectObject(target.id);
+    setObjectContextMenu({ x: event.clientX, y: event.clientY, objectId: target.id });
   }
 
   function copySelected() {
@@ -1173,22 +1485,24 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     if (!selectedIds.length) return;
     copySelected();
     saveHistory();
-    setObjects((current) => removeObjectsById(current, new Set(selectedIds)));
+    setObjects((current) => sanitizePowerClipObjects(removeObjectsById(current, new Set(selectedIds))));
     selectObject(null);
   }
 
   function pasteObjects() {
     const copies = objectClipboardRef.current;
     if (!copies.length) return;
-    const pasted = copies.map((object) => cloneObjectWithNewIds(object, "paste"));
+    const idMap = buildCloneIdMap(copies, "paste");
+    const pasted = remapPowerClipFields(copies.map((object) => cloneObjectWithNewIds(object, "paste", 0, idMap)), idMap);
     saveHistory();
     setObjects((current) => [...current, ...pasted]);
-    setSelectedIds(pasted.map((object) => object.id));
-    setSelectedId(pasted.at(-1)?.id ?? null);
+    const pastedSelection = resolveSelectableIds(pasted.map((object) => object.id), [...objectsRef.current, ...pasted]);
+    setSelectedIds(pastedSelection);
+    setSelectedId(pastedSelection.at(-1) ?? null);
   }
 
   function selectAllObjects() {
-    const ids = objects.map((object) => object.id);
+    const ids = resolveSelectableIds(objects.map((object) => object.id));
     setSelectedIds(ids);
     setSelectedId(ids.at(-1) ?? null);
   }
@@ -1585,6 +1899,18 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     </div>;
   }
 
+  function resolveSelectableObjectId(id, items = objectsRef.current) {
+    if (id == null) return id;
+    const object = findObject(items, id);
+    if (!object || object.type !== "image" || !object.powerClipContainerId) return id;
+    if (powerClipEditContainerIdRef.current === object.powerClipContainerId) return id;
+    return findObject(items, object.powerClipContainerId)?.id ?? id;
+  }
+
+  function resolveSelectableIds(ids, items = objectsRef.current) {
+    return [...new Set((ids ?? []).map((id) => resolveSelectableObjectId(id, items)).filter((id) => id != null))];
+  }
+
   function selectObject(id, additive = false) {
     if (id == null) {
       setSelectedId(null);
@@ -1592,6 +1918,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
       if (window.matchMedia(COMPACT_EDITOR_QUERY).matches) setMobilePropertiesOpen(false);
       return;
     }
+    id = resolveSelectableObjectId(id);
     setSelectedId(id);
     const parentGroup = findParentGroup(objects, id);
     if (parentGroup) setExpandedGroupIds((current) => current.includes(parentGroup.id) ? current : [...current, parentGroup.id]);
@@ -1622,9 +1949,9 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   }
 
   function selectLayersFromEvent(event) {
-    const ids = [...event.target.selectedOptions]
+    const ids = resolveSelectableIds([...event.target.selectedOptions]
       .map((option) => findLayerObject(objects, option.value)?.id)
-      .filter((id) => id != null);
+      .filter((id) => id != null), objects);
     const child = ids.map((id) => findParentGroup(objects, id)).find(Boolean);
     setSelectedIds(ids);
     setSelectedId(ids.at(-1) ?? null);
@@ -1703,7 +2030,12 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     setObjects((current) => {
       const object = findObject(current, selectedObject.id);
       if (!object) return current;
-      return updateObjectById(current, object.id, positionAfterCanvasDelta(object, deltaX, deltaY, parentGroup));
+      let next = updateObjectById(current, object.id, positionAfterCanvasDelta(object, deltaX, deltaY, parentGroup));
+      if (object.powerClipImageId && isTopLevelObject(current, object.id) && isTopLevelObject(current, object.powerClipImageId)) {
+        const content = findObject(current, object.powerClipImageId);
+        if (content) next = updateObjectById(next, content.id, { x: content.x + deltaX, y: content.y + deltaY });
+      }
+      return next;
     });
     setCanvasViewOffset({ x: 0, y: 0 });
   }
@@ -1989,7 +2321,7 @@ function undo() {
     const restored = restoreObjectSnapshot(last.snapshot);
     setObjects(restored);
     const rememberedSelection = historySelectionSnapshotsRef.current.get(last.snapshot);
-    const stillSelected = (rememberedSelection ?? selectedIds).filter((id) => findObject(restored, id));
+    const stillSelected = resolveSelectableIds((rememberedSelection ?? selectedIds).filter((id) => findObject(restored, id)), restored);
     setSelectedIds(stillSelected);
     setSelectedId(stillSelected.at(-1) ?? null);
   }
@@ -2014,7 +2346,7 @@ function redo() {
     const restored = restoreObjectSnapshot(last.snapshot);
     setObjects(restored);
     const rememberedSelection = historySelectionSnapshotsRef.current.get(last.snapshot);
-    const stillSelected = (rememberedSelection ?? selectedIds).filter((id) => findObject(restored, id));
+    const stillSelected = resolveSelectableIds((rememberedSelection ?? selectedIds).filter((id) => findObject(restored, id)), restored);
     setSelectedIds(stillSelected);
     setSelectedId(stillSelected.at(-1) ?? null);
   }
@@ -2111,6 +2443,7 @@ function switchPage(pageId) {
 
 function renderPageTabs(compact = false) {
   return <nav className={`page-tabs${compact ? " is-compact" : ""}`} aria-label="Document pages">
+    <button type="button" className="page-tab-add" aria-label="Add Page" title="Add Page" onClick={addPage}>+</button>
     <div className="page-tabs-list" role="tablist" aria-label="Pages">
       {pages.map((page, index) => <button
         key={page.id}
@@ -2123,7 +2456,6 @@ function renderPageTabs(compact = false) {
         onClick={() => switchPage(page.id)}
       >{compact ? `${index + 1}` : page.name}</button>)}
     </div>
-    <button type="button" className="page-tab-add" aria-label="Add Page" title="Add Page" onClick={addPage}>+</button>
   </nav>;
 }
 
@@ -2222,8 +2554,18 @@ function renderPageTabs(compact = false) {
     setEditor(true);
   }
 
- function updateSelected(updates) {
-    setObjects((current) => updateObjectById(current, selectedId, updates));
+  function updateSelected(updates) {
+    setObjects((current) => {
+      let next = updateObjectById(current, selectedId, updates);
+      const previous = findObject(current, selectedId);
+      const updated = findObject(next, selectedId);
+      if (previous?.powerClipImageId && updated && ["x", "y", "width", "height", "rotation"].some((key) => key in updates)
+        && isTopLevelObject(current, previous.id) && isTopLevelObject(current, previous.powerClipImageId)) {
+        const content = findObject(current, previous.powerClipImageId);
+        if (content) next = updateObjectById(next, content.id, mapPowerClipContentWithContainer(previous, updated, content));
+      }
+      return next;
+    });
   }
 
   function updateSelectedFromToolbar(updates) {
@@ -3628,8 +3970,9 @@ function renderPageTabs(compact = false) {
     });
     const index = objects.findIndex((object) => object.id === selectedObject.id);
     setObjects((current) => [...current.slice(0, index), ...ungrouped, ...current.slice(index + 1)]);
-    setSelectedIds(ungrouped.map((object) => object.id));
-    setSelectedId(ungrouped[0]?.id ?? null);
+    const ungroupedSelection = resolveSelectableIds(ungrouped.map((object) => object.id));
+    setSelectedIds(ungroupedSelection);
+    setSelectedId(ungroupedSelection[0] ?? null);
     setGroupEditMode(false);
     setGroupEditGroupId(null);
   }
@@ -3637,7 +3980,7 @@ function renderPageTabs(compact = false) {
   function deleteSelectedObjects() {
     if (!selectedIdsRef.current.length) return;
     saveHistory();
-    setObjects((current) => removeObjectsById(current, new Set(selectedIdsRef.current)));
+    setObjects((current) => sanitizePowerClipObjects(removeObjectsById(current, new Set(selectedIdsRef.current))));
     selectObject(null);
   }
 
@@ -4278,8 +4621,9 @@ function renderPageTabs(compact = false) {
     }
     setRedoStack([]);
     setObjects(next);
-    setSelectedIds(nextSelection);
-    setSelectedId(nextSelection.at(-1) ?? null);
+    const resolvedNextSelection = resolveSelectableIds(nextSelection, next);
+    setSelectedIds(resolvedNextSelection);
+    setSelectedId(resolvedNextSelection.at(-1) ?? null);
   }
 
   function breakApartSelectedVector() {
@@ -4479,6 +4823,19 @@ function renderPageTabs(compact = false) {
 
   function beginCanvasPointer(event, fromPasteboard = false) {
     movedDuringDragRef.current = false;
+    if (powerClipPlacementImageId && (event.button === 0 || event.pointerType === "touch")) {
+      if (!event.target.closest?.(".canvas-control-object")) {
+        cancelPowerClipPlacement();
+        return;
+      }
+      return;
+    }
+    if (powerClipEditContainerId) {
+      const editTargetId = event.target.closest?.(".canvas-control-object")?.dataset?.objectId;
+      const editContainer = findFlattenedObject(objects, powerClipEditContainerId);
+      if (editTargetId !== powerClipEditContainerId && editTargetId !== editContainer?.powerClipImageId) exitPowerClipEdit();
+    }
+    setObjectContextMenu(null);
     if (event.target.closest(".workspace-ruler, .workspace-guideline-hit-area")) return;
     if (event.pointerType === "touch") {
       if (event.currentTarget === canvasRef.current) return;
@@ -4772,8 +5129,9 @@ function renderPageTabs(compact = false) {
     if (dragRef.current?.type === "move") {
       const ids = dragRef.current.ids ?? [];
       if (ids.length > 1) {
-        setSelectedIds(ids);
-        setSelectedId(ids.at(-1) ?? null);
+        const resolvedIds = resolveSelectableIds(ids);
+        setSelectedIds(resolvedIds);
+        setSelectedId(resolvedIds.at(-1) ?? null);
       }
       dragRef.current = null;
       return;
@@ -4816,7 +5174,7 @@ function renderPageTabs(compact = false) {
         const intersects = right >= startX && left <= endX && bottom >= startY && top <= endY;
         return leftToRight ? enclosed : intersects;
       }).map((object) => object.id);
-      const nextHits = selectionMarquee.additive ? [...new Set([...selectedIds, ...hits])] : hits;
+      const nextHits = resolveSelectableIds(selectionMarquee.additive ? [...new Set([...selectedIds, ...hits])] : hits);
       setSelectedIds(nextHits);
       setSelectedId(nextHits.at(-1) ?? null);
       setSelectionMarquee(null);
@@ -4828,6 +5186,21 @@ function renderPageTabs(compact = false) {
   useEffect(() => {
     function onKeyDown(event) {
       if (isEditableKeyboardTarget(event.target)) return;
+      if (event.key === "Escape" && powerClipPlacementImageId) {
+        cancelPowerClipPlacement();
+        event.preventDefault();
+        return;
+      }
+      if (event.key === "Escape" && objectContextMenu) {
+        setObjectContextMenu(null);
+        event.preventDefault();
+        return;
+      }
+      if (event.key === "Escape" && powerClipEditContainerId) {
+        exitPowerClipEdit();
+        event.preventDefault();
+        return;
+      }
       if (event.key === "Escape" && openEditorMenuId) {
         setOpenEditorMenuId(null);
         event.preventDefault();
@@ -4915,6 +5288,15 @@ function renderPageTabs(compact = false) {
       } else if ((event.ctrlKey || event.metaKey) && event.altKey && event.key.toLowerCase() === "c") {
         event.preventDefault();
         copyBlendAttributes();
+      } else if ((event.ctrlKey || event.metaKey) && event.altKey && event.key.toLowerCase() === "p") {
+        event.preventDefault();
+        const shortcutObject = findObject(objects, selectedId);
+        if (shortcutObject?.type === "image" && !shortcutObject.powerClipContainerId) startPowerClipPlacement(shortcutObject);
+        else if (shortcutObject?.powerClipContainerId) {
+          const shortcutContainer = findObject(objects, shortcutObject.powerClipContainerId);
+          if (shortcutContainer) enterPowerClipEdit(shortcutContainer);
+        } else if (isPowerClipContainer(shortcutObject) && shortcutObject.powerClipImageId) enterPowerClipEdit(shortcutObject);
+        else setProjectFileMessage("Select an image to place inside a PowerClip container, or a PowerClip image or container to edit it.");
       } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "p") {
         event.preventDefault();
         setBackgroundPanelOpen(true);
@@ -4943,10 +5325,12 @@ function renderPageTabs(compact = false) {
     const selected = getSelectedObjectCopies();
     if (!selected.length) return;
     saveHistory();
-    const duplicates = selected.map((object) => cloneObjectWithNewIds(object));
+    const idMap = buildCloneIdMap(selected, "copy");
+    const duplicates = remapPowerClipFields(selected.map((object) => cloneObjectWithNewIds(object, "copy", 0, idMap)), idMap);
     setObjects((current) => [...current, ...duplicates]);
-    setSelectedIds(duplicates.map((object) => object.id));
-    setSelectedId(duplicates.at(-1)?.id ?? null);
+    const duplicateSelection = resolveSelectableIds(duplicates.map((object) => object.id), [...objectsRef.current, ...duplicates]);
+    setSelectedIds(duplicateSelection);
+    setSelectedId(duplicateSelection.at(-1) ?? null);
   }
 
   function moveSelectedLayer(direction) {
@@ -5112,6 +5496,19 @@ function renderPageTabs(compact = false) {
   }
 
   function moveObject(event, object) {
+    setObjectContextMenu(null);
+    if (powerClipPlacementImageId && event.button === 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      const target = findFlattenedObject(objectsRef.current, object.id) ?? object;
+      completePowerClipPlacement(target);
+      return;
+    }
+    if (powerClipEditContainerId && event.button === 0) {
+      const editContainer = findFlattenedObject(objectsRef.current, powerClipEditContainerId);
+      const editContentId = editContainer?.powerClipImageId;
+      if (object.id !== powerClipEditContainerId && object.id !== editContentId) exitPowerClipEdit();
+    }
     const isTouch = event.pointerType === "touch";
     if (isTouch && canvasPointersRef.current.size > 1) return;
     const target = object.groupId && !groupEditMode ? findObject(objects, object.groupId) : object;
@@ -5159,6 +5556,14 @@ function renderPageTabs(compact = false) {
       type: "move",
       pointerId: event.pointerId,
       ids,
+      powerClipFollows: ids.flatMap((movedId) => {
+        const container = findObject(objects, movedId);
+        if (!container?.powerClipImageId || ids.includes(container.powerClipImageId)) return [];
+        if (!isTopLevelObject(objects, container.id) || !isTopLevelObject(objects, container.powerClipImageId)) return [];
+        const content = findObject(objects, container.powerClipImageId);
+        if (!content) return [];
+        return [{ containerId: container.id, contentId: container.powerClipImageId, startX: content.x, startY: content.y }];
+      }),
       startPositions: ids.map((id) => {
         const selected = findObject(objects, id);
         return selected ? { id, x: selected.x, y: selected.y } : null;
@@ -5190,7 +5595,7 @@ function renderPageTabs(compact = false) {
     const startRotation = object.rotation ?? 0;
     saveHistory();
     event.currentTarget.setPointerCapture(event.pointerId);
-    dragRef.current = { type: "rotate", pointerId: event.pointerId, objectId: object.id, startAngle, startRotation, centerX, centerY };
+    dragRef.current = { type: "rotate", pointerId: event.pointerId, objectId: object.id, startAngle, startRotation, centerX, centerY, powerClipStartContainer: object.powerClipImageId && !object.groupId ? { ...object } : null, powerClipStartContent: object.powerClipImageId && !object.groupId ? (() => { const content = findFlattenedObject(objectsRef.current, object.powerClipImageId); return content && !content.groupId ? { ...content } : null; })() : null };
     const onPointerMove = (e) => {
       const drag = dragRef.current;
       if (!drag || drag.type !== "rotate") return;
@@ -5200,7 +5605,14 @@ function renderPageTabs(compact = false) {
       if (delta < -180) delta += 360;
       const newRotation = drag.startRotation + delta;
       setRotationAngle(Math.round(newRotation));
-      setObjects((current) => current.map((o) => o.id === drag.objectId ? { ...o, rotation: newRotation } : o));
+      setObjects((current) => {
+        let next = current.map((o) => o.id === drag.objectId ? { ...o, rotation: newRotation } : o);
+        if (drag.powerClipStartContainer && drag.powerClipStartContent) {
+          const nextContainer = findObject(next, drag.objectId);
+          if (nextContainer) next = updateObjectById(next, drag.powerClipStartContent.id, mapPowerClipContentWithContainer(drag.powerClipStartContainer, nextContainer, drag.powerClipStartContent));
+        }
+        return next;
+      });
     };
     const onPointerUp = (e) => {
       window.removeEventListener("pointermove", onPointerMove);
@@ -5317,6 +5729,10 @@ function renderPageTabs(compact = false) {
       dragRef.current = {
         type: "resize-shape",
         id: object.id,
+        powerClipStartContainer: object.powerClipImageId && !object.groupId ? { ...object } : null,
+        powerClipStartContent: object.powerClipImageId && !object.groupId
+          ? (() => { const content = findFlattenedObject(objectsRef.current, object.powerClipImageId); return content && !content.groupId ? { ...content } : null; })()
+          : null,
         pointerId: event.pointerId,
         coordinateZoom: canvasZoom,
         corner: corner.id,
@@ -5430,12 +5846,21 @@ function renderPageTabs(compact = false) {
           pointerY: point.y,
         });
         if (!resized) return;
-        setObjects((current) => updateObjectById(current, drag.id, {
-        x: resized.x,
-        y: resized.y,
-        width: resized.width,
-        height: resized.height,
-      }));
+        setObjects((current) => {
+          let next = updateObjectById(current, drag.id, {
+            x: resized.x,
+            y: resized.y,
+            width: resized.width,
+            height: resized.height,
+          });
+          if (drag.powerClipStartContainer && drag.powerClipStartContent) {
+            const nextContainer = findObject(next, drag.id);
+            if (nextContainer) {
+              next = updateObjectById(next, drag.powerClipStartContent.id, mapPowerClipContentWithContainer(drag.powerClipStartContainer, nextContainer, drag.powerClipStartContent));
+            }
+          }
+          return next;
+        });
       return;
     }
     if (drag.type === "resize") {
@@ -5504,6 +5929,11 @@ function renderPageTabs(compact = false) {
         const initialObject = { ...object, x: start.x, y: start.y };
         const parentGroup = drag.groupEdit ? findParentGroup(next, id) : null;
         next = updateObjectById(next, id, positionAfterCanvasDelta(initialObject, deltaX, deltaY, parentGroup));
+      }
+      for (const follow of drag.powerClipFollows ?? []) {
+        const content = findObject(next, follow.contentId);
+        if (!content) continue;
+        next = updateObjectById(next, follow.contentId, { x: follow.startX + deltaX, y: follow.startY + deltaY });
       }
       return next;
     });
@@ -6041,16 +6471,20 @@ function renderPageTabs(compact = false) {
   function togglePropertyAccordion(event) {
     const summary = event.target.closest(".text-section > summary");
     if (!summary) return;
-    const activeSection = summary.parentElement;
-    if (window.matchMedia(COMPACT_EDITOR_QUERY).matches) setMobilePropertiesOpen(true);
-    window.setTimeout(() => {
-      if (!activeSection.open) return;
-      activeSection.parentElement.querySelectorAll(".text-section[open]").forEach((section) => {
-        if (section === activeSection) return;
-        if (section.classList.contains("background-properties")) setBackgroundPanelOpen(false);
-        else section.open = false;
-      });
-    }, 0);
+    if (window.matchMedia(COMPACT_EDITOR_QUERY).matches) {
+      const activeSection = summary.parentElement;
+      setMobilePropertiesOpen(true);
+      window.setTimeout(() => {
+        if (!activeSection.open) return;
+        activeSection.parentElement.querySelectorAll(".text-section[open]").forEach((section) => {
+          if (section === activeSection) return;
+          if (section.classList.contains("background-properties")) setBackgroundPanelOpen(false);
+          else section.open = false;
+        });
+      }, 0);
+      return;
+    }
+    event.preventDefault();
   }
 
   async function applyProject(project, projectId = null, projectName = "") {
@@ -6370,6 +6804,10 @@ function renderPageTabs(compact = false) {
       context.rect(workspaceExport ? 0 : pageOffsetX, workspaceExport ? 0 : pageOffsetY, workspaceExport ? output.width : pageOutputWidth, workspaceExport ? output.height : pageOutputHeight);
       context.clip();
       outputObjects.forEach((object) => {
+        if (object.type === "image" && object.powerClipContainerId) {
+          const clipContainer = outputObjects.find((item) => item.id === object.powerClipContainerId);
+          if (clipContainer?.powerClipImageId === object.id) return;
+        }
         const masks = [...(object.transparencyMasks ?? []), ...(object.transparencyMask ? [object.transparencyMask] : [])];
         const hasImageEffects = object.type === "image" && (object.imageOutlineEnabled || object.imageShadowEnabled || object.imageInnerShadowEnabled);
         const needsLayer = (object.opacity ?? 100) < 100 || masks.length > 0 || (object.type === "image" && object.alphaMask?.paths?.length) || hasImageEffects;
@@ -6482,6 +6920,64 @@ function renderPageTabs(compact = false) {
               context.fill();
             } else {
               context.fillRect(-width / 2, -height / 2, width, height);
+            }
+          }
+          if (isPowerClipContainer(object) && object.powerClipImageId) {
+            const content = outputObjects.find((item) => item.id === object.powerClipImageId && item.powerClipContainerId === object.id && item.type === "image");
+            const loadedContent = content ? loadedImages.find((item) => item?.object.id === content.id) : null;
+            if (content && loadedContent) {
+              const width = ((object.width ?? 38) / 100) * pageOutputWidth;
+              const height = ((object.height ?? 38) / 100) * pageOutputHeight;
+              const corners = powerClipImageCorners(content).map((corner) => powerClipPointToContainerLocal(object, corner.x, corner.y));
+              const isCustom = object.shape === "custom";
+              const [viewX, viewY, viewWidth, viewHeight] = isCustom ? (object.svgViewBox ?? [0, 0, 100, 100]) : [0, 0, 100, 100];
+              const local = isCustom && object.svgPathData
+                ? corners.map((point) => ({ x: viewX + point.x / 100 * viewWidth, y: viewY + point.y / 100 * viewHeight }))
+                : corners;
+              context.save();
+              context.setTransform(1, 0, 0, 1, 0, 0);
+              context.globalAlpha = (content.opacity ?? 100) / 100;
+              context.translate(x, y);
+              context.rotate(((object.rotation ?? 0) * Math.PI) / 180);
+              context.scale(object.flipHorizontal ? -1 : 1, object.flipVertical ? -1 : 1);
+              if (isCustom && object.svgPathData) {
+                context.translate(-width / 2, -height / 2);
+                context.scale(width / viewWidth, height / viewHeight);
+                context.translate(-viewX, -viewY);
+                if (object.svgTransform) context.transform(...object.svgTransform);
+                context.clip(new Path2D(object.svgPathData), object.fillRule ?? "evenodd");
+              } else if (isCustom) {
+                context.translate(-width / 2, -height / 2);
+                context.scale(width / 100, height / 100);
+                context.clip(new Path2D(pathToSvg(object.paths ?? [])), object.fillRule ?? "evenodd");
+              } else if (object.shape === "ellipse") {
+                context.translate(-width / 2, -height / 2);
+                context.scale(width / 100, height / 100);
+                context.clip(new Path2D("M50 1 A49 49 0 1 1 49.999 1 Z"));
+              } else if (object.shape === "polygon") {
+                context.translate(-width / 2, -height / 2);
+                context.scale(width / 100, height / 100);
+                context.clip(new Path2D(`M ${regularPolygonPoints(object.sides).map((point) => `${point.x} ${point.y}`).join(" L ")} Z`));
+              } else {
+                context.translate(-width / 2, -height / 2);
+                context.scale(width / 100, height / 100);
+                context.clip(new Path2D("M0 0 H100 V100 H0 Z"));
+              }
+              context.transform(
+                local[1].x - local[0].x,
+                local[1].y - local[0].y,
+                local[2].x - local[0].x,
+                local[2].y - local[0].y,
+                local[0].x,
+                local[0].y,
+              );
+              context.filter = imageFiltersToCss(content.imageFilters);
+              const contentImage = loadedContent.image;
+              const source = content.crop
+                ? cropRectToSource(content.crop, contentImage.naturalWidth, contentImage.naturalHeight)
+                : { x: 0, y: 0, width: contentImage.naturalWidth, height: contentImage.naturalHeight };
+              context.drawImage(contentImage, source.x, source.y, source.width, source.height, 0, 0, 1, 1);
+              context.restore();
             }
           }
           context.restore();
@@ -6694,6 +7190,82 @@ function renderPageTabs(compact = false) {
     });
   }
 
+  function buildPowerClipOverlay(container, content, editing) {
+    const corners = powerClipImageCorners(content).map((corner) => powerClipPointToContainerLocal(container, corner.x, corner.y));
+    const customViewBox = container.shape === "custom" ? (container.svgViewBox ?? [0, 0, 100, 100]) : [0, 0, 100, 100];
+    const [viewX, viewY, viewWidth, viewHeight] = customViewBox;
+    const local = corners.map((point) => container.shape === "custom"
+      ? { x: viewX + point.x / 100 * viewWidth, y: viewY + point.y / 100 * viewHeight }
+      : point);
+    const matrix = [
+      local[1].x - local[0].x,
+      local[1].y - local[0].y,
+      local[2].x - local[0].x,
+      local[2].y - local[0].y,
+      local[0].x,
+      local[0].y,
+    ];
+    const naturalWidth = Math.max(1, content.naturalWidth ?? 100);
+    const naturalHeight = Math.max(1, content.naturalHeight ?? 100);
+    const sourceRect = content.crop ? cropRectToSource(content.crop, naturalWidth, naturalHeight) : { x: 0, y: 0, width: naturalWidth, height: naturalHeight };
+    const clipId = `powerclip-${String(container.id).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+    const islamicMarkup = container.shape !== "custom" && !primitiveVectorShapes.includes(container.shape) ? getShapeClipMarkup(container.shape) : null;
+    const displayWidth = ((content.width ?? 36) / 100) * fittedCanvas.width * canvasZoom * (window.devicePixelRatio || 1);
+    return (
+      <svg className="canvas-powerclip-overlay" viewBox={customViewBox.join(" ")} preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <clipPath id={clipId}>
+            {container.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" />}
+            {container.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" />}
+            {container.shape === "polygon" && <polygon points={regularPolygonPoints(container.sides).map((point) => `${point.x},${point.y}`).join(" ")} />}
+            {container.shape === "custom" && <path d={container.svgPathData ?? pathToSvg(container.paths ?? [])} transform={container.svgTransform ? `matrix(${container.svgTransform.join(" ")})` : undefined} clipRule="evenodd" />}
+            {container.shape !== "custom" && !primitiveVectorShapes.includes(container.shape) && (islamicMarkup
+              ? <g dangerouslySetInnerHTML={{ __html: islamicMarkup }} />
+              : <rect x="0" y="0" width="100" height="100" />)}
+          </clipPath>
+        </defs>
+        <g clipPath={editing ? undefined : `url(#${clipId})`}>
+          <g transform={`matrix(${matrix.join(" ")})`} opacity={(content.opacity ?? 100) / 100}>
+            <svg width="1" height="1" viewBox={`${sourceRect.x} ${sourceRect.y} ${sourceRect.width} ${sourceRect.height}`} preserveAspectRatio="none">
+              <image href={resolveDisplayImageSource(content.src, displayWidth)} x={sourceRect.x} y={sourceRect.y} width={sourceRect.width} height={sourceRect.height} preserveAspectRatio="none" style={{ filter: imageFiltersToCss(content.imageFilters) }} />
+            </svg>
+          </g>
+        </g>
+      </svg>
+    );
+  }
+
+  function buildPowerClipForegroundOutline(object) {
+    if (object.type !== "shape") return null;
+    const stroke = Boolean(object.strokeEnabled);
+    const strokeColor = object.strokeColor ?? "#17352c";
+    const strokeOpacity = (object.strokeOpacity ?? 100) / 100;
+    const strokeWidth = object.strokeWidth ?? 2;
+    const vectorEffect = "non-scaling-stroke";
+    const customMarkup = object.shape === "custom" ? (object.svgPathData ?? pathToSvg(object.paths ?? [])) : null;
+    return (
+      <svg className="canvas-powerclip-foreground-outline" viewBox={object.shape === "custom" ? (object.svgViewBox ?? [0, 0, 100, 100]).join(" ") : "0 0 100 100"} preserveAspectRatio="none" aria-hidden="true">
+        {primitiveVectorShapes.includes(object.shape) && <>
+          {object.effectStrokeEnabled && <>
+            {object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect={vectorEffect} />}
+            {object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect={vectorEffect} />}
+            {object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect={vectorEffect} />}
+          </>}
+          {stroke && <>
+            {object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill="none" stroke={strokeColor} strokeOpacity={strokeOpacity} strokeWidth={strokeWidth} vectorEffect={vectorEffect} />}
+            {object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill="none" stroke={strokeColor} strokeOpacity={strokeOpacity} strokeWidth={strokeWidth} vectorEffect={vectorEffect} />}
+            {object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill="none" stroke={strokeColor} strokeOpacity={strokeOpacity} strokeWidth={strokeWidth} vectorEffect={vectorEffect} />}
+          </>}
+        </>}
+        {object.shape === "custom" && <>
+          {object.effectStrokeEnabled && <path d={customMarkup} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : vectorEffect} />}
+          {stroke && <path d={customMarkup} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill="none" stroke={strokeColor} strokeOpacity={object.svgImported ? object.strokeOpacity : strokeOpacity} strokeWidth={strokeWidth} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : vectorEffect} />}
+        </>}
+        {islamicShapes.some((shape) => shape.id === object.shape) && <ShapeArtwork shape={object.shape} color={object.color} className="canvas-powerclip-shape-outline" strokeOnly />}
+      </svg>
+    );
+  }
+
   function renderCanvasObject(sourceObject, interactive) {
     const object = colorSettings.mode === "cmyk" ? applyProofColors(sourceObject, proofColors, cmykDisplayColors) : sourceObject;
     const vectorShape = object.type === "shape" && (object.shape === "custom" || primitiveVectorShapes.includes(object.shape) || islamicShapes.some((shape) => shape.id === object.shape));
@@ -6722,6 +7294,19 @@ function renderPageTabs(compact = false) {
           ? fittedCanvas.height * (object.height ?? 36) / 100
           : object.height ?? 16;
     const resizeHandleSize = Math.max(14, Math.min(44, estimatedWidth * canvasZoom * 0.28, estimatedHeight * canvasZoom * 0.28));
+    if (object.type === "image" && object.powerClipContainerId) {
+      const clipContainer = findFlattenedObject(objects, object.powerClipContainerId);
+      if (clipContainer?.powerClipImageId === object.id && (!interactive || object.powerClipContainerId !== powerClipEditContainerId)) return null;
+    }
+    let powerClipOverlay = null;
+    let powerClipForegroundOutline = null;
+    if (!interactive && object.powerClipImageId && isPowerClipContainer(object)) {
+      const clipContent = findFlattenedObject(objects, object.powerClipImageId);
+      if (clipContent?.type === "image" && clipContent.powerClipContainerId === object.id) {
+        powerClipOverlay = buildPowerClipOverlay(object, clipContent, object.id === powerClipEditContainerId);
+        powerClipForegroundOutline = buildPowerClipForegroundOutline(object);
+      }
+    }
     return (
       <div
         key={`${interactive ? "control" : "art"}-${object.id}`}
@@ -6738,8 +7323,17 @@ function renderPageTabs(compact = false) {
           transformOrigin: `${object.pivotX ?? 50}% ${object.pivotY ?? 50}%`,
         }}
         onPointerDown={interactive && object.type !== "group" ? (event) => moveObject(event, object) : undefined}
+        onContextMenu={interactive && object.type !== "group" ? (event) => handleObjectContextMenu(event, object) : undefined}
+        onDoubleClick={interactive && object.type !== "group" ? (event) => {
+          if (isPowerClipContainer(object) && object.powerClipImageId) {
+            event.preventDefault();
+            event.stopPropagation();
+            enterPowerClipEdit(object);
+          }
+        } : undefined}
         onClick={interactive && object.type !== "group" && ["select", "multi", "node", "envelope"].includes(activeTool) ? (event) => {
           event.stopPropagation();
+          if (powerClipPlacementImageId) return;
           if (event.target.closest(".rotation-handle, .pivot-handle, .skew-handle, .resize-handle")) return;
           const rawTargetId = object.groupId && !groupEditMode ? object.groupId : object.id;
           const contourRoot = findContourRoot(objects, rawTargetId);
@@ -6758,6 +7352,7 @@ function renderPageTabs(compact = false) {
             if (!movedDuringDragRef.current) { selectObject(targetId); clickCountRef.current = 0; }
           } else {
             // Toggle rotation mode on second click of same object
+            if (isPowerClipContainer(object) && object.powerClipImageId) return;
             clickCountRef.current += 1;
             if (clickCountRef.current >= 2) { setRotationMode((prev) => !prev); clickCountRef.current = 0; }
           }
@@ -6789,18 +7384,20 @@ function renderPageTabs(compact = false) {
             <span className="canvas-text-layer canvas-text-fill" dir={object.direction ?? "auto"} style={{ ...getTextPreviewStyle({ ...object, strokeEnabled: false, shadowEnabled: false, glowEnabled: false, opacity: 100 }), WebkitTextStroke: "0 transparent", paintOrder: "normal", filter: object.innerShadowEnabled ? `url(#text-inner-${effectId})` : undefined }}>{object.text}</span>
           </span>}
           {vectorShape && primitiveVectorShapes.includes(object.shape) && <svg className="canvas-vector-shape canvas-primitive-vector" viewBox="0 0 100 100" preserveAspectRatio="none">
-            {object.effectStrokeEnabled && object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
-            {object.effectStrokeEnabled && object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
-            {object.effectStrokeEnabled && object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
-            {object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
-            {object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
-            {object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
+            {object.effectStrokeEnabled && object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
+            {object.effectStrokeEnabled && object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
+            {object.effectStrokeEnabled && object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
+            {object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
+            {object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
+            {object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
           </svg>}
-          {vectorShape && !primitiveVectorShapes.includes(object.shape) && <ShapeArtwork shape={object.shape} color={object.color} className="canvas-vector-shape" />}
+          {vectorShape && !primitiveVectorShapes.includes(object.shape) && <ShapeArtwork shape={object.shape} color={object.color} className="canvas-vector-shape" suppressStroke={Boolean(powerClipForegroundOutline)} />}
           {object.shape === "custom" && <svg className="canvas-vector-shape canvas-custom-vector" viewBox={(object.svgViewBox ?? [0, 0, 100, 100]).join(" ")} preserveAspectRatio="none">
-            {object.effectStrokeEnabled && <path d={object.svgPathData ?? pathToSvg(object.paths ?? [])} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill="none" stroke={object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />}
-            <path d={object.svgPathData ?? pathToSvg(object.paths ?? [])} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill={object.fillEnabled === false ? "none" : object.color ?? "#d5ad62"} fillOpacity={object.svgImported ? object.fillOpacity : (object.fillOpacity ?? 100) / 100} fillRule={object.fillRule ?? "evenodd"} stroke={object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={object.svgImported ? object.strokeOpacity : (object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 1} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />
+            {object.effectStrokeEnabled && <path d={object.svgPathData ?? pathToSvg(object.paths ?? [])} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />}
+            <path d={object.svgPathData ?? pathToSvg(object.paths ?? [])} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill={object.fillEnabled === false ? "none" : object.color ?? "#d5ad62"} fillOpacity={object.svgImported ? object.fillOpacity : (object.fillOpacity ?? 100) / 100} fillRule={object.fillRule ?? "evenodd"} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={object.svgImported ? object.strokeOpacity : (object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 1} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />
           </svg>}
+          {powerClipOverlay}
+          {powerClipForegroundOutline}
           {object.type === "shape" && !vectorShape && <span className={`canvas-shape shape-${object.shape ?? "line"}`} style={{ width: `${object.width ?? 140}px`, height: `${object.height ?? 16}px`, backgroundColor: object.shape === "circle-outline" ? "transparent" : object.color, borderColor: object.color }} />}
           {object.type === "image" && (imageCrop ? <div className="canvas-image-viewport" style={{ aspectRatio: imageAspectRatio }}>
             <img className="canvas-image canvas-image--cropped" src={resolveDisplayImageSource(object.src, estimatedWidth * canvasZoom * (window.devicePixelRatio || 1))} alt="Cropped poster element" decoding="async" style={{ left: `${-imageCrop.x / imageCrop.width * 100}%`, top: `${-imageCrop.y / imageCrop.height * 100}%`, width: `${100 / imageCrop.width}%`, height: `${100 / imageCrop.height}%`, filter: imageFiltersToCss(object.imageFilters) }} />
@@ -7155,28 +7752,28 @@ function renderPageTabs(compact = false) {
 
         <div className="editor-command-bar" aria-label="Main toolbar">
           <div className="editor-command-actions" role="group" aria-label="Project and view commands">
-            <span className="editor-command-item"><button id="command-new-action" type="button" title="New project" aria-label="New" onClick={createNewProject}><ToolIcon name="new" /></button><label className="command-label" htmlFor="command-new-action">New</label></span>
-            <span className="editor-command-item"><button id="command-open-action" type="button" title="Open project file" aria-label="Open" onClick={openProjectFile}><ToolIcon name="open" /></button><label className="command-label" htmlFor="command-open-action">Open</label></span>
-            <span className="editor-command-item"><button id="command-save-action" type="button" title="Save project file" aria-label="Save" onClick={saveProjectFile}><ToolIcon name="save" /></button><label className="command-label" htmlFor="command-save-action">Save</label></span>
-            <span className="editor-command-item"><button id="command-save-as-action" type="button" title="Save project as a new QPM file" aria-label="Save As" onClick={saveProjectAs}><ToolIcon name="save" /></button><label className="command-label" htmlFor="command-save-as-action">Save As</label></span>
+            <span className="editor-command-item"><button id="command-new-action" type="button" title="New document" data-tooltip="New document" aria-label="New document" onClick={createNewProject}><ToolIcon name="new" /></button><label className="command-label" htmlFor="command-new-action">New</label></span>
+            <span className="editor-command-item"><button id="command-open-action" type="button" title="Open project" data-tooltip="Open project" aria-label="Open project" onClick={openProjectFile}><ToolIcon name="open" /></button><label className="command-label" htmlFor="command-open-action">Open</label></span>
+            <span className="editor-command-item"><button id="command-save-action" type="button" title="Save project file" data-tooltip="Save project" aria-label="Save project" onClick={saveProjectFile}><ToolIcon name="save" /></button><label className="command-label" htmlFor="command-save-action">Save</label></span>
+            <span className="editor-command-item"><button id="command-save-as-action" type="button" title="Save as a new QPM file" data-tooltip="Save As" aria-label="Save As" onClick={saveProjectAs}><ToolIcon name="save" /></button><label className="command-label" htmlFor="command-save-as-action">Save As</label></span>
             <span className="command-divider" />
-            <span className="editor-command-item"><button id="command-undo-action" type="button" title="Undo" aria-label="Undo" disabled={!history.length && !pathDraft?.length} onClick={undo}><ToolIcon name="undo" /></button><label className="command-label" htmlFor="command-undo-action">Undo</label></span>
-            <span className="editor-command-item"><button id="command-redo-action" type="button" title="Redo" aria-label="Redo" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /></button><label className="command-label" htmlFor="command-redo-action">Redo</label></span>
+            <span className="editor-command-item"><button id="command-undo-action" type="button" title="Undo" data-tooltip="Undo" aria-label="Undo" disabled={!history.length && !pathDraft?.length} onClick={undo}><ToolIcon name="undo" /></button><label className="command-label" htmlFor="command-undo-action">Undo</label></span>
+            <span className="editor-command-item"><button id="command-redo-action" type="button" title="Redo" data-tooltip="Redo" aria-label="Redo" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /></button><label className="command-label" htmlFor="command-redo-action">Redo</label></span>
             <span className="command-divider" />
-            <span className="editor-command-item"><button id="command-image-action" type="button" title="Import image" aria-label="Image" onClick={() => uploadRef.current?.click()}><ToolIcon name="image" /></button><label className="command-label" htmlFor="command-image-action">Image</label></span>
-            <span className="editor-command-item"><button id="command-flowers-action" type="button" title="Open flower collection" aria-label="Flowers" onClick={() => setFlowerPickerOpen(true)}><ToolIcon name="flowers" /></button><label className="command-label" htmlFor="command-flowers-action">Flowers</label></span>
-            <span className="editor-command-item"><button id="command-svg-action" type="button" title="Import editable SVG" aria-label="SVG" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}><ToolIcon name="vector" /></button><label className="command-label" htmlFor="command-svg-action">SVG</label></span>
-            <span className="editor-command-item"><button id="command-export-action" type="button" title="Export poster" aria-label="Export" onClick={() => openExport("png")}><ToolIcon name="export" /></button><label className="command-label" htmlFor="command-export-action">Export</label></span>
+            <span className="editor-command-item"><button id="command-image-action" type="button" title="Import image" data-tooltip="Import image" aria-label="Import image" onClick={() => uploadRef.current?.click()}><ToolIcon name="image" /></button><label className="command-label" htmlFor="command-image-action">Image</label></span>
+            <span className="editor-command-item"><button id="command-flowers-action" type="button" title="Open flower collection" data-tooltip="Flowers" aria-label="Flowers" onClick={() => setFlowerPickerOpen(true)}><ToolIcon name="flowers" /></button><label className="command-label" htmlFor="command-flowers-action">Flowers</label></span>
+            <span className="editor-command-item"><button id="command-svg-action" type="button" title="Import editable SVG" data-tooltip="Import SVG" aria-label="Import SVG" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}><ToolIcon name="vector" /></button><label className="command-label" htmlFor="command-svg-action">SVG</label></span>
+            <span className="editor-command-item"><button id="command-export-action" type="button" title="Export poster" data-tooltip="Export" aria-label="Export" onClick={() => openExport("png")}><ToolIcon name="export" /></button><label className="command-label" htmlFor="command-export-action">Export</label></span>
             <span className="command-divider" />
-            <span className="editor-command-item"><button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /></button></span>
+            <span className="editor-command-item"><button type="button" title="Zoom out" data-tooltip="Zoom out" aria-label="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /></button></span>
             <span className="command-zoom-value">{Math.round(canvasZoom * fittedCanvas.scale * 100)}%</span>
-            <span className="editor-command-item"><button id="command-fit-selection" type="button" aria-label="Fit Selection" title="Fit selection (Ctrl+Shift+F)" disabled={!selectedIds.length} onClick={fitSelectionInView}><ToolIcon name="fitSelection" /></button><label className="command-label" htmlFor="command-fit-selection">Fit Sel.</label></span>
-            <span className="editor-command-item"><button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /></button></span>
-            <span className="editor-command-item"><button id="command-fit-page" type="button" title="Fit page to workspace" aria-label="Fit page" onClick={resetCanvasView}><ToolIcon name="fit" /></button><label className="command-label" htmlFor="command-fit-page">Fit Page</label></span>
-            <span className="editor-command-item"><button id="command-fit-workspace" type="button" title="Fit complete workspace" aria-label="Fit Workspace" onClick={fitWorkspaceInView}><ToolIcon name="workspace" /></button><label className="command-label" htmlFor="command-fit-workspace">Workspace</label></span>
-            <span className="editor-command-item"><button id="command-actual-size" type="button" title="Show document at actual pixel size" aria-label="Actual size" onClick={zoomCanvasToActualSize}><span className="command-symbol" aria-hidden="true">1:1</span></button><label className="command-label" htmlFor="command-actual-size">Actual</label></span>
+            <span className="editor-command-item"><button id="command-fit-selection" type="button" aria-label="Fit Selection" title="Fit selection to workspace (Ctrl+Shift+F)" data-tooltip="Fit Selection" disabled={!selectedIds.length} onClick={fitSelectionInView}><ToolIcon name="fitSelection" /></button><label className="command-label" htmlFor="command-fit-selection">Fit Sel.</label></span>
+            <span className="editor-command-item"><button type="button" title="Zoom in" data-tooltip="Zoom in" aria-label="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /></button></span>
+            <span className="editor-command-item"><button id="command-fit-page" type="button" title="Fit page to workspace" data-tooltip="Fit page" aria-label="Fit page" onClick={resetCanvasView}><ToolIcon name="fit" /></button><label className="command-label" htmlFor="command-fit-page">Fit Page</label></span>
+            <span className="editor-command-item"><button id="command-fit-workspace" type="button" title="Fit complete workspace" data-tooltip="Fit Workspace" aria-label="Fit Workspace" onClick={fitWorkspaceInView}><ToolIcon name="workspace" /></button><label className="command-label" htmlFor="command-fit-workspace">Workspace</label></span>
+            <span className="editor-command-item"><button id="command-actual-size" type="button" title="Show document at actual pixel size" data-tooltip="Actual size" aria-label="Actual size" onClick={zoomCanvasToActualSize}><span className="command-symbol" aria-hidden="true">1:1</span></button><label className="command-label" htmlFor="command-actual-size">Actual</label></span>
             <span className="command-divider" />
-            <span className="editor-command-item"><button id="command-page-setup" type="button" className="page-setup-action" title="Document size, units, print resolution, and background" aria-label="Page Setup" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}><ToolIcon name="settings" /></button><label className="command-label" htmlFor="command-page-setup">Page Setup<small className="page-setup-meta">{pageSizeSummary} · {printDpi} DPI</small></label></span>
+            <span className="editor-command-item"><button id="command-page-setup" type="button" className="page-setup-action" title="Page Setup: size, units, resolution, and background" data-tooltip="Page Setup" aria-label="Page Setup" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}><ToolIcon name="settings" /></button><label className="command-label" htmlFor="command-page-setup">Page Setup<small className="page-setup-meta">{pageSizeSummary} · {printDpi} DPI</small></label></span>
           </div>
         </div>
         <div className="editor-property-bar">
@@ -7287,8 +7884,8 @@ function renderPageTabs(compact = false) {
                 <button type="button" className="context-delete-action" aria-label="Delete selected object" title="Delete selected object" onClick={deleteSelectedObjects}><ToolIcon name="delete" /></button>
               </>}
               {selectedIds.length > 1 && <>
-                <button type="button" title="Group selected objects" onClick={groupSelected}>Group</button>
-                <button type="button" title="Delete selected objects" onClick={deleteSelectedObjects}>Delete</button>
+                <button type="button" className="property-icon-action" aria-label="Group selected objects" data-tooltip="Group selected objects" title="Group selected objects" onClick={groupSelected}><ToolIcon name="group" /></button>
+                <button type="button" className="property-icon-action" aria-label="Delete selected objects" data-tooltip="Delete selected objects" title="Delete selected objects" onClick={deleteSelectedObjects}><ToolIcon name="delete" /></button>
               </>}
             </> : <>
               <span className="context-object-label">Page properties</span>
@@ -7385,6 +7982,8 @@ function renderPageTabs(compact = false) {
                   onGuidePointerCancel={cancelGuidelineDrag}
                 />
                 {guidePlacementAxis && <div className="guideline-placement-status" role="status">{`Tap or click the workspace to place a ${guidePlacementAxis} guideline. Press Esc to cancel.`}</div>}
+                {powerClipPlacementImageId && <div className="guideline-placement-status" role="status">PowerClip: click a vector shape container on this page. Press Esc to cancel.</div>}
+                {powerClipEditContainerId && <div className="guideline-placement-status" role="status">Editing PowerClip contents. Drag the image inside the container. Press Esc or click outside to finish.</div>}
               <div className="workspace-plane" role="group" aria-label="Pasteboard workspace" data-workspace-extent={WORKSPACE_EXTENT} style={{ width: `${workspaceCanvas.width}px`, height: `${workspaceCanvas.height}px`, transform: "translate(-50%, -50%)" }}>
           <div ref={canvasRef} className={`poster-canvas tool-${activeTool}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: displayBackground, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) dragRef.current = null; blendPreviewRef.current = null; setSelectionMarquee(null); setShapeDraftState(null); envelopeDragRef.current = null; }}>
                 <div className="poster-artwork">
@@ -7477,6 +8076,26 @@ function renderPageTabs(compact = false) {
           </main>
 
           {mobilePropertiesOpen && <button type="button" className="mobile-properties-backdrop" aria-label="Close properties" onClick={closeMobileProperties} />}
+          {objectContextMenu && (() => {
+            const target = findFlattenedObject(objects, objectContextMenu.objectId) ?? findObject(objects, objectContextMenu.objectId);
+            if (!target) return null;
+            const containerWithContent = isPowerClipContainer(target) && Boolean(target.powerClipImageId);
+            const clippedImage = target.type === "image" && Boolean(target.powerClipContainerId);
+            return (
+              <div className="object-context-menu" role="menu" aria-label="Object actions" style={{ left: objectContextMenu.x, top: objectContextMenu.y }} onPointerDown={(event) => event.stopPropagation()} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
+                {target.type === "image" && !clippedImage && <button type="button" role="menuitem" onClick={() => startPowerClipPlacement(target)}>PowerClip Inside</button>}
+                {(containerWithContent || clippedImage) && <button type="button" role="menuitem" onClick={() => enterPowerClipEdit(containerWithContent ? target : findFlattenedObject(objects, target.powerClipContainerId))}>Edit PowerClip</button>}
+                {(containerWithContent || clippedImage) && <button type="button" role="menuitem" onClick={() => removePowerClipForObject(target)}>Remove PowerClip</button>}
+                <button type="button" role="menuitem" onClick={() => {
+                  saveHistory();
+                  setObjects((current) => sanitizePowerClipObjects(removeObjectsById(current, new Set([target.id]))));
+                  if (powerClipEditContainerId === target.id) setPowerClipEditContainerId(null);
+                  setObjectContextMenu(null);
+                  selectObject(null);
+                }}>Delete</button>
+              </div>
+            );
+          })()}
           <aside className={`properties-docker${desktopPropertiesCollapsed ? " is-collapsed" : ""}${desktopDockerVisible ? "" : " is-hidden"}`} aria-label="Properties Docker">
           <nav className="docker-tab-rail" aria-label="Docker tabs">
             {desktopPropertiesCollapsed && <button type="button" className="docker-expand-tab" aria-label="Expand Docker" title="Expand Docker" onClick={() => setDesktopPropertiesCollapsed(false)}>›</button>}
@@ -7489,8 +8108,8 @@ function renderPageTabs(compact = false) {
             <button type="button" className="mobile-properties-close" aria-label="Close properties" onClick={closeMobileProperties}>×</button>
             <h2>{selectedObject ? `${selectedObject.type === "text" ? "Text" : selectedObject.type === "image" ? "Image" : selectedObject.type === "group" ? "Group" : "Shape"} Properties` : "Properties & Layers"}</h2>
             <p className="panel-hint">{selectedIds.length > 1 ? `${selectedIds.length} objects selected.` : "Select an element on your canvas to edit it."}</p>
-            {selectedObject && dockerTab === "properties" && <details className="text-section" data-docker-section="properties" open><summary>Position &amp; Size</summary><label className="field-label">X ({sizeUnit})<input aria-label="Docker object X position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.x ?? 0) / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ x: (px / dimensions.width) * 100 }); }} /></label><label className="field-label">Y ({sizeUnit})<input aria-label="Docker object Y position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.y ?? 0) / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ y: (px / dimensions.height) * 100 }); }} /></label>{selectedObject.width != null && <label className="field-label">Width<input aria-label="Docker object width" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.width / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ width: Math.max(0.1, (px / dimensions.width) * 100) }); }} /></label>}{selectedObject.height != null && <label className="field-label">Height<input aria-label="Docker object height" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.height / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ height: Math.max(0.1, (px / dimensions.height) * 100) }); }} /></label>}<label className="field-label">Rotation<input aria-label="Docker object rotation" className="number-input" type="number" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /></label></details>}<button type="button" aria-label="Reset rotation pivot to center" onClick={() => updateSelected({ pivotX: 50, pivotY: 50 })}>Reset rotation pivot to center</button>
-            {objects.length > 0 && <details className="text-section" data-docker-section="layers">
+            {selectedObject && dockerTab === "properties" && <details className="text-section" data-docker-section="properties" open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches}><summary>Position &amp; Size</summary><label className="field-label">X ({sizeUnit})<input aria-label="Docker object X position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.x ?? 0) / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ x: (px / dimensions.width) * 100 }); }} /></label><label className="field-label">Y ({sizeUnit})<input aria-label="Docker object Y position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.y ?? 0) / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ y: (px / dimensions.height) * 100 }); }} /></label>{selectedObject.width != null && <label className="field-label">Width<input aria-label="Docker object width" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.width / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ width: Math.max(0.1, (px / dimensions.width) * 100) }); }} /></label>}{selectedObject.height != null && <label className="field-label">Height<input aria-label="Docker object height" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.height / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ height: Math.max(0.1, (px / dimensions.height) * 100) }); }} /></label>}<label className="field-label">Rotation<input aria-label="Docker object rotation" className="number-input" type="number" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /></label></details>}<button type="button" aria-label="Reset rotation pivot to center" onClick={() => updateSelected({ pivotX: 50, pivotY: 50 })}>Reset rotation pivot to center</button>
+            {objects.length > 0 && <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="layers">
               <summary>Arrange & Layers</summary>
               <label className="field-label" htmlFor="canvas-layers">Canvas layers</label>
               <select id="canvas-layers" className="font-select layer-multi-select" multiple size={Math.min(6, Math.max(2, objects.length))} value={selectedIds.map(String)} onChange={selectLayersFromEvent}>
@@ -7520,7 +8139,7 @@ function renderPageTabs(compact = false) {
                 {(canvasViewOffset.x || canvasViewOffset.y) !== 0 && <button type="button" onClick={resetCanvasView}>Reset Canvas View</button>}
               </div>
             </details>}
-            {selectedObject && <details className="text-section" data-docker-section="properties">
+            {selectedObject && <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="properties">
               <summary>Transparency</summary>
               <label className="field-label" htmlFor="object-opacity">Object opacity <span>{selectedObject.opacity ?? 100}%</span></label>
               <input id="object-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.opacity ?? 100} onPointerDown={saveHistory} onChange={(event) => updateSelected({ opacity: Number(event.target.value) })} />
@@ -7564,7 +8183,7 @@ function renderPageTabs(compact = false) {
                 <button type="button" onClick={() => { saveHistory(); updateSelectedTransparencyMask({ stops: [...(selectedObject.transparencyMask.stops ?? defaultTransparencyStops), { id: nextObjectId("opacity-stop"), offset: 50, opacity: 50 }] }); }}>Add gradient stop</button>
               </>}
             </details>}
-            {selectedObject && <details className="text-section" data-docker-section="properties">
+            {selectedObject && <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="properties">
               <summary>Transform</summary>
               <label className="field-label" htmlFor="object-rotation">Rotation <span>{selectedObject.rotation ?? 0}°</span></label>
               <input id="object-rotation" className="size-range" type="range" min="-180" max="180" value={selectedObject.rotation ?? 0} onPointerDown={selectedObject.type === "group" ? saveHistory : undefined} onChange={(event) => updateSelected({ rotation: Number(event.target.value) })} />
@@ -7573,7 +8192,7 @@ function renderPageTabs(compact = false) {
                 <button type="button" aria-pressed={Boolean(selectedObject.flipVertical)} onClick={() => flipSelected("vertical")}>↕ Flip Vertical</button>
               </div>
             </details>}
-            {selectedObject?.type === "group" && <details className="text-section" data-docker-section="properties">
+            {selectedObject?.type === "group" && <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="properties">
               <summary>Group Transform</summary>
               <label className="field-label" htmlFor="group-width">Width <span>{selectedObject.width.toFixed(1)}%</span></label>
               <input id="group-width" className="size-range" type="range" min="2" max="200" value={selectedObject.width} onPointerDown={saveHistory} onChange={(event) => updateSelected({ width: Number(event.target.value) })} />
@@ -7581,12 +8200,12 @@ function renderPageTabs(compact = false) {
               <input id="group-height" className="size-range" type="range" min="2" max="200" value={selectedObject.height} onPointerDown={saveHistory} onChange={(event) => updateSelected({ height: Number(event.target.value) })} />
             </details>}
             {selectedObject?.type === "text" && <>
-              <details className="text-section" data-docker-section="text">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="text">
                 <summary>Text</summary>
                 <label className="field-label" htmlFor="poster-text">Content</label>
                 <textarea id="poster-text" className="text-input" dir={selectedObject.direction ?? "auto"} style={{ fontFamily: resolveTextFontFamily(selectedObject.fontFamily ?? fontOptions[0].value), fontWeight: selectedObject.fontWeight ?? (selectedObject.bold ? 700 : 400), fontStyle: selectedObject.italic ? "italic" : "normal", letterSpacing: `${selectedObject.letterSpacing ?? 0}px`, wordSpacing: `${selectedObject.wordSpacing ?? 0}px`, lineHeight: selectedObject.lineHeight ?? 1.25 }} value={selectedObject.text} onFocus={() => beginTextEdit(selectedObject)} onBlur={() => endTextEdit(selectedObject.id)} onChange={(event) => updateTextFromEditor(event.target.value)} />
               </details>
-              <details className="text-section" data-docker-section="text">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="text">
                 <summary>Font</summary>
                 <label className="field-label" htmlFor="font-family">Typeface</label>
                 <input aria-label="Search fonts" className="text-input font-search" placeholder="Search fonts" value={fontSearch} onChange={(event) => setFontSearch(event.target.value)} />
@@ -7663,7 +8282,7 @@ function renderPageTabs(compact = false) {
                 <label className="field-label" htmlFor="text-direction">Direction</label>
                 <select id="text-direction" className="font-select" value={selectedObject.direction ?? "auto"} onChange={(event) => updateSelected({ direction: event.target.value })}><option value="auto">Automatic</option><option value="rtl">Right to left</option><option value="ltr">Left to right</option></select>
               </details>
-              <details className="text-section" data-docker-section="fill">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="fill">
                 <summary>Fill</summary>
                 <label className="field-label" htmlFor="fill-mode">Fill type</label>
                 <select id="fill-mode" className="font-select" value={selectedObject.fillMode ?? "solid"} onChange={(event) => updateSelected({ fillMode: event.target.value })}><option value="solid">Solid</option><option value="gradient">Gradient</option><option value="image">Image</option></select>
@@ -7693,7 +8312,7 @@ function renderPageTabs(compact = false) {
                   </>}
                 </>}
               </details>
-              <details className="text-section text-designs-section" data-docker-section="text">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section text-designs-section" data-docker-section="text">
                 <summary>Text Designs</summary>
                 <div className="text-design-grid">
                   {textDesigns.map((design) => <button key={design.label} type="button" className={`text-design-card${selectedObject.textDesignLabel === design.label ? " is-applied" : ""}`} aria-label={`Apply ${design.label} text design`} onClick={() => applyTextDesign(design)}>
@@ -7703,7 +8322,7 @@ function renderPageTabs(compact = false) {
                 </div>
                 <button className="reset-text-design" type="button" onClick={resetTextDesign}>Reset Text Design</button>
               </details>
-              <details className="text-section" data-docker-section="outline">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="outline">
                 <summary>Outline</summary>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.strokeEnabled)} onChange={(event) => { saveHistory(); updateSelected({ strokeEnabled: event.target.checked }); }} />Enable outline</label>
                 {selectedObject.strokeEnabled && <>
@@ -7725,7 +8344,7 @@ function renderPageTabs(compact = false) {
                   </select>
                 </>}
               </details>
-              <details className="text-section" data-docker-section="effects">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="effects">
                 <summary>Outer Shadow</summary>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.shadowEnabled)} onChange={(event) => { saveHistory(); updateSelected({ shadowEnabled: event.target.checked }); }} />Enable shadow</label>
                 {selectedObject.shadowEnabled && <>
@@ -7736,7 +8355,7 @@ function renderPageTabs(compact = false) {
                   <label className="field-label" htmlFor="shadow-opacity">Shadow opacity <span>{selectedObject.shadowOpacity ?? 65}%</span></label><input id="shadow-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.shadowOpacity ?? 65} onPointerDown={saveHistory} onChange={(event) => updateSelected({ shadowOpacity: Number(event.target.value) })} />
                 </>}
               </details>
-              <details className="text-section" data-docker-section="effects">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="effects">
                 <summary>Inner Shadow</summary>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.innerShadowEnabled)} onChange={(event) => { saveHistory(); updateSelected({ innerShadowEnabled: event.target.checked }); }} />Enable inner shadow</label>
                 {selectedObject.innerShadowEnabled && <>
@@ -7747,7 +8366,7 @@ function renderPageTabs(compact = false) {
                   <label className="field-label" htmlFor="text-inner-shadow-opacity">Opacity <span>{selectedObject.innerShadowOpacity ?? 55}%</span></label><input id="text-inner-shadow-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.innerShadowOpacity ?? 55} onPointerDown={saveHistory} onChange={(event) => updateSelected({ innerShadowOpacity: Number(event.target.value) })} />
                 </>}
               </details>
-              <details className="text-section" data-docker-section="effects">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="effects">
                 <summary>Glow</summary>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.glowEnabled)} onChange={(event) => updateSelected({ glowEnabled: event.target.checked })} />Enable glow</label>
                 {selectedObject.glowEnabled && <>
@@ -7756,7 +8375,7 @@ function renderPageTabs(compact = false) {
                   <label className="field-label" htmlFor="glow-opacity">Glow opacity <span>{selectedObject.glowOpacity ?? 75}%</span></label><input id="glow-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.glowOpacity ?? 75} onChange={(event) => updateSelected({ glowOpacity: Number(event.target.value) })} />
                 </>}
               </details>
-              <details className="text-section" data-docker-section="text">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="text">
                 <summary>Spacing</summary>
                 <label className="field-label" htmlFor="word-spacing">Word spacing <span>{selectedObject.wordSpacing ?? 0}px</span></label>
                 <div className="font-size-controls"><input id="word-spacing" className="size-range" type="range" min="-20" max="50" step="1" value={selectedObject.wordSpacing ?? 0} onPointerDown={saveHistory} onChange={(event) => updateSelected({ wordSpacing: Number(event.target.value) })} /><input aria-label="Word spacing in pixels" className="number-input" type="number" min="-100" max="200" value={selectedObject.wordSpacing ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ wordSpacing: Number(event.target.value) || 0 })} /><button type="button" onClick={() => { saveHistory(); updateSelected({ wordSpacing: 0 }); }}>Reset</button></div>
@@ -7766,14 +8385,14 @@ function renderPageTabs(compact = false) {
                 <label className="field-label" htmlFor="line-height">Line height <span>{(selectedObject.lineHeight ?? 1.25).toFixed(2)}×</span></label>
                 <input id="line-height" className="size-range" type="range" min="0.8" max="3" step="0.05" value={selectedObject.lineHeight ?? 1.25} onPointerDown={saveHistory} onChange={(event) => updateSelected({ lineHeight: Number(event.target.value) })} />
               </details>
-              <details className="text-section" data-docker-section="properties">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="properties">
                 <summary>Position</summary>
                 <label className="field-label" htmlFor="text-position-x">X position (%)</label>
                 <input id="text-position-x" className="number-input" type="number" step="0.1" value={selectedObject.x} onChange={(event) => updateSelected({ x: Number(event.target.value) || 0 })} />
                 <label className="field-label" htmlFor="text-position-y">Y position (%)</label>
                 <input id="text-position-y" className="number-input" type="number" step="0.1" value={selectedObject.y} onChange={(event) => updateSelected({ y: Number(event.target.value) || 0 })} />
               </details>
-              <details className="text-section" data-docker-section="layers">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="layers">
                 <summary>Layer</summary>
                 <div className="text-layer-actions">
                   <button disabled={selectedLayerIndex >= objects.length - 1} onClick={() => moveSelectedLayer(1)}>Bring Forward</button>
@@ -7784,7 +8403,7 @@ function renderPageTabs(compact = false) {
               </details>
             </>}
             {selectedObject?.type === "shape" && <>
-              <details className="text-section" data-docker-section="shape">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="shape">
                 <summary>Shape</summary>
               <label className="field-label color-label">Shape color<input type="color" value={selectedObject.color ?? "#d5ad62"} onPointerDown={saveHistory} onChange={(event) => updateSelected({ color: event.target.value })} /></label>
               {renderNativeCmykFields("color")}
@@ -7831,7 +8450,7 @@ function renderPageTabs(compact = false) {
               </details>
             </>}
             {selectedObject?.type === "image" && <>
-              <details className="text-section" data-docker-section="image">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="image">
                 <summary>Image</summary>
               <button className="replace-image-btn" type="button" onClick={beginImageCrop}>Crop image</button>
               <button className="replace-image-btn" type="button" onClick={() => setEditingImageId(selectedObject.id)}>Edit image / Remove background</button>
@@ -7843,7 +8462,7 @@ function renderPageTabs(compact = false) {
               <label className="field-label" htmlFor="image-opacity">Transparency <span>{100 - (selectedObject.opacity ?? 100)}%</span></label>
               <input id="image-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.opacity ?? 100} onPointerDown={saveHistory} onChange={(event) => updateSelected({ opacity: Number(event.target.value) })} />
               </details>
-              <details className="text-section image-filters-section" data-docker-section="image">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section image-filters-section" data-docker-section="image">
                 <summary>Image Filters</summary>
                 <div className="image-filter-presets" aria-label="Image filter presets">
                   {Object.entries(IMAGE_FILTER_PRESETS).map(([name, filters]) => <button key={name} type="button" onClick={() => { saveHistory(); updateSelected({ imageFilters: { ...filters } }); }}>{name}</button>)}
@@ -7859,7 +8478,7 @@ function renderPageTabs(compact = false) {
                 })}
                 <button type="button" className="replace-image-btn" onClick={() => { saveHistory(); updateSelected({ imageFilters: { ...DEFAULT_IMAGE_FILTERS } }); }}>Reset Filters</button>
               </details>
-              <details className="text-section image-effects-section" data-docker-section="effects">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section image-effects-section" data-docker-section="effects">
                 <summary>Image Effects</summary>
                 <label className="effect-toggle"><input type="checkbox" checked={Boolean(selectedObject.imageOutlineEnabled)} onChange={(event) => { saveHistory(); updateSelected({ imageOutlineEnabled: event.target.checked }); }} />Enable outline</label>
                 {selectedObject.imageOutlineEnabled && <>
@@ -7883,7 +8502,7 @@ function renderPageTabs(compact = false) {
                   <label className="field-label" htmlFor="image-inner-shadow-opacity">Opacity <span>{selectedObject.imageInnerShadowOpacity ?? 55}%</span></label><input id="image-inner-shadow-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.imageInnerShadowOpacity ?? 55} onPointerDown={saveHistory} onChange={(event) => updateSelected({ imageInnerShadowOpacity: Number(event.target.value) })} />
                 </>}
               </details>
-              <details className="text-section" data-docker-section="image">
+              <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="image">
                 <summary>Position</summary>
                 <label className="field-label" htmlFor="image-position-x">X position (%)</label>
                 <input id="image-position-x" className="number-input" type="number" step="0.1" value={selectedObject.x} onChange={(event) => updateSelected({ x: Number(event.target.value) || 0 })} />
@@ -7921,14 +8540,14 @@ function renderPageTabs(compact = false) {
         </div>
         {documentSizeOpen && <div className="document-size-backdrop" role="presentation">
           <section className="document-size-dialog" role="dialog" aria-modal="true" aria-labelledby="document-size-title">
-            <header className="document-size-header"><div><span>DOCUMENT</span><h2 id="document-size-title">Page Setup</h2><p>Page size, print resolution, units, color, and background</p></div><button type="button" aria-label="Close Page Setup" onClick={closePageSetup}>×</button></header>
+            <header className="document-size-header"><div><span>DOCUMENT</span><h2 id="document-size-title"><ToolIcon name="settings" />Page Setup</h2><p>Page size, print resolution, units, color, and background</p></div><button type="button" aria-label="Close Page Setup" title="Close Page Setup" onClick={closePageSetup}>×</button></header>
             <div className="size-picker mobile-size-picker">
-              <label htmlFor="mobile-canvas-size">Canvas size<select id="mobile-canvas-size" value={canvasSize} onChange={(event) => { changeCanvasSize(event.target.value); if (window.matchMedia(COMPACT_EDITOR_QUERY).matches && event.target.value !== "Custom") setDocumentSizeOpen(false); }}>{Object.keys(canvasSizes).map((size) => <option key={size}>{size}</option>)}<option value="Custom">Custom dimensions</option></select></label>
-              <label htmlFor="page-orientation">Orientation<select id="page-orientation" aria-label="Page orientation" value={pageOrientation} onChange={(event) => updatePageOrientation(event.target.value)}><option value="portrait">Portrait</option><option value="landscape">Landscape</option><option value="square">Square</option></select></label>
-              <label htmlFor="mobile-canvas-unit">Units<select id="mobile-canvas-unit" aria-label="Page measurement units" value={sizeUnit} onChange={(event) => { setSizeUnit(event.target.value); setDimensionError(""); }}><option value="mm">Millimeters (mm)</option><option value="cm">Centimeters (cm)</option><option value="in">Inches (in)</option><option value="ft">Feet (ft)</option><option value="px">Pixels (px)</option></select></label>
+              <label htmlFor="mobile-canvas-size"><span className="page-setup-field-label"><ToolIcon name="rectangle" />Canvas size</span><select id="mobile-canvas-size" value={canvasSize} onChange={(event) => { changeCanvasSize(event.target.value); if (window.matchMedia(COMPACT_EDITOR_QUERY).matches && event.target.value !== "Custom") setDocumentSizeOpen(false); }}>{Object.keys(canvasSizes).map((size) => <option key={size}>{size}</option>)}<option value="Custom">Custom dimensions</option></select></label>
+              <label htmlFor="page-orientation"><span className="page-setup-field-label"><ToolIcon name="rotate" />Orientation</span><select id="page-orientation" aria-label="Page orientation" value={pageOrientation} onChange={(event) => updatePageOrientation(event.target.value)}><option value="portrait">Portrait</option><option value="landscape">Landscape</option><option value="square">Square</option></select></label>
+              <label htmlFor="mobile-canvas-unit"><span className="page-setup-field-label"><ToolIcon name="settings" />Units</span><select id="mobile-canvas-unit" aria-label="Page measurement units" value={sizeUnit} onChange={(event) => { setSizeUnit(event.target.value); setDimensionError(""); }}><option value="mm">Millimeters (mm)</option><option value="cm">Centimeters (cm)</option><option value="in">Inches (in)</option><option value="ft">Feet (ft)</option><option value="px">Pixels (px)</option></select></label>
               {canvasSize === "Custom" && <div className="custom-size-fields"><label>Width<input aria-label={`Custom width in ${sizeUnit}`} type="number" min="0.01" max={formatUnitValue(50_000, sizeUnit)} step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit]} value={formatUnitValue(customWidth, sizeUnit)} onChange={(event) => updateCustomDimension("width", event.target.value)} /></label><label>Height<input aria-label={`Custom height in ${sizeUnit}`} type="number" min="0.01" max={formatUnitValue(50_000, sizeUnit)} step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit]} value={formatUnitValue(customHeight, sizeUnit)} onChange={(event) => updateCustomDimension("height", event.target.value)} /></label></div>}
               <span className="size-picker-physical" aria-live="polite">{pageSizeSummary}</span>
-              <label htmlFor="mobile-print-dpi">Print resolution<select id="mobile-print-dpi" value={printDpi} onChange={(event) => setPrintDpi(Number(event.target.value))}><option value="150">150 DPI</option><option value="300">300 DPI</option><option value="600">600 DPI</option></select></label>
+              <label htmlFor="mobile-print-dpi"><span className="page-setup-field-label"><ToolIcon name="settings" />Print resolution</span><select id="mobile-print-dpi" value={printDpi} onChange={(event) => setPrintDpi(Number(event.target.value))}><option value="150">150 DPI</option><option value="300">300 DPI</option><option value="600">600 DPI</option></select></label>
               <span className="size-picker-print">Print export: {previewExportDimensions.width} × {previewExportDimensions.height} px at {Math.round(previewExportDimensions.effectiveDpi)} DPI{previewExportDimensions.wasLimited ? " (memory limit applied)" : ""}</span><small className="size-picker-help">Editor dimensions use 96 CSS pixels per inch. Print resolution changes export pixels, not the editor canvas.</small>{dimensionError && <span className="size-picker-error" role="alert">{dimensionError}</span>}
             </div>
             <section className="page-setup-color">
