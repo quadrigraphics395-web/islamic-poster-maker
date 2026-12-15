@@ -270,7 +270,8 @@ test("workspace rulers drag and move shared guidelines with undo, redo, and QPM 
   expect(containsGuidelineColor).toBe(false);
   await page.getByRole("button", { name: "Close export settings" }).click();
 
-  await page.locator('.editor-command-actions button[title="Add a page"]').click();
+  // Add Page lives in the page tabs strip in the current UI (title="Add Page").
+  await page.locator('button.page-tab-add:visible').click();
   await expect(page.locator(".page-guideline-layer [data-guideline-id]")).toHaveCount(1);
   const downloadPromise = page.waitForEvent("download");
   await page.locator('.editor-command-bar button[title="Save project file"]').click();

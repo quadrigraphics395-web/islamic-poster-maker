@@ -2,6 +2,7 @@
 import { createPortal } from "react-dom";
 import "./App.css";
 import BackgroundRemover from "./components/BackgroundRemover.jsx";
+import ImageTraceDialog from "./components/ImageTraceDialog.jsx";
 import ExportSettings from "./components/ExportSettings.jsx";
 import FlowerPanel from "./components/FlowerPanel.jsx";
 import ImageCropEditor from "./components/ImageCropEditor.jsx";
@@ -15,7 +16,9 @@ import { resizeObjectFromCorner } from "./utils/objectGeometry.js";
 import { clientPointToCanvas, clientPointToPagePercent } from "./utils/canvasCoordinates.js";
 import { createProjectRecord, readProjects, writeProjects } from "./utils/projectStorage.js";
 import { createTemplateRecord, deleteTemplate, readTemplates, writeTemplate } from "./utils/templateStorage.js";
-import { applyBooleanGeometry, applyEqualBlendGaps, BOOLEAN_CURVE_TOLERANCE, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createCurveBooleanVector, createVectorFromGeometry, deformVectorPaths, ellipseVectorPath, flattenSvgPath, flattenVectorPath, offsetPolygonGeometry, pathToSvg, regularPolygonPoints, ringsToMultiPolygon, simplifyPolyline, splitGeometryByLine, vectorPathsToMultiPolygon } from "./utils/vectorGeometry.js";
+import { applyBooleanGeometry, applyEqualBlendGaps, BOOLEAN_CURVE_TOLERANCE, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createCurveBooleanVector, createVectorFromGeometry, deformVectorPaths, ellipseVectorPath, findNearestPathSegment, flattenSvgPath, flattenVectorPath, insertNodeAtT, offsetPolygonGeometry, pathToSvg, regularPolygonPoints, ringsToMultiPolygon, simplifyPolyline, splitGeometryByLine, vectorPathsToMultiPolygon } from "./utils/vectorGeometry.js";
+import { traceBitmap, presetTraceOptions } from "./utils/bitmapTrace.js";
+import { charCenterOffsets, getRasterInkBounds, graphemeClusters, isRtlScriptText, lineHeightPx, splitTextLines, textFontCanvasString } from "./utils/textBreakApart.js";
 import { exportCustomVectorsSvg } from "./utils/vectorSvgExport.js";
 import { defaultTransparencyStops, imageMaskSvg, normalizeTransparencyMask, transparencyCss } from "./utils/transparency.js";
 import { builtInFonts } from "./fontLibrary.js";
@@ -27,7 +30,7 @@ import { CSS_PIXELS_PER_INCH, DEFAULT_PRINT_DPI, formatUnitValue, getExportBackg
 import { getWorkspaceExportDimensions } from "./utils/workspaceExport.js";
 import { createSinglePageJpegPdf } from "./utils/pdfExport.js";
 import { pushHistoryEntry, restoreObjectSnapshot, serializeObjectSnapshot } from "./utils/objectHistory.js";
-import { collectImageRefsFromObjects, collectImageRefsFromProject, convertProjectRefsToDataUrls, ensureProjectAssetsLoaded, materializeProjectDataUrls, persistProjectImageAssets, probeImageAssetDimensions, projectHasEmbeddedImages, pruneImageAssets, registerImageBlob, requestPersistentImageStorage, resolveDisplayImageSource, resolveImageSource, subscribeImageDerivatives } from "./utils/imageAssetStore.js";
+import { collectImageRefsFromObjects, collectImageRefsFromProject, convertProjectRefsToDataUrls, ensureProjectAssetsLoaded, getImageAsset, materializeProjectDataUrls, persistProjectImageAssets, probeImageAssetDimensions, projectHasEmbeddedImages, pruneImageAssets, registerImageBlob, requestPersistentImageStorage, resolveDisplayImageSource, resolveImageSource, subscribeImageDerivatives } from "./utils/imageAssetStore.js";
 import { DEFAULT_IMAGE_FILTERS, IMAGE_FILTER_PRESETS, imageFiltersToCss, normalizeImageFilters } from "./utils/imageFilters.js";
 import { clampCanvasPan, clampCanvasPanWithMargins, clampCanvasZoom, fitBoundsInViewport, fitWorkspacePageToViewport, fitWorkspaceZoom, mobilePropertiesWidth, workspaceDimensions, WORKSPACE_EXTENT, zoomOffsetAtPoint } from "./utils/canvasViewport.js";
 import { QADRI_COLOR_PALETTE, BASE_COLORS, generateShades } from "./utils/colorPalette.js";
@@ -37,6 +40,7 @@ import { listIccProfiles, readIccProfile, saveIccProfile } from "./utils/iccProf
 import { importSvgDocument } from "./utils/svgImport.js";
 import { isEditableKeyboardTarget } from "./utils/editorKeyboard.js";
 import { clampGuidelinePosition, createWorkspaceRulerTicks, normalizeGuidelines } from "./utils/workspaceRuler.js";
+import { PAGE_CENTER_AABB, alignmentDeltaFor, buildSnapTargets, findSnapAdjustment, getObjectAabb, getObjectSnapPoints, unionAabb } from "./utils/snapping.js";
 
 import { chooseProjectOpenFile, chooseProjectSaveHandle, collectProjectFileBlob, collectProjectJsonBlob, confirmProjectReplacement, dedupeCurrentPageInProject, downloadProjectBlob, parseProjectFile, readProjectFile, suggestedProjectFileName, writeProjectFileWithAssetsToHandle } from "./utils/projectFileManager.js";
 import { readProjectRecovery, writeProjectRecovery } from "./utils/projectRecovery.js";
@@ -921,6 +925,11 @@ const personalFontInputRef = useRef(null);
   const [selectionMarquee, setSelectionMarquee] = useState(null);
   const [canvasViewOffset, setCanvasViewOffset] = useState({ x: 0, y: 0 });
   const [canvasZoom, setCanvasZoom] = useState(1);
+  const canvasZoomRef = useRef(1);
+  const wheelZoomAnimationRef = useRef(null);
+  const wheelZoomTargetRef = useRef(null);
+  const wheelZoomAnchorRef = useRef(null);
+  const applyCanvasZoom = (nextZoom) => { canvasZoomRef.current = nextZoom; setCanvasZoom(nextZoom); };
   const [clipboardReady, setClipboardReady] = useState(false);
   const [imageDerivativeVersion, setImageDerivativeVersion] = useState(0);
   useEffect(() => subscribeImageDerivatives(() => setImageDerivativeVersion((version) => version + 1)), []);
@@ -1109,6 +1118,7 @@ useEffect(() => {
   const powerClipEditContainerIdRef = useRef(null);
   useEffect(() => { powerClipEditContainerIdRef.current = powerClipEditContainerId; }, [powerClipEditContainerId]);
   const [objectContextMenu, setObjectContextMenu] = useState(null);
+  const [imageTraceSource, setImageTraceSource] = useState(null);
   const clickCountRef = useRef(0);
   useEffect(() => { setRotationMode(false); clickCountRef.current = 0; }, [selectedId, selectedIds]);
   useEffect(() => { setPowerClipPlacementImageId(null); setPowerClipEditContainerId(null); setObjectContextMenu(null); }, [currentPageId]);
@@ -1121,6 +1131,25 @@ const pageRedoHistoryRef = useRef(new Map());
   const historySelectionSnapshotsRef = useRef(new Map());
   const textEditSessionRef = useRef(null);
 const [snapGridEnabled, setSnapGridEnabled] = useState(true);
+  const [snapSettings, setSnapSettings] = useState(() => {
+    const defaults = { guidelines: true, objects: true, page: true, off: false, radius: 10 };
+    try {
+      const saved = JSON.parse(localStorage.getItem("qpm-snap-settings") ?? "null");
+      if (!saved || typeof saved !== "object") return defaults;
+      const radius = Number(saved.radius);
+      return {
+        guidelines: saved.guidelines !== false,
+        objects: saved.objects !== false,
+        page: saved.page !== false,
+        off: saved.off === true,
+        radius: [6, 10, 14, 20].includes(radius) ? radius : defaults.radius,
+      };
+    } catch { return defaults; }
+  });
+  const [snapFeedback, setSnapFeedback] = useState(null);
+  useEffect(() => {
+    try { localStorage.setItem("qpm-snap-settings", JSON.stringify(snapSettings)); } catch {}
+  }, [snapSettings]);
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [exportInitialFormat, setExportInitialFormat] = useState("png");
@@ -1468,10 +1497,71 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   function handleObjectContextMenu(event, object) {
     event.preventDefault();
     event.stopPropagation();
-    const target = findFlattenedObject(objectsRef.current, object.id) ?? findObject(objectsRef.current, object.id);
-    if (!target) return;
-    selectObject(target.id);
-    setObjectContextMenu({ x: event.clientX, y: event.clientY, objectId: target.id });
+    const current = objectsRef.current;
+    const flat = findFlattenedObject(current, object.id) ?? findObject(current, object.id);
+    if (!flat) return;
+    const rawTargetId = flat.groupId && !groupEditMode ? flat.groupId : flat.id;
+    const liveRoot = findBlendRoot(current, rawTargetId) ?? findContourRoot(current, rawTargetId);
+    const menuTargetId = liveRoot ? liveRoot.id : rawTargetId;
+    if (!selectedIdsRef.current.includes(menuTargetId)) selectObject(menuTargetId);
+    const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 216));
+    const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 340));
+    setObjectContextMenu({ x, y, objectId: menuTargetId });
+  }
+
+  useEffect(() => {
+    if (!objectContextMenu) return undefined;
+    const closeOnOutsidePointer = (event) => {
+      if (!event.target.closest?.(".object-context-menu")) setObjectContextMenu(null);
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointer, true);
+    return () => document.removeEventListener("pointerdown", closeOnOutsidePointer, true);
+  }, [objectContextMenu]);
+
+  function insertNodeAtPoint(object, event) {
+    const canvas = canvasRef.current;
+    if (!canvas || object.shape !== "custom" || !object.paths?.length) return;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height || !fittedCanvas.width || !fittedCanvas.height) return;
+    const docX = (event.clientX - rect.left) * fittedCanvas.width / rect.width;
+    const docY = (event.clientY - rect.top) * fittedCanvas.height / rect.height;
+    const widthPx = (Number(object.width) || 0) / 100 * fittedCanvas.width;
+    const heightPx = (Number(object.height) || 0) / 100 * fittedCanvas.height;
+    if (!(widthPx > 0) || !(heightPx > 0)) return;
+    const centerX = (Number(object.x) || 0) / 100 * fittedCanvas.width;
+    const centerY = (Number(object.y) || 0) / 100 * fittedCanvas.height;
+    const radians = (Number(object.rotation) || 0) * Math.PI / 180;
+    const cos = Math.cos(radians);
+    const sin = Math.sin(radians);
+    const relX = docX - centerX;
+    const relY = docY - centerY;
+    const unrotX = relX * cos + relY * sin;
+    const unrotY = -relX * sin + relY * cos;
+    const pivotX = (Number(object.pivotX ?? 50) - 50) / 100 * widthPx;
+    const pivotY = (Number(object.pivotY ?? 50) - 50) / 100 * heightPx;
+    let localX = 50 + (unrotX + pivotX) / widthPx * 100;
+    let localY = 50 + (unrotY + pivotY) / heightPx * 100;
+    if (object.flipHorizontal) localX = 100 - localX;
+    if (object.flipVertical) localY = 100 - localY;
+    const found = findNearestPathSegment(object.paths, localX, localY);
+    if (!found) return;
+    const path = object.paths[found.pathIndex];
+    if (found.t < 0.02 || found.t > 0.98) {
+      const nodeIndex = found.t <= 0.02 ? found.segmentIndex : (found.segmentIndex + 1) % path.nodes.length;
+      selectObject(object.id);
+      setSelectedNodeIndex(nodeIndex);
+      setSelectedNodeIndices([nodeIndex]);
+      return;
+    }
+    let result;
+    try { result = insertNodeAtT(path.nodes, found.segmentIndex, found.t); } catch { return; }
+    const nextPaths = object.paths.map((item, index) => index === found.pathIndex ? { ...item, nodes: result.nodes } : item);
+    saveHistory();
+    setObjects((current) => updateObjectById(current, object.id, { paths: nextPaths }));
+    selectObject(object.id);
+    setSelectedNodeIndex(result.index);
+    setSelectedNodeIndices([result.index]);
+    setVectorMessage("Node inserted at the clicked point on the outline.");
   }
 
   function copySelected() {
@@ -1532,6 +1622,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     return () => { active = false; };
   }, []);
   const uploadRef = useRef(null);
+  const artworkImportRef = useRef(null);
   const svgUploadRef = useRef(null);
   const backgroundUploadRef = useRef(null);
   const textFillUploadRef = useRef(null);
@@ -1541,6 +1632,8 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   const objectClipboardRef = useRef([]);
   const projectExtrasRef = useRef({});
   const dragRef = useRef(null);
+  const pendingDragMoveRef = useRef(null);
+  const dragMoveFrameRef = useRef(null);
   const movedDuringDragRef = useRef(false);
   const lastWorkspacePointRef = useRef(null);
   const canvasPointersRef = useRef(new Map());
@@ -1559,7 +1652,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   useEffect(() => {
     const orientation = window.matchMedia("(orientation: portrait)");
     const fitAfterOrientationChange = () => {
-      setCanvasZoom(1);
+      applyCanvasZoom(1);
       setCanvasViewOffset({ x: 0, y: 0 });
       setViewportWidth(window.innerWidth);
     };
@@ -1653,7 +1746,11 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   const physicalSize = presetPhysicalSize ?? { widthIn: dimensions.width / CSS_PIXELS_PER_INCH, heightIn: dimensions.height / CSS_PIXELS_PER_INCH };
   const pageSizeSummary = `${formatUnitValue(physicalSize.widthIn * CSS_PIXELS_PER_INCH, sizeUnit)} × ${formatUnitValue(physicalSize.heightIn * CSS_PIXELS_PER_INCH, sizeUnit)} ${sizeUnit}`;
   const previewExportDimensions = getPrintExportDimensions(dimensions.width, dimensions.height, printDpi);
-  const projectSnapshot = useMemo(() => JSON.stringify(captureProject()), [
+  const [projectSnapshot, setProjectSnapshot] = useState(() => JSON.stringify(captureProject()));
+  useEffect(() => {
+    const timer = window.setTimeout(() => setProjectSnapshot(JSON.stringify(captureProject())), 350);
+    return () => window.clearTimeout(timer);
+  }, [
     canvasSize, customWidth, customHeight, sizeUnit, printDpi, background, backgroundMode, backgroundImage,
     backgroundGradientColors, backgroundGradientThirdEnabled, backgroundGradientAngle, selectedIslamicBackgroundId, colorSettings,
     backgroundOverlayEnabled, backgroundOverlayOpacity, objects, pages, currentPageId, templateName, snapGridEnabled, guidelines, imageDerivativeVersion,
@@ -1787,23 +1884,96 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
       event.preventDefault();
       const bounds = workspace.getBoundingClientRect();
       const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? bounds.height : 1);
-      const nextZoom = clampCanvasZoom(canvasZoom * Math.pow(1.2, -delta / 100), fittedCanvas.scale);
-      if (nextZoom === canvasZoom) return;
-      setCanvasZoom(nextZoom);
-      setCanvasViewOffset((current) => zoomOffsetAtPoint(
-        current, canvasZoom, nextZoom, event.clientX - bounds.left, event.clientY - bounds.top,
-        bounds.width, bounds.height, fittedCanvas.width, fittedCanvas.height, true, workspaceCanvas.width, workspaceCanvas.height,
-      ));
+      const start = wheelZoomTargetRef.current ?? canvasZoomRef.current;
+      const target = clampCanvasZoom(start * Math.pow(1.2, -Math.max(-240, Math.min(240, delta)) / 100), fittedCanvas.scale);
+      if (Math.abs(target - canvasZoomRef.current) < 0.0001) return;
+      wheelZoomTargetRef.current = target;
+      const pointer = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+      const priorAnchor = wheelZoomAnchorRef.current;
+      if (!priorAnchor || Math.hypot(priorAnchor.pointer.x - pointer.x, priorAnchor.pointer.y - pointer.y) > 0.5) {
+        const pageBounds = canvasRef.current?.getBoundingClientRect();
+        if (!pageBounds?.width || !pageBounds?.height) return;
+        wheelZoomAnchorRef.current = {
+          pointer,
+          offset: canvasViewOffset,
+          document: {
+            x: (event.clientX - pageBounds.left) / pageBounds.width * fittedCanvas.width,
+            y: (event.clientY - pageBounds.top) / pageBounds.height * fittedCanvas.height,
+          },
+        };
+      }
+      const anchor = wheelZoomAnchorRef.current;
+      if (wheelZoomAnimationRef.current != null) cancelAnimationFrame(wheelZoomAnimationRef.current);
+      let previous = performance.now();
+      const animate = (now) => {
+        const current = canvasZoomRef.current;
+        const goal = wheelZoomTargetRef.current;
+        if (goal == null || !anchor) {
+          wheelZoomAnimationRef.current = null;
+          return;
+        }
+        const elapsed = Math.min(48, now - previous);
+        previous = now;
+        const fraction = 1 - Math.exp(-elapsed / 48);
+        const next = Math.abs(goal - current) < 0.0007 ? goal : current + (goal - current) * fraction;
+        if (next !== current) {
+          const desiredOffset = {
+            x: anchor.pointer.x - bounds.width / 2 - (anchor.document.x - fittedCanvas.width / 2) * next,
+            y: anchor.pointer.y - bounds.height / 2 - (anchor.document.y - fittedCanvas.height / 2) * next,
+          };
+          anchor.offset = clampCanvasPanWithMargins(desiredOffset, workspaceCanvas.width, workspaceCanvas.height, bounds.width, bounds.height, next);
+          canvasZoomRef.current = next;
+          if (canvasRef.current) {
+            canvasRef.current.style.transform = `translate(${anchor.offset.x}px, ${anchor.offset.y}px) scale(${next})`;
+            canvasRef.current.style.setProperty("--inverse-canvas-zoom", String(1 / next));
+          }
+          const guidelineLayer = workspace.querySelector(".workspace-guideline-layer");
+          if (guidelineLayer) {
+            guidelineLayer.style.transform = `translate(-50%, -50%) translate(${anchor.offset.x}px, ${anchor.offset.y}px) scale(${next})`;
+            guidelineLayer.style.setProperty("--inverse-canvas-zoom", String(1 / next));
+          }
+          workspace.querySelectorAll("[style*='--inverse-canvas-zoom']").forEach((element) => {
+            element.style.setProperty("--inverse-canvas-zoom", String(1 / next));
+          });
+        }
+        if (next === goal) {
+          wheelZoomAnimationRef.current = null;
+          wheelZoomTargetRef.current = null;
+          setCanvasViewOffset(anchor.offset);
+          applyCanvasZoom(goal);
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (wheelZoomAnimationRef.current != null || wheelZoomTargetRef.current != null
+              || wheelZoomAnchorRef.current !== anchor) return;
+            const page = canvasRef.current?.getBoundingClientRect();
+            if (page?.width && page?.height) {
+              const actualX = page.left - bounds.left + anchor.document.x / fittedCanvas.width * page.width;
+              const actualY = page.top - bounds.top + anchor.document.y / fittedCanvas.height * page.height;
+              const correction = { x: anchor.pointer.x - actualX, y: anchor.pointer.y - actualY };
+              if (Math.hypot(correction.x, correction.y) > 0.05) {
+                setCanvasViewOffset((offset) => clampCanvasPanWithMargins(
+                  { x: offset.x + correction.x, y: offset.y + correction.y },
+                  workspaceCanvas.width, workspaceCanvas.height, bounds.width, bounds.height, goal,
+                ));
+              }
+            }
+            wheelZoomAnchorRef.current = null;
+          }));
+          return;
+        }
+        wheelZoomAnimationRef.current = requestAnimationFrame(animate);
+      };
+      wheelZoomAnimationRef.current = requestAnimationFrame(animate);
     };
     workspace.addEventListener("wheel", onWheel, { passive: false });
     return () => workspace.removeEventListener("wheel", onWheel);
-  }, [editor, canvasZoom, fittedCanvas.width, fittedCanvas.height, fittedCanvas.scale, workspaceCanvas.width, workspaceCanvas.height]);
+  }, [editor, fittedCanvas.width, fittedCanvas.height, fittedCanvas.scale, workspaceCanvas.width, workspaceCanvas.height, canvasViewOffset]);
 
   useEffect(() => {
     if (!editor) return undefined;
     const closeMenusOutside = (event) => {
       if (event.target.closest(".editor-menu")) return;
       setOpenEditorMenuId(null);
+      if (!event.target.closest(".snap-settings-popover")) document.querySelectorAll(".snap-settings-popover[open]").forEach((menu) => { menu.open = false; });
     };
     document.addEventListener("pointerdown", closeMenusOutside);
     return () => document.removeEventListener("pointerdown", closeMenusOutside);
@@ -1835,7 +2005,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     };
   }, [editor, dimensions.width, dimensions.height, canvasZoom]);
   useEffect(() => {
-    setCanvasZoom(1);
+    applyCanvasZoom(1);
     setCanvasViewOffset({ x: 0, y: 0 });
   }, [dimensions.width, dimensions.height]);
   const selectedIslamicBackground = islamicBackgrounds.find((design) => design.id === selectedIslamicBackgroundId);
@@ -2040,6 +2210,133 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     setCanvasViewOffset({ x: 0, y: 0 });
   }
 
+  function effectiveSnapModes() {
+    const off = snapSettings.off === true;
+    return {
+      guidelines: !off && snapSettings.guidelines !== false,
+      objects: !off && snapSettings.objects !== false,
+      page: !off && snapSettings.page !== false,
+      grid: !off && snapGridEnabled,
+    };
+  }
+
+  function snapRadiusPercent() {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    const radius = Number(snapSettings.radius) || 10;
+    if (!rect?.width || !rect?.height) return { x: 0, y: 0 };
+    return { x: radius / rect.width * 100, y: radius / rect.height * 100 };
+  }
+
+  function buildCurrentSnapTargets(excludeIds = new Set()) {
+    const modes = effectiveSnapModes();
+    const guidelineTargets = guidelines.map((guide) => ({
+      ...guide,
+      positionPct: guide.axis === "vertical"
+        ? guide.position / dimensions.width * 100
+        : guide.position / dimensions.height * 100,
+    }));
+    return buildSnapTargets({
+      objects: flattenGroups(objects),
+      guidelines: guidelineTargets,
+      pageWidthPx: dimensions.width,
+      pageHeightPx: dimensions.height,
+      modes,
+      excludeIds,
+    });
+  }
+
+  function clearSnapFeedback() {
+    setSnapFeedback((current) => current ? null : current);
+  }
+
+  function runSnap(candidates, excludeIds = new Set(), { includeGrid = false } = {}) {
+    const modes = effectiveSnapModes();
+    if (!modes.guidelines && !modes.objects && !modes.page && !(includeGrid && modes.grid)) {
+      clearSnapFeedback();
+      return { dx: 0, dy: 0, lines: [], markers: [], label: null };
+    }
+    const targets = buildCurrentSnapTargets(excludeIds);
+    const radius = snapRadiusPercent();
+    const result = findSnapAdjustment(candidates, targets, radius.x, radius.y, includeGrid && modes.grid ? 2 : 0);
+    setSnapFeedback(result.label ? { lines: result.lines, markers: result.markers, label: result.label } : null);
+    return result;
+  }
+
+  function resolvedSelectionPairs() {
+    const ids = resolveSelectableIds(selectedIds);
+    const pairs = [];
+    for (const id of ids) {
+      const object = findObject(objects, id);
+      if (object) pairs.push({ id, object });
+    }
+    return pairs;
+  }
+
+  function moveObjectsByDeltas(deltaById) {
+    const entries = [...deltaById.entries()].filter(([, delta]) => Math.abs(delta.dx) > 1e-9 || Math.abs(delta.dy) > 1e-9);
+    if (!entries.length) return false;
+    const powerClipFollows = [];
+    for (const [id] of entries) {
+      const object = findObject(objects, id);
+      if (object?.powerClipImageId && !deltaById.has(object.powerClipImageId)) {
+        const content = findObject(objects, object.powerClipImageId);
+        if (content) powerClipFollows.push({ container: { ...object }, content: { ...content } });
+      }
+    }
+    saveHistory();
+    // Record the selection belonging to the pre-move snapshot so undo restores
+    // the full multi-selection (a stale entry for the same snapshot may exist).
+    historySelectionSnapshotsRef.current.set(serializeObjectSnapshot(objects), [...selectedIds]);
+    while (historySelectionSnapshotsRef.current.size > 100) {
+      historySelectionSnapshotsRef.current.delete(historySelectionSnapshotsRef.current.keys().next().value);
+    }
+    setObjects((current) => {
+      let next = current;
+      for (const [id, delta] of entries) {
+        const object = findObject(next, id);
+        if (!object) continue;
+        const parentGroup = findParentGroup(next, id);
+        next = updateObjectById(next, id, positionAfterCanvasDelta(object, delta.dx, delta.dy, parentGroup));
+      }
+      for (const follow of powerClipFollows) {
+        const nextContainer = findObject(next, follow.container.id);
+        if (nextContainer) next = updateObjectById(next, follow.content.id, mapPowerClipContentWithContainer(follow.container, nextContainer, follow.content));
+      }
+      return next;
+    });
+    return true;
+  }
+
+  function alignSelectionOnShortcut(kind) {
+    if (pathDraft) return false;
+    const pairs = resolvedSelectionPairs();
+    if (pairs.length < 2) return false;
+    const aabbs = pairs.map(({ object }) => getObjectAabb(object, dimensions.width, dimensions.height));
+    if (aabbs.some((box) => !box)) return false;
+    const reference = aabbs.at(-1);
+    const deltas = new Map();
+    pairs.forEach(({ id }, index) => {
+      if (index === pairs.length - 1) return;
+      deltas.set(id, alignmentDeltaFor(kind, aabbs[index], reference));
+    });
+    return moveObjectsByDeltas(deltas);
+  }
+
+  function centerSelectionOnPage() {
+    const pairs = resolvedSelectionPairs();
+    if (!pairs.length) return false;
+    const aabbs = pairs.map(({ object }) => getObjectAabb(object, dimensions.width, dimensions.height));
+    const union = unionAabb(aabbs);
+    if (!union) return false;
+    const delta = {
+      dx: PAGE_CENTER_AABB.centerX - union.centerX,
+      dy: PAGE_CENTER_AABB.centerY - union.centerY,
+    };
+    const deltas = new Map(pairs.map(({ id }) => [id, delta]));
+    moveObjectsByDeltas(deltas);
+    return true;
+  }
+
   function locateSelectedObject() {
     if (!selectedObject || !canvasRef.current) return;
     canvasRef.current.scrollIntoView({ block: "center", inline: "center" });
@@ -2057,7 +2354,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
 
   function resetCanvasView() {
     setCanvasViewOffset({ x: 0, y: 0 });
-    setCanvasZoom(1);
+    applyCanvasZoom(1);
   }
 
   function closePageSetup() {
@@ -2076,7 +2373,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
 
   function changeCanvasZoom(multiplier, anchorPoint = null) {
     const nextZoom = clampCanvasZoom(canvasZoom * multiplier, fittedCanvas.scale);
-    setCanvasZoom(nextZoom);
+    applyCanvasZoom(nextZoom);
     const wrap = canvasWrapRef.current;
     const bounds = wrap?.getBoundingClientRect();
     if (!bounds?.width || !bounds?.height) {
@@ -2090,7 +2387,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
 
   function zoomCanvasToActualSize() {
     const nextZoom = clampCanvasZoom(1 / Math.max(fittedCanvas.scale, 0.001), fittedCanvas.scale);
-    setCanvasZoom(nextZoom);
+    applyCanvasZoom(nextZoom);
     setCanvasViewOffset((current) => clampCanvasViewOffset(current, nextZoom));
   }
 
@@ -2103,7 +2400,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     );
     if (!zoom) return;
     setCanvasViewOffset({ x: 0, y: 0 });
-    setCanvasZoom(zoom);
+    applyCanvasZoom(zoom);
   }
 
   function fitObjectsInView(ids) {
@@ -2130,7 +2427,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     const fit = fitBoundsInViewport({ x: left, y: top, width: Math.max(0.01, right - left), height: Math.max(0.01, bottom - top) },
       fittedCanvas.width, fittedCanvas.height, canvasViewportSize.width, canvasViewportSize.height, workspaceCanvas.width, workspaceCanvas.height, fittedCanvas.scale);
     if (!fit) return;
-    setCanvasZoom(fit.zoom);
+    applyCanvasZoom(fit.zoom);
     setCanvasViewOffset(fit.offset);
   }
 
@@ -2317,7 +2614,8 @@ function undo() {
     setGuidelines(restoredGuidelines);
     setSelectedGuidelineId((current) => restoredGuidelines.some((guide) => guide.id === current) ? current : restoredGuidelines.at(-1)?.id ?? null);
   } else {
-    setRedoStack((previous) => pushHistoryEntry(previous, { kind: "objects", snapshot: serializeObjectSnapshot(objects) }));
+    historySelectionSnapshotsRef.current.set(serializeObjectSnapshot(objects), [...selectedIds]);
+    setRedoStack((previous) => [...previous, { kind: "objects", snapshot: serializeObjectSnapshot(objects) }]);
     const restored = restoreObjectSnapshot(last.snapshot);
     setObjects(restored);
     const rememberedSelection = historySelectionSnapshotsRef.current.get(last.snapshot);
@@ -2342,6 +2640,7 @@ function redo() {
     setGuidelines(restoredGuidelines);
     setSelectedGuidelineId((current) => restoredGuidelines.some((guide) => guide.id === current) ? current : restoredGuidelines.at(-1)?.id ?? null);
   } else {
+    historySelectionSnapshotsRef.current.set(serializeObjectSnapshot(objects), [...selectedIds]);
     setHistory((previous) => pushHistoryEntry(previous, { kind: "objects", snapshot: serializeObjectSnapshot(objects) }));
     const restored = restoreObjectSnapshot(last.snapshot);
     setObjects(restored);
@@ -2654,16 +2953,52 @@ function renderPageTabs(compact = false) {
     return () => window.removeEventListener("resize", update);
   }, [shadeFlyoutColor, shadeAnchorEl]);
 
-  function renderColorPalette(compact = false) {
-    const currentColor = paletteTarget === "outline"
-      ? selectedObject?.strokeColor ?? selectedObject?.imageOutlineColor ?? vectorStroke
-      : selectedObject?.color ?? vectorFill;
-    const noPaint = paletteTarget === "fill"
-      ? selectedObject?.fillEnabled === false || selectedObject?.color === "transparent"
-      : selectedObject?.strokeEnabled === false || selectedObject?.imageOutlineEnabled === false;
-    const canApply = selectedIds.length === 0 || selectedObjects.some((object) => paletteTarget === "fill"
+  // Palette applicability must look through group descendants and children
+  // selected in group-edit mode (selectedObjects only holds top-level objects).
+  function paletteApplicableObject(object, target) {
+    if (!object) return null;
+    if (object.type === "group") {
+      for (const child of object.children ?? []) {
+        const found = paletteApplicableObject(child, target);
+        if (found) return found;
+      }
+      return null;
+    }
+    const applicable = target === "fill"
       ? object.type === "shape" || object.type === "text"
-      : object.type === "shape" || object.type === "text" || object.type === "image");
+      : object.type === "shape" || object.type === "text" || object.type === "image";
+    return applicable ? object : null;
+  }
+  const paletteResolvedSelection = (() => {
+    const ids = new Set(selectedIds);
+    const resolved = [];
+    const collect = (items) => {
+      for (const item of items) {
+        if (ids.has(item.id)) resolved.push(item);
+        if (item.type === "group") collect(item.children ?? []);
+      }
+    };
+    if (ids.size) collect(objects);
+    return resolved;
+  })();
+  const paletteFirstApplicable = (target) => {
+    for (const object of paletteResolvedSelection) {
+      const found = paletteApplicableObject(object, target);
+      if (found) return found;
+    }
+    return null;
+  };
+  const paletteCanApply = selectedIds.length === 0 || paletteFirstApplicable(paletteTarget) != null;
+
+  function renderColorPalette(compact = false) {
+    const paletteObject = paletteFirstApplicable(paletteTarget);
+    const currentColor = paletteTarget === "outline"
+      ? paletteObject?.strokeColor ?? paletteObject?.imageOutlineColor ?? selectedObject?.strokeColor ?? selectedObject?.imageOutlineColor ?? vectorStroke
+      : paletteObject?.color ?? selectedObject?.color ?? vectorFill;
+    const noPaint = paletteTarget === "fill"
+      ? (paletteObject ? paletteObject.fillEnabled === false || paletteObject.color === "transparent" : selectedObject?.fillEnabled === false || selectedObject?.color === "transparent")
+      : (paletteObject ? paletteObject.strokeEnabled === false || paletteObject.imageOutlineEnabled === false : selectedObject?.strokeEnabled === false || selectedObject?.imageOutlineEnabled === false);
+    const canApply = paletteCanApply;
 
     const calculateFlyoutStyle = (anchorEl) => {
       const rect = anchorEl.getBoundingClientRect();
@@ -2738,9 +3073,7 @@ function renderPageTabs(compact = false) {
   }
 
   // Render flyout once at app level (not per palette)
-  const canApply = selectedIds.length === 0 || selectedObjects.some((object) => paletteTarget === "fill"
-    ? object.type === "shape" || object.type === "text"
-    : object.type === "shape" || object.type === "text" || object.type === "image");
+  const canApply = paletteCanApply;
   const flyoutPortal = shadeFlyoutColor ? createPortal(
     <div className="shade-flyout" role="menu" aria-label="Shade variants" style={shadeFlyoutStyle}>
       {generateShades(shadeFlyoutColor, 30).map((shade, index) => (
@@ -3157,9 +3490,14 @@ function renderPageTabs(compact = false) {
     setActiveTool("select");
   }
 
-  function convertSelectedToCurves() {
+  async function convertSelectedToCurves() {
+    const single = selectedIds.length === 1 ? (findObject(objects, selectedIds[0]) ?? selectedObject) : null;
+    if (single?.type === "text") {
+      await convertTextObjectToCurves(single);
+      return;
+    }
     if (!selectedObject || !primitiveVectorShapes.includes(selectedObject.shape)) {
-      setVectorMessage("Convert to Curves supports rectangles, ellipses, and regular polygons.");
+      setVectorMessage("Convert to Curves supports text, rectangles, ellipses, and regular polygons.");
       return;
     }
     let converted;
@@ -3172,6 +3510,216 @@ function renderPageTabs(compact = false) {
     setSelectedNodeIndex(null);
     setSelectedNodeIndices([]);
     setVectorMessage(`${selectedObject.shape[0].toUpperCase()}${selectedObject.shape.slice(1)} converted to editable curves.`);
+  }
+
+  function replaceTopLevelObjectWithMany(id, replacements) {
+    saveHistory();
+    setObjects((current) => {
+      const index = current.findIndex((item) => item.id === id);
+      if (index < 0) return current;
+      const next = [...current];
+      next.splice(index, 1, ...replacements);
+      return next;
+    });
+    const ids = resolveSelectableIds(replacements.map((item) => item.id));
+    setSelectedIds(ids);
+    setSelectedId(ids.at(-1) ?? null);
+  }
+
+  async function buildTextCurvesObject(object) {
+    const text = String(object.text ?? "");
+    if (!text.trim()) throw new Error("The selected text is empty.");
+    const fontSize = Number(object.fontSize) || 16;
+    const lhPx = lineHeightPx(object);
+    const lines = splitTextLines(text);
+    const rtl = object.direction === "rtl" || isRtlScriptText(text);
+    try { await document.fonts.load(textFontCanvasString(object, 1, resolveTextFontFamily), text); } catch { /* fall back to loaded page fonts */ }
+    const measureCtx = document.createElement("canvas").getContext("2d");
+    measureCtx.font = textFontCanvasString(object, 1, resolveTextFontFamily);
+    try { measureCtx.letterSpacing = `${object.letterSpacing ?? 0}px`; } catch { /* unsupported in this browser */ }
+    const lineWidths = lines.map((line) => measureCtx.measureText(line).width);
+    const boxWidth = Math.max(...lineWidths, 1);
+    const boxHeight = Math.max(lines.length * lhPx, fontSize);
+    const strokeWidth = object.strokeEnabled ? Math.max(0, Number(object.strokeWidth) || 0) : 0;
+    // Canvas font metrics describe the nominal em box, but Nastaliq marks and
+    // swashes can extend well beyond it. Keep generous ink-safe space on every
+    // side before tracing so the rasterizer never clips those glyph extents.
+    const pad = fontSize * 2 + strokeWidth + 4;
+    let scale = Math.min(6, Math.max(1, 180 / fontSize));
+    scale = Math.min(scale, 2400 / Math.max(boxWidth + pad * 2, 1), 2400 / Math.max(boxHeight + pad * 2, 1));
+    scale = Math.max(scale, 0.25);
+    const rawWidth = Math.ceil((boxWidth + pad * 2) * scale);
+    const rawHeight = Math.ceil((boxHeight + pad * 2) * scale);
+    if (rawWidth * rawHeight > 3_000_000) scale *= Math.sqrt(3_000_000 / (rawWidth * rawHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(2, Math.round((boxWidth + pad * 2) * scale));
+    canvas.height = Math.max(2, Math.round((boxHeight + pad * 2) * scale));
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.font = textFontCanvasString(object, scale, resolveTextFontFamily);
+    try { ctx.letterSpacing = `${(object.letterSpacing ?? 0) * scale}px`; } catch { /* unsupported in this browser */ }
+    ctx.direction = rtl ? "rtl" : "ltr";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = "#000000";
+    const ascentSource = lines.find((line) => line.trim()) ?? "Ag";
+    const ascent = measureCtx.measureText(ascentSource).fontBoundingBoxAscent || fontSize * 0.85;
+    const align = object.align ?? "center";
+    lines.forEach((line, index) => {
+      if (!line) return;
+      const width = lineWidths[index];
+      const lineLeft = align === "right" ? boxWidth - width : align === "center" ? (boxWidth - width) / 2 : 0;
+      const y = (pad + index * lhPx + ascent) * scale;
+      const anchor = rtl ? (pad + lineLeft + width) * scale : (pad + lineLeft) * scale;
+      ctx.textAlign = rtl ? "right" : "left";
+      if (strokeWidth > 0) {
+        ctx.strokeStyle = "#000000";
+        ctx.lineWidth = strokeWidth * scale;
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        ctx.strokeText(line, anchor, y);
+      }
+      ctx.fillText(line, anchor, y);
+    });
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const inkBounds = getRasterInkBounds(imageData);
+    if (!inkBounds) throw new Error("The selected text did not render any visible glyphs.");
+    if (inkBounds.left === 0 || inkBounds.top === 0 || inkBounds.right >= canvas.width - 1 || inkBounds.bottom >= canvas.height - 1) {
+      throw new Error("The rendered glyphs reached the raster edge; conversion stopped to prevent clipped outlines.");
+    }
+    const settings = { ...presetTraceOptions("outline", rtl ? "Arabic Calligraphy" : "Line Art"), method: "outline", colorMode: "mono", removeBackground: true, backgroundColor: "#ffffff", backgroundTolerance: 30, foreground: "dark" };
+    const result = traceBitmap(imageData, settings);
+    const paths = (result.regions ?? []).flatMap((region) => region.paths ?? []).map((path) => ({
+      ...path,
+      nodes: path.nodes.map((node) => ({
+        ...node,
+        x: node.x / canvas.width * 100,
+        y: node.y / canvas.height * 100,
+        in: { x: (node.in?.x ?? 0) / canvas.width * 100, y: (node.in?.y ?? 0) / canvas.height * 100 },
+        out: { x: (node.out?.x ?? 0) / canvas.width * 100, y: (node.out?.y ?? 0) / canvas.height * 100 },
+      })),
+    }));
+    if (!paths.length) throw new Error("The text did not produce editable outlines.");
+    const fillColor = object.fillMode === "gradient" ? (object.gradientColor1 ?? object.color ?? textEffectDefaults.color) : (object.color ?? textEffectDefaults.color);
+    return {
+      id: nextObjectId("text-curves"),
+      type: "shape",
+      shape: "custom",
+      paths,
+      fillRule: "evenodd",
+      fillEnabled: true,
+      color: fillColor,
+      fillOpacity: object.fillOpacity ?? 100,
+      strokeEnabled: false,
+      strokeWidth: 1,
+      x: object.x,
+      y: object.y,
+      width: canvas.width / scale / fittedCanvas.width * 100,
+      height: canvas.height / scale / fittedCanvas.height * 100,
+      rotation: object.rotation ?? 0,
+      pivotX: object.pivotX ?? 50,
+      pivotY: object.pivotY ?? 50,
+      skewX: object.skewX ?? 0,
+      skewY: object.skewY ?? 0,
+      flipHorizontal: Boolean(object.flipHorizontal),
+      flipVertical: Boolean(object.flipVertical),
+      opacity: object.opacity ?? 100,
+      convertedFromText: text,
+    };
+  }
+
+  async function convertTextObjectToCurves(object) {
+    if (!objects.some((item) => item.id === object.id)) {
+      setVectorMessage("Convert to Curves works on text that is not inside a group. Ungroup the text first.");
+      return;
+    }
+    let shape;
+    try { shape = await buildTextCurvesObject(object); } catch (error) {
+      setVectorMessage(error.message || "Text could not be converted to curves.");
+      return;
+    }
+    replaceTopLevelObjectWithMany(object.id, [shape]);
+    setSelectedNodeIndex(null);
+    setSelectedNodeIndices([]);
+    setVectorMessage("Text converted to editable vector curves.");
+  }
+
+  async function breakApartText(object) {
+    if (!objects.some((item) => item.id === object.id)) {
+      setVectorMessage("Break Apart works on text that is not inside a group. Ungroup the text first.");
+      return;
+    }
+    const lines = splitTextLines(object.text ?? "");
+    const nonEmpty = lines.map((value, index) => ({ value, index })).filter(({ value }) => value.length > 0);
+    if (lines.length > 1 && nonEmpty.length > 1) {
+      const lh = lineHeightPx(object);
+      const created = nonEmpty.map(({ value, index }) => ({
+        ...object,
+        id: nextObjectId("line"),
+        text: value,
+        y: object.y + (index - (lines.length - 1) / 2) * lh / fittedCanvas.height * 100,
+      }));
+      replaceTopLevelObjectWithMany(object.id, created);
+      setVectorMessage(`Break Apart separated ${created.length} text lines.`);
+      return;
+    }
+    const line = lines.find((value) => value.trim()) ?? "";
+    if (!line.trim()) {
+      setVectorMessage("The selected text is empty.");
+      return;
+    }
+    if (object.direction === "rtl" || isRtlScriptText(line)) {
+      let shape;
+      try { shape = await buildTextCurvesObject({ ...object, text: line }); } catch (error) {
+        setVectorMessage(error.message || "The line could not be converted for Break Apart.");
+        return;
+      }
+      let created = [shape];
+      try {
+        const parts = breakApartVector(objectPolygonGeometry(shape), {
+          color: shape.color,
+          fillEnabled: true,
+          strokeEnabled: false,
+          opacity: shape.opacity,
+          canvasWidth: dimensions.width,
+          canvasHeight: dimensions.height,
+        });
+        if (parts.length > 1) created = parts.map((part) => ({ ...shape, ...part, id: nextObjectId("glyph"), rotation: 0, flipHorizontal: false, flipVertical: false }));
+      } catch { /* keep the single converted glyph-group shape */ }
+      replaceTopLevelObjectWithMany(object.id, created);
+      setVectorMessage(created.length > 1 ? `Break Apart created ${created.length} editable glyph vectors with shaping preserved.` : "Break Apart converted the line to editable glyph vectors.");
+      return;
+    }
+    try { await document.fonts.load(textFontCanvasString(object, 1, resolveTextFontFamily), line); } catch { /* fall back to loaded page fonts */ }
+    const ctx = document.createElement("canvas").getContext("2d");
+    ctx.font = textFontCanvasString(object, 1, resolveTextFontFamily);
+    try { ctx.letterSpacing = `${object.letterSpacing ?? 0}px`; } catch { /* unsupported in this browser */ }
+    const clusters = graphemeClusters(line);
+    const advances = [];
+    let prefix = "";
+    for (const cluster of clusters) {
+      advances.push(Math.max(0, ctx.measureText(prefix + cluster).width - ctx.measureText(prefix).width));
+      prefix += cluster;
+    }
+    const offsets = charCenterOffsets(advances, object.align ?? "center", ctx.measureText(line).width);
+    const created = [];
+    clusters.forEach((cluster, index) => {
+      if (!cluster.trim()) return;
+      created.push({
+        ...object,
+        id: nextObjectId("char"),
+        text: cluster,
+        letterSpacing: 0,
+        wordSpacing: 0,
+        x: object.x + offsets[index] / fittedCanvas.width * 100,
+      });
+    });
+    if (!created.length) {
+      setVectorMessage("Break Apart found no characters to separate.");
+      return;
+    }
+    replaceTopLevelObjectWithMany(object.id, created);
+    setVectorMessage(`Break Apart separated ${created.length} characters.`);
   }
 
   function selectedShapeStyle(source = selectedObject) {
@@ -4085,9 +4633,12 @@ function renderPageTabs(compact = false) {
 
   function downloadSelectedVectorSvg() {
     const blendRoot = findBlendRoot(objects, selectedObject?.id);
+    const groupChildren = selectedObject?.type === "group"
+      ? flattenGroups([selectedObject]).filter((object) => object.type === "shape" && object.shape === "custom")
+      : [];
     const exportObjects = blendRoot
       ? blendGroupMembers(objects, blendRoot).map((object) => object.shape === "custom" ? object : convertPrimitiveToCurves(object))
-      : selectedObject?.type === "shape" && selectedObject.shape === "custom" ? [selectedObject] : [];
+      : selectedObject?.type === "shape" && selectedObject.shape === "custom" ? [selectedObject] : groupChildren;
     if (!exportObjects.length) return;
     const content = exportCustomVectorsSvg(exportObjects, dimensions);
     const url = URL.createObjectURL(new Blob([content], { type: "image/svg+xml;charset=utf-8" }));
@@ -4666,6 +5217,36 @@ function renderPageTabs(compact = false) {
     breakApartSelectedVector();
   }
 
+  function breakApartSelected() {
+    const selected = objects.filter((object) => selectedIds.includes(object.id));
+    if (selected.length === 1 && selected[0].type === "text" && !selected[0].locked) {
+      void breakApartText(selected[0]);
+      return;
+    }
+    if (selectedIds.some((id) => Boolean(findContourRoot(objects, id)))) {
+      breakApartContour();
+      return;
+    }
+    if (selectedIds.some((id) => Boolean(findBlendRoot(objects, id)))) {
+      breakApartBlend();
+      return;
+    }
+    breakApartSelectedVector();
+  }
+
+  function toggleSelectedLocked() {
+    if (!selectedIds.length) return;
+    const targets = selectedIds.map((id) => findObject(objects, id)).filter(Boolean);
+    const nextLocked = targets.some((object) => !object.locked);
+    saveHistory();
+    const apply = (items) => items.map((object) => {
+      if (selectedIds.includes(object.id)) return { ...object, locked: nextLocked };
+      if (object.type === "group") return { ...object, children: apply(object.children ?? []) };
+      return object;
+    });
+    setObjects((current) => apply(current));
+  }
+
   function getCanvasPoint(event) {
     const bounds = canvasRef.current.getBoundingClientRect();
     const point = clientPointToPagePercent(event.clientX, event.clientY, bounds);
@@ -4749,6 +5330,9 @@ function renderPageTabs(compact = false) {
 
   function beginGuidelineDrag(guide, event, source = "existing") {
     if (event.button !== 0 || guidelineDragRef.current) return;
+    // Shape-drawing tools take precedence over guideline dragging so a draw
+    // starting within the guideline hit area can snap its start edge to it.
+    if (source === "existing" && ["rectangle", "ellipse", "polygon", "knife"].includes(activeTool)) return;
     event.preventDefault();
     event.stopPropagation();
     const id = guide?.id ?? nextObjectId("guide");
@@ -4772,8 +5356,14 @@ function renderPageTabs(compact = false) {
 
   function moveGuidelineDrag(event) {
     const drag = guidelineDragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    setGuidelinePreview(drag.axis, drag.id, event.clientX, event.clientY);
+    if (drag?.pointerId === event.pointerId) {
+      setGuidelinePreview(drag.axis, drag.id, event.clientX, event.clientY);
+      return;
+    }
+    if (!event.buttons && ["rectangle", "ellipse", "polygon"].includes(activeTool)) {
+      const point = getCanvasPoint(event);
+      if (point) runSnap([point], new Set(), { includeGrid: true });
+    }
   }
 
   function endGuidelineDrag(event) {
@@ -4818,6 +5408,12 @@ function renderPageTabs(compact = false) {
       setGuidePlacementAxis(null);
       return;
     }
+    if (["rectangle", "ellipse", "polygon"].includes(activeTool)
+      && !event.target.closest(".poster-canvas")) {
+      event.stopPropagation();
+      beginCanvasPointer(event, true);
+      return;
+    }
     beginCanvasPointer(event);
   }
 
@@ -4836,7 +5432,11 @@ function renderPageTabs(compact = false) {
       if (editTargetId !== powerClipEditContainerId && editTargetId !== editContainer?.powerClipImageId) exitPowerClipEdit();
     }
     setObjectContextMenu(null);
-    if (event.target.closest(".workspace-ruler, .workspace-guideline-hit-area")) return;
+    // Guideline hit areas normally yield to guideline dragging (handled at the
+    // target), but shape-drawing tools may start a draw (and snap) from there.
+    const shapeDrawTool = ["rectangle", "ellipse", "polygon", "knife"].includes(activeTool);
+    if (event.target.closest(".workspace-ruler")) return;
+    if (!shapeDrawTool && event.target.closest(".workspace-guideline-hit-area")) return;
     if (event.pointerType === "touch") {
       if (event.currentTarget === canvasRef.current) return;
       const points = canvasPointersRef.current;
@@ -4890,7 +5490,9 @@ function renderPageTabs(compact = false) {
     }
     if (["rectangle", "ellipse", "polygon", "knife"].includes(activeTool)) {
       event.currentTarget.setPointerCapture(event.pointerId);
-      setShapeDraftState({ tool: activeTool, start: point, point, keepSquare: event.shiftKey || event.ctrlKey || event.metaKey });
+      const startSnap = activeTool === "knife" ? { dx: 0, dy: 0 } : runSnap([point], new Set(), { includeGrid: true });
+      const startPoint = { x: point.x + startSnap.dx, y: point.y + startSnap.dy };
+      setShapeDraftState({ tool: activeTool, start: startPoint, point: startPoint, keepSquare: event.shiftKey || event.ctrlKey || event.metaKey });
       dragRef.current = { type: "shape-draw", pointerId: event.pointerId };
       return;
     }
@@ -4972,13 +5574,45 @@ function renderPageTabs(compact = false) {
 
   function updateCanvasInteraction(event) {
     const drag = dragRef.current;
+    if (!pinchRef.current && drag && drag.pointerId === event.pointerId && drag.type !== "pen-handle") {
+      pendingDragMoveRef.current = {
+        clientX: event.clientX, clientY: event.clientY, pointerId: event.pointerId,
+        buttons: event.buttons, shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey,
+        preventDefault() {}, stopPropagation() {},
+      };
+      if (dragMoveFrameRef.current == null) {
+        dragMoveFrameRef.current = requestAnimationFrame(() => {
+          dragMoveFrameRef.current = null;
+          const pending = pendingDragMoveRef.current;
+          pendingDragMoveRef.current = null;
+          if (pending) handleCanvasMove(pending);
+        });
+      }
+      return;
+    }
+    handleCanvasMove(event);
+  }
+
+  function flushPendingDragMove(pointerId) {
+    if (pendingDragMoveRef.current && pendingDragMoveRef.current.pointerId !== pointerId) return;
+    if (dragMoveFrameRef.current != null) {
+      cancelAnimationFrame(dragMoveFrameRef.current);
+      dragMoveFrameRef.current = null;
+    }
+    const pending = pendingDragMoveRef.current;
+    pendingDragMoveRef.current = null;
+    if (pending) handleCanvasMove(pending);
+  }
+
+  function handleCanvasMove(event) {
+    const drag = dragRef.current;
     if (pinchRef.current && canvasPointersRef.current.has(event.pointerId)) {
       canvasPointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
       const points = [...canvasPointersRef.current.values()];
       if (points.length >= 2) {
         const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
         const nextZoom = clampCanvasZoom(pinchRef.current.zoom * distance / pinchRef.current.distance, fittedCanvas.scale);
-        setCanvasZoom(nextZoom);
+        applyCanvasZoom(nextZoom);
         const center = { x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2 };
         const { bounds, center: startCenter } = pinchRef.current;
         const anchored = bounds && startCenter
@@ -4996,7 +5630,19 @@ function renderPageTabs(compact = false) {
     if (drag?.type === "shape-draw" && shapeDraftRef.current && event.buttons) {
       const point = getCanvasPoint(event);
       if (point) {
-        setShapeDraftState({ ...shapeDraftRef.current, point, keepSquare: event.shiftKey || event.ctrlKey || event.metaKey });
+        const draft = shapeDraftRef.current;
+        let nextPoint = point;
+        if (draft.tool !== "knife") {
+          const center = { x: (draft.start.x + point.x) / 2, y: (draft.start.y + point.y) / 2 };
+          const snap = runSnap([point, center], new Set(), { includeGrid: true });
+          nextPoint = {
+            x: point.x + snap.dx * (snap.xSnap?.pointIndex === 1 ? 2 : 1),
+            y: point.y + snap.dy * (snap.ySnap?.pointIndex === 1 ? 2 : 1),
+          };
+        } else {
+          clearSnapFeedback();
+        }
+        setShapeDraftState({ ...draft, point: nextPoint, keepSquare: event.shiftKey || event.ctrlKey || event.metaKey });
       }
       return;
     }
@@ -5101,13 +5747,20 @@ function renderPageTabs(compact = false) {
       return;
     }
     if (drag?.type === "rotate" || drag?.type === "pivot" || drag?.type === "skew") return;
+    if (!drag && !event.buttons && ["rectangle", "ellipse", "polygon"].includes(activeTool)) {
+      const point = getCanvasPoint(event);
+      if (point) runSnap([point], new Set(), { includeGrid: true });
+      return;
+    }
     dragObject(event);
   }
 
   function endCanvasInteraction(event) {
+    flushPendingDragMove(event.pointerId);
     canvasPointersRef.current.delete(event.pointerId);
     if (canvasPointersRef.current.size < 2) pinchRef.current = null;
     if (dragRef.current?.pointerId != null && dragRef.current.pointerId !== event.pointerId) return;
+    clearSnapFeedback();
     // Smart Pick: empty-space click without gesture → clear selection and activate Pick tool.
     if (emptyClickRef.current && emptyClickRef.current.pointerId === event.pointerId) {
       const dx = Math.abs(event.clientX - emptyClickRef.current.clientX);
@@ -5253,15 +5906,30 @@ function renderPageTabs(compact = false) {
       }
       if (!event.ctrlKey && !event.metaKey && !event.altKey) {
         const key = event.key.toLowerCase();
-        if (key === "p" && selectedGuidelineId && guidelines.some((guide) => guide.id === selectedGuidelineId)) {
-          event.preventDefault();
-          centerSelectedGuideline();
-          return;
+        if (key === "p" && !event.repeat) {
+          const guidelineSelected = selectedGuidelineId && guidelines.some((guide) => guide.id === selectedGuidelineId);
+          if (guidelineSelected && !resolveSelectableIds(selectedIds).length) {
+            event.preventDefault();
+            centerSelectedGuideline();
+            return;
+          }
+          if (centerSelectionOnPage()) {
+            event.preventDefault();
+            return;
+          }
         }
         if (key === "f10" && selectedObject?.shape === "custom" && !selectedObject.svgPathData) { setActiveTool("node"); setSelectedNodeIndex(null); setSelectedNodeIndices([]); return; }
         if (key === "f5") { setActiveTool("freehand"); changePathDraft(null); return; }
         if (key === "h") { setActiveTool((current) => current === "pan" ? "select" : "pan"); return; }
-        if (key === "t") { setActiveTool("text"); return; }
+        if (key === "t") {
+          if (!event.repeat && alignSelectionOnShortcut("top")) { event.preventDefault(); return; }
+          setActiveTool("text");
+          return;
+        }
+        if (!event.repeat && ["c", "e", "l", "r", "b"].includes(key)) {
+          const alignmentKind = { c: "vcenter", e: "hcenter", l: "left", r: "right", b: "bottom" }[key];
+          if (alignSelectionOnShortcut(alignmentKind)) { event.preventDefault(); return; }
+        }
       }
       if (event.key === "Delete" && selectedGuidelineId) {
         event.preventDefault();
@@ -5275,7 +5943,16 @@ function renderPageTabs(compact = false) {
         else groupSelected();
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        breakApartContour();
+        breakApartSelected();
+      } else if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "q") {
+        event.preventDefault();
+        void convertSelectedToCurves();
+      } else if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "u") {
+        event.preventDefault();
+        ungroupSelected();
+      } else if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "d") {
+        event.preventDefault();
+        duplicateSelected();
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b") {
         event.preventDefault();
         breakApartBlend();
@@ -5398,6 +6075,95 @@ function renderPageTabs(compact = false) {
     if (!file) return;
     const replaceId = selectedObject?.type === "image" ? selectedObject.id : null;
     insertImageFile(file, lastWorkspacePointRef.current, replaceId);
+  }
+
+  async function importArtworkFiles(event) {
+    const files = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    if (!files.length) return;
+    const point = lastWorkspacePointRef.current ?? { x: 50, y: 50 };
+    for (const file of files) {
+      const extension = file.name.split(".").pop()?.toLowerCase();
+      if (extension === "svg" || file.type === "image/svg+xml") {
+        await importSvgFile(file, point);
+      } else if (extension === "eps" || extension === "ps") {
+        setProjectFileMessage(`EPS import is not available in this browser build. “${file.name}” was not imported because EPS needs a PostScript conversion engine.`);
+      } else if (["png", "jpg", "jpeg"].includes(extension) || ["image/png", "image/jpeg"].includes(file.type)) {
+        insertImageFile(file, point);
+      } else {
+        setProjectFileMessage(`Unsupported import format: ${file.name}`);
+      }
+    }
+  }
+
+  function openImageTrace(imageObject) {
+    if (!imageObject || imageObject.type !== "image") return;
+    if (findParentGroup(objects, imageObject.id)) {
+      setProjectFileMessage("Ungroup this image before tracing it.");
+      return;
+    }
+    const asset = getImageAsset(imageObject.src);
+    const sourceUrl = resolveImageSource(imageObject.src);
+    if (!asset?.blob && !sourceUrl) {
+      setProjectFileMessage("The source image is unavailable for tracing.");
+      return;
+    }
+    setImageTraceSource({
+      object: imageObject,
+      source: asset?.blob ?? sourceUrl,
+      sourceUrl,
+      sourceName: asset?.name ?? "Selected image",
+      sourceType: asset?.type ?? (String(imageObject.src ?? "").toLowerCase().startsWith("data:image/svg+xml") ? "image/svg+xml" : ""),
+      sourceWidth: imageObject.naturalWidth ?? asset?.width ?? 0,
+      sourceHeight: imageObject.naturalHeight ?? asset?.height ?? 0,
+    });
+    setObjectContextMenu(null);
+  }
+
+  function applyImageTrace(result, options) {
+    const source = imageTraceSource;
+    if (!source) return false;
+    const imageObject = source.object;
+    const width = Number(result.width) || Number(source.sourceWidth) || 1;
+    const height = Number(result.height) || Number(source.sourceHeight) || 1;
+    const imageWidth = Number(imageObject.width) || 36;
+    const aspect = imageObject.crop && imageObject.naturalWidth && imageObject.naturalHeight
+      ? getCroppedImageAspectRatio(imageObject.crop, imageObject.naturalWidth, imageObject.naturalHeight)
+      : width / height;
+    const imageHeight = imageWidth * dimensions.width / dimensions.height / aspect;
+    const makePath = (path) => ({
+      ...path,
+      nodes: path.nodes.map((node) => ({
+        ...node,
+        x: node.x / width * 100,
+        y: node.y / height * 100,
+        in: { x: (node.in?.x ?? 0) / width * 100, y: (node.in?.y ?? 0) / height * 100 },
+        out: { x: (node.out?.x ?? 0) / width * 100, y: (node.out?.y ?? 0) / height * 100 },
+      })),
+    });
+    const children = result.regions.filter((region) => region.paths?.length).map((region) => ({
+      id: nextObjectId("trace-path"),
+      type: "shape", shape: "custom", paths: region.paths.map(makePath), fillRule: "evenodd",
+      fillEnabled: result.method === "outline", color: region.color, fillOpacity: 100,
+      strokeEnabled: result.method === "centerline", strokeColor: region.color,
+      strokeWidth: result.method === "centerline" ? Math.max(0.35, (result.stats.averageStrokeWidth ?? 1) * imageWidth / 100 * dimensions.width / width) : 1,
+      x: imageObject.x, y: imageObject.y, width: imageWidth, height: imageHeight,
+      rotation: imageObject.rotation ?? 0, opacity: 100,
+    }));
+    if (!children.length) { setProjectFileMessage("The trace did not produce editable paths."); return false; }
+    const groupId = nextObjectId("trace");
+    const group = {
+      id: groupId, type: "group", x: imageObject.x, y: imageObject.y, width: imageWidth, height: imageHeight,
+      baseBounds: { x: imageObject.x, y: imageObject.y, width: imageWidth, height: imageHeight },
+      rotation: imageObject.rotation ?? 0, pivotX: 50, pivotY: 50, skewX: 0, skewY: 0,
+      flipHorizontal: Boolean(imageObject.flipHorizontal), flipVertical: Boolean(imageObject.flipVertical), children,
+    };
+    saveHistory();
+    setObjects((current) => [...current.filter((object) => options.keepOriginal || object.id !== imageObject.id), group]);
+    selectObject(groupId);
+    setImageTraceSource(null);
+    setProjectFileMessage(`Trace applied as ${children.length} editable vector region${children.length === 1 ? "" : "s"}.`);
+    return true;
   }
 
   async function importSvgFile(file, point) {
@@ -5840,10 +6606,22 @@ function renderPageTabs(compact = false) {
     if (!point) return;
     movedDuringDragRef.current = true;
       if (drag.type === "resize-shape") {
+        let pointerXPx = point.x;
+        let pointerYPx = point.y;
+        if (fittedCanvas.width > 0 && fittedCanvas.height > 0) {
+          const pointerPct = { x: point.x / fittedCanvas.width * 100, y: point.y / fittedCanvas.height * 100 };
+          const anchorPct = { x: drag.anchorX / fittedCanvas.width * 100, y: drag.anchorY / fittedCanvas.height * 100 };
+          const centerPct = { x: (pointerPct.x + anchorPct.x) / 2, y: (pointerPct.y + anchorPct.y) / 2 };
+          const resizedObject = findObject(objects, drag.id);
+          const excludeIds = new Set(resizedObject ? collectObjectIds([resizedObject]) : []);
+          const snap = runSnap([pointerPct, centerPct], excludeIds, { includeGrid: true });
+          pointerXPx += snap.dx * (snap.xSnap?.pointIndex === 1 ? 2 : 1) / 100 * fittedCanvas.width;
+          pointerYPx += snap.dy * (snap.ySnap?.pointIndex === 1 ? 2 : 1) / 100 * fittedCanvas.height;
+        }
         const resized = resizeObjectFromCorner({
           ...drag,
-          pointerX: point.x,
-          pointerY: point.y,
+          pointerX: pointerXPx,
+          pointerY: pointerYPx,
         });
         if (!resized) return;
         setObjects((current) => {
@@ -5918,8 +6696,31 @@ function renderPageTabs(compact = false) {
 
     const pointerDeltaX = rawX - drag.startX;
     const pointerDeltaY = rawY - drag.startY;
-    const deltaX = snapGridEnabled ? Math.round(pointerDeltaX / gridSize) * gridSize : pointerDeltaX;
-    const deltaY = snapGridEnabled ? Math.round(pointerDeltaY / gridSize) * gridSize : pointerDeltaY;
+    const gridSnappingActive = snapGridEnabled && !snapSettings.off;
+    let deltaX = gridSnappingActive ? Math.round(pointerDeltaX / gridSize) * gridSize : pointerDeltaX;
+    let deltaY = gridSnappingActive ? Math.round(pointerDeltaY / gridSize) * gridSize : pointerDeltaY;
+    if (!drag.groupEdit) {
+      const candidates = [];
+      const excludeIds = new Set();
+      for (const id of drag.ids ?? []) {
+        const dragged = findObject(objects, id);
+        if (dragged) collectObjectIds([dragged]).forEach((childId) => excludeIds.add(childId));
+        const start = drag.startPositions?.find((position) => position.id === id);
+        if (!dragged || !start) continue;
+        for (const snapPoint of getObjectSnapPoints({ ...dragged, x: start.x, y: start.y }, dimensions.width, dimensions.height)) {
+          candidates.push({ x: snapPoint.x + deltaX, y: snapPoint.y + deltaY });
+        }
+      }
+      if (candidates.length) {
+        const snap = runSnap(candidates, excludeIds);
+        deltaX += snap.dx;
+        deltaY += snap.dy;
+      } else {
+        clearSnapFeedback();
+      }
+    } else {
+      clearSnapFeedback();
+    }
     setObjects((current) => {
       let next = current;
       for (const id of drag.ids) {
@@ -7323,8 +8124,14 @@ function renderPageTabs(compact = false) {
           transformOrigin: `${object.pivotX ?? 50}% ${object.pivotY ?? 50}%`,
         }}
         onPointerDown={interactive && object.type !== "group" ? (event) => moveObject(event, object) : undefined}
-        onContextMenu={interactive && object.type !== "group" ? (event) => handleObjectContextMenu(event, object) : undefined}
+        onContextMenu={interactive ? (event) => handleObjectContextMenu(event, object) : undefined}
         onDoubleClick={interactive && object.type !== "group" ? (event) => {
+          if (activeTool === "node" && object.shape === "custom") {
+            event.preventDefault();
+            event.stopPropagation();
+            insertNodeAtPoint(object, event);
+            return;
+          }
           if (isPowerClipContainer(object) && object.powerClipImageId) {
             event.preventDefault();
             event.stopPropagation();
@@ -7583,6 +8390,7 @@ function renderPageTabs(compact = false) {
                     <button type="button" disabled={selectedNodeIndex == null} onClick={toggleSelectedNodeCurve}>Straight / curve</button>
                   </div>
                 </>}
+                {selectedObject?.type === "group" && !findBlendRoot(objects, selectedObject?.id) && flattenGroups([selectedObject]).some((object) => object.type === "shape" && object.shape === "custom") && <button type="button" onClick={downloadSelectedVectorSvg}>Export selected vector as editable SVG</button>}
                 {vectorMessage && <p className="vector-message" role="status">{vectorMessage}</p>}
               </div>
             </details>
@@ -7740,10 +8548,8 @@ function renderPageTabs(compact = false) {
             <button type="button" aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /><span className="history-action-label">Redo</span></button>
             <button type="button" className="delete-selected-action" aria-label={selectedGuidelineId ? "Delete selected guideline" : "Delete selected object"} title={selectedGuidelineId ? "Delete selected guideline" : "Delete selected object"} disabled={!selectedIds.length && !selectedGuidelineId} onClick={selectedGuidelineId ? deleteSelectedGuideline : deleteSelectedObjects}><svg aria-hidden="true" viewBox="0 0 24 24" focusable="false"><path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 3v7m4-7v7" /></svg><span className="history-action-label">Delete</span></button>
           </div>
-          <div className="export-actions" aria-label="Export options">
-            <button type="button" className="export-primary" title="Export as PNG, JPG or PDF" onClick={() => openExport("png")}><ToolIcon name="export" />Export</button>
-          </div>
           <input ref={uploadRef} className="file-input" type="file" accept="image/*" onChange={uploadImage} />
+          <input ref={artworkImportRef} className="file-input" type="file" accept=".svg,.png,.jpg,.jpeg,.eps,image/svg+xml,image/png,image/jpeg" multiple onChange={importArtworkFiles} />
           <input ref={svgUploadRef} className="file-input" type="file" accept=".svg,image/svg+xml" onChange={uploadSvg} />
           <input ref={backgroundUploadRef} className="file-input" type="file" accept="image/*" onChange={uploadBackgroundImage} />
           <input ref={projectFileInputRef} className="file-input" type="file" accept=".qpm,.json,application/json" onChange={handleProjectFileInput} />
@@ -7756,13 +8562,24 @@ function renderPageTabs(compact = false) {
             <span className="editor-command-item"><button id="command-open-action" type="button" title="Open project" data-tooltip="Open project" aria-label="Open project" onClick={openProjectFile}><ToolIcon name="open" /></button><label className="command-label" htmlFor="command-open-action">Open</label></span>
             <span className="editor-command-item"><button id="command-save-action" type="button" title="Save project file" data-tooltip="Save project" aria-label="Save project" onClick={saveProjectFile}><ToolIcon name="save" /></button><label className="command-label" htmlFor="command-save-action">Save</label></span>
             <span className="editor-command-item"><button id="command-save-as-action" type="button" title="Save as a new QPM file" data-tooltip="Save As" aria-label="Save As" onClick={saveProjectAs}><ToolIcon name="save" /></button><label className="command-label" htmlFor="command-save-as-action">Save As</label></span>
+            <span className="editor-command-item"><button id="command-flowers-action" type="button" title="Open flower collection" data-tooltip="Flowers" aria-label="Flowers" onClick={() => setFlowerPickerOpen(true)}><ToolIcon name="flowers" /></button><label className="command-label" htmlFor="command-flowers-action">Flowers</label></span>
+            <span className="command-divider" />
+            <details className="snap-settings-popover">
+              <summary aria-label="Snap options" title="Snap options"><ToolIcon name="snapObjects" size={16} />Snap</summary>
+              <div className="snap-settings-panel">
+                <label><input id="command-snap-objects" type="checkbox" checked={snapSettings.objects} onChange={() => { setSnapSettings((prev) => ({ ...prev, objects: !prev.objects })); clearSnapFeedback(); }} />Snap to Objects</label>
+                <label><input id="command-snap-guidelines" type="checkbox" checked={snapSettings.guidelines} onChange={() => { setSnapSettings((prev) => ({ ...prev, guidelines: !prev.guidelines })); clearSnapFeedback(); }} />Snap to Guidelines</label>
+                <label><input id="command-snap-page" type="checkbox" checked={snapSettings.page} onChange={() => { setSnapSettings((prev) => ({ ...prev, page: !prev.page })); clearSnapFeedback(); }} />Snap to Page</label>
+                <label><input id="command-snap-grid" type="checkbox" checked={snapGridEnabled} onChange={() => { setSnapGridEnabled((enabled) => !enabled); clearSnapFeedback(); }} />Snap to Grid</label>
+                <label><input id="command-snap-off" type="checkbox" checked={snapSettings.off} onChange={() => { setSnapSettings((prev) => ({ ...prev, off: !prev.off })); clearSnapFeedback(); }} />Temporarily disable snapping</label>
+                <label className="snap-radius-label">Snap distance<select id="command-snap-radius" aria-label="Snap distance" value={snapSettings.radius} disabled={snapSettings.off} onChange={(event) => setSnapSettings((prev) => ({ ...prev, radius: Number(event.target.value) }))}>{[6, 10, 14, 20].map((value) => <option key={value} value={value}>{value}px</option>)}</select></label>
+              </div>
+            </details>
             <span className="command-divider" />
             <span className="editor-command-item"><button id="command-undo-action" type="button" title="Undo" data-tooltip="Undo" aria-label="Undo" disabled={!history.length && !pathDraft?.length} onClick={undo}><ToolIcon name="undo" /></button><label className="command-label" htmlFor="command-undo-action">Undo</label></span>
             <span className="editor-command-item"><button id="command-redo-action" type="button" title="Redo" data-tooltip="Redo" aria-label="Redo" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /></button><label className="command-label" htmlFor="command-redo-action">Redo</label></span>
             <span className="command-divider" />
-            <span className="editor-command-item"><button id="command-image-action" type="button" title="Import image" data-tooltip="Import image" aria-label="Import image" onClick={() => uploadRef.current?.click()}><ToolIcon name="image" /></button><label className="command-label" htmlFor="command-image-action">Image</label></span>
-            <span className="editor-command-item"><button id="command-flowers-action" type="button" title="Open flower collection" data-tooltip="Flowers" aria-label="Flowers" onClick={() => setFlowerPickerOpen(true)}><ToolIcon name="flowers" /></button><label className="command-label" htmlFor="command-flowers-action">Flowers</label></span>
-            <span className="editor-command-item"><button id="command-svg-action" type="button" title="Import editable SVG" data-tooltip="Import SVG" aria-label="Import SVG" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}><ToolIcon name="vector" /></button><label className="command-label" htmlFor="command-svg-action">SVG</label></span>
+            <span className="editor-command-item"><button id="command-image-action" type="button" title="Import SVG, PNG, JPG or EPS" data-tooltip="Import" aria-label="Import" onClick={() => artworkImportRef.current?.click()}><ToolIcon name="import" /></button><label className="command-label" htmlFor="command-image-action">Import</label></span>
             <span className="editor-command-item"><button id="command-export-action" type="button" title="Export poster" data-tooltip="Export" aria-label="Export" onClick={() => openExport("png")}><ToolIcon name="export" /></button><label className="command-label" htmlFor="command-export-action">Export</label></span>
             <span className="command-divider" />
             <span className="editor-command-item"><button type="button" title="Zoom out" data-tooltip="Zoom out" aria-label="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /></button></span>
@@ -7932,9 +8749,7 @@ function renderPageTabs(compact = false) {
             <span className="toolbox-section-label">ADD</span>
             <button type="button" className={activeTool === "text" ? "is-current" : ""} title="Text tool — click the workspace to place and edit text (T)" aria-label="Text tool" aria-pressed={activeTool === "text"} onClick={() => setActiveTool("text")}><ToolIcon name="text" /></button>
             <button type="button" title="Add shape" aria-label="Add shape" onClick={() => setShapePickerOpen(true)}><ToolIcon name="shape" /></button>
-            <button type="button" title="Import image" aria-label="Import image" onClick={() => uploadRef.current?.click()}><ToolIcon name="image" /></button>
             <button type="button" title="Open flower collection" aria-label="Open flower collection" onClick={() => setFlowerPickerOpen(true)}><ToolIcon name="flowers" /></button>
-            <button type="button" title="Import editable SVG" aria-label="Import editable SVG" disabled={svgImportBusy} onClick={() => svgUploadRef.current?.click()}><ToolIcon name="vector" /></button>
             <button type="button" title="Background remover" aria-label="Remove image background" disabled={selectedObject?.type !== "image"} onClick={() => setEditingImageId(selectedObject.id)}><ToolIcon name="effects" /></button>
             <span className="toolbox-divider" />
             <span className="toolbox-section-label">VIEW</span>
@@ -7985,7 +8800,7 @@ function renderPageTabs(compact = false) {
                 {powerClipPlacementImageId && <div className="guideline-placement-status" role="status">PowerClip: click a vector shape container on this page. Press Esc to cancel.</div>}
                 {powerClipEditContainerId && <div className="guideline-placement-status" role="status">Editing PowerClip contents. Drag the image inside the container. Press Esc or click outside to finish.</div>}
               <div className="workspace-plane" role="group" aria-label="Pasteboard workspace" data-workspace-extent={WORKSPACE_EXTENT} style={{ width: `${workspaceCanvas.width}px`, height: `${workspaceCanvas.height}px`, transform: "translate(-50%, -50%)" }}>
-          <div ref={canvasRef} className={`poster-canvas tool-${activeTool}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: displayBackground, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) dragRef.current = null; blendPreviewRef.current = null; setSelectionMarquee(null); setShapeDraftState(null); envelopeDragRef.current = null; }}>
+          <div ref={canvasRef} className={`poster-canvas tool-${activeTool}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: displayBackground, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) dragRef.current = null; blendPreviewRef.current = null; setSelectionMarquee(null); setShapeDraftState(null); setSnapFeedback(null); envelopeDragRef.current = null; }}>
                 <div className="poster-artwork">
                   {displayBackgroundImage && <img className="poster-background-image" src={displayBackgroundImage} alt="" draggable="false" decoding="async" />}
                   {backgroundOverlayEnabled && <div className="poster-background-overlay" style={{ opacity: backgroundOverlayOpacity / 100 }} />}
@@ -8014,6 +8829,15 @@ function renderPageTabs(compact = false) {
                     {shapeDraft.tool === "polygon" && <polygon points={polygonDraftPoints} fill={fillEnabled ? `${vectorFill}66` : "none"} stroke={strokeEnabled ? vectorStroke : "none"} strokeWidth="0.4" vectorEffect="non-scaling-stroke" />}
                     {shapeDraft.tool === "knife" && <line x1={shapeDraft.start.x} y1={shapeDraft.start.y} x2={shapeDraft.point.x} y2={shapeDraft.point.y} stroke="#da4936" strokeWidth="0.45" vectorEffect="non-scaling-stroke" />}
                   </svg>}
+                  {snapFeedback && <div className="snap-feedback-layer" aria-hidden="true">
+                    <svg className="snap-feedback-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+                      {snapFeedback.lines.map((line, index) => line.axis === "v"
+                        ? <line key={`v-${index}`} className={`snap-feedback-line snap-feedback-line--${line.kind}`} x1={line.pos} y1={0} x2={line.pos} y2={100} vectorEffect="non-scaling-stroke" />
+                        : <line key={`h-${index}`} className={`snap-feedback-line snap-feedback-line--${line.kind}`} x1={0} y1={line.pos} x2={100} y2={line.pos} vectorEffect="non-scaling-stroke" />)}
+                    </svg>
+                    {snapFeedback.markers.map((marker, index) => <span key={`m-${index}`} className={`snap-feedback-marker snap-feedback-marker--${marker.kind}`} style={{ left: `${marker.x}%`, top: `${marker.y}%` }} />)}
+                    {snapFeedback.markers[0] && <span className="snap-feedback-label" style={{ left: `${snapFeedback.markers[0].x}%`, top: `${snapFeedback.markers[0].y}%` }}>{snapFeedback.label}</span>}
+                  </div>}
                   {blendPreviewRef.current && <svg className="blend-drag-preview" viewBox="0 0 100 100" preserveAspectRatio="none">
                     <line x1={blendPreviewRef.current.sourceX ?? 50} y1={blendPreviewRef.current.sourceY ?? 50} x2={blendPreviewRef.current.targetPoint.x} y2={blendPreviewRef.current.targetPoint.y} stroke="#007acc" strokeWidth="0.4" strokeDasharray="2,2" vectorEffect="non-scaling-stroke" />
                     <circle cx={blendPreviewRef.current.sourceX ?? 50} cy={blendPreviewRef.current.sourceY ?? 50} r="1.5" fill="#007acc" />
@@ -8079,20 +8903,39 @@ function renderPageTabs(compact = false) {
           {objectContextMenu && (() => {
             const target = findFlattenedObject(objects, objectContextMenu.objectId) ?? findObject(objects, objectContextMenu.objectId);
             if (!target) return null;
+            const multi = selectedIds.length > 1;
             const containerWithContent = isPowerClipContainer(target) && Boolean(target.powerClipImageId);
             const clippedImage = target.type === "image" && Boolean(target.powerClipContainerId);
+            const close = () => setObjectContextMenu(null);
+            const item = (label, action, disabled = false) => (
+              <button key={label} type="button" role="menuitem" disabled={disabled} onClick={() => { close(); action(); }}>{label}</button>
+            );
+            const alignItem = (label, kind) => item(label, () => { alignSelectionOnShortcut(kind); });
             return (
               <div className="object-context-menu" role="menu" aria-label="Object actions" style={{ left: objectContextMenu.x, top: objectContextMenu.y }} onPointerDown={(event) => event.stopPropagation()} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
-                {target.type === "image" && !clippedImage && <button type="button" role="menuitem" onClick={() => startPowerClipPlacement(target)}>PowerClip Inside</button>}
-                {(containerWithContent || clippedImage) && <button type="button" role="menuitem" onClick={() => enterPowerClipEdit(containerWithContent ? target : findFlattenedObject(objects, target.powerClipContainerId))}>Edit PowerClip</button>}
-                {(containerWithContent || clippedImage) && <button type="button" role="menuitem" onClick={() => removePowerClipForObject(target)}>Remove PowerClip</button>}
-                <button type="button" role="menuitem" onClick={() => {
-                  saveHistory();
-                  setObjects((current) => sanitizePowerClipObjects(removeObjectsById(current, new Set([target.id]))));
-                  if (powerClipEditContainerId === target.id) setPowerClipEditContainerId(null);
-                  setObjectContextMenu(null);
-                  selectObject(null);
-                }}>Delete</button>
+                {target.type === "text" && !multi && item("Edit Text", () => beginCanvasTextEditing(target))}
+                {target.type === "text" && !multi && !target.locked && item("Convert to Curves", () => { void convertSelectedToCurves(); })}
+                {target.type === "text" && !multi && !target.locked && item("Break Apart", () => breakApartSelected())}
+                {target.type === "shape" && !multi && primitiveVectorShapes.includes(target.shape) && item("Convert to Curves", () => { void convertSelectedToCurves(); })}
+                {target.type === "shape" && !multi && target.shape === "custom" && canBreakApartSelectedVector && item("Break Apart", () => breakApartSelectedVector())}
+                {target.type === "image" && !clippedImage && !multi && item("PowerClip Inside", () => startPowerClipPlacement(target))}
+                {target.type === "image" && !multi && item("Trace Bitmap / Vector Trace", () => openImageTrace(target))}
+                {(containerWithContent || clippedImage) && !multi && item("Edit PowerClip", () => enterPowerClipEdit(containerWithContent ? target : findFlattenedObject(objects, target.powerClipContainerId)))}
+                {(containerWithContent || clippedImage) && !multi && item("Remove PowerClip", () => removePowerClipForObject(target))}
+                {multi && item("Group", () => groupSelected())}
+                {target.type === "group" && !multi && item("Ungroup", () => ungroupSelected())}
+                {multi && alignItem("Align Left", "left")}
+                {multi && alignItem("Align Center Horizontally", "hcenter")}
+                {multi && alignItem("Align Right", "right")}
+                {multi && alignItem("Align Top", "top")}
+                {multi && alignItem("Align Center Vertically", "vcenter")}
+                {multi && alignItem("Align Bottom", "bottom")}
+                {item("Copy", () => copySelected())}
+                {item("Cut", () => cutSelected())}
+                {item("Duplicate", () => duplicateSelected())}
+                {clipboardReady && item("Paste", () => pasteObjects())}
+                {item(target.locked ? "Unlock" : "Lock", () => toggleSelectedLocked())}
+                {item("Delete", () => deleteSelectedObjects())}
               </div>
             );
           })()}
@@ -8453,6 +9296,7 @@ function renderPageTabs(compact = false) {
               <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="image">
                 <summary>Image</summary>
               <button className="replace-image-btn" type="button" onClick={beginImageCrop}>Crop image</button>
+              <button className="replace-image-btn" type="button" onClick={() => openImageTrace(selectedObject)}>Trace Bitmap / Vector Trace</button>
               <button className="replace-image-btn" type="button" onClick={() => setEditingImageId(selectedObject.id)}>Edit image / Remove background</button>
               <button className="replace-image-btn" onClick={() => uploadRef.current?.click()}>Replace image</button>
               <label className="field-label" htmlFor="image-size">Image width <span>{selectedObject.width ?? 36}%</span></label>
@@ -8698,6 +9542,17 @@ function renderPageTabs(compact = false) {
             onCancel={() => setCropImageId(null)}
           />
         )}
+        {imageTraceSource && <ImageTraceDialog
+          source={imageTraceSource.source}
+          sourceUrl={imageTraceSource.sourceUrl}
+          sourceName={imageTraceSource.sourceName}
+          sourceType={imageTraceSource.sourceType}
+          sourceWidth={imageTraceSource.sourceWidth}
+          sourceHeight={imageTraceSource.sourceHeight}
+          cropRect={imageTraceSource.object.crop ? normalizeCropRect(imageTraceSource.object.crop) : null}
+          onApply={applyImageTrace}
+          onClose={() => setImageTraceSource(null)}
+        />}
       </div>
     );
   }

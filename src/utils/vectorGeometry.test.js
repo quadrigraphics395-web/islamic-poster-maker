@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyBooleanGeometry, applyEqualBlendGaps, BOOLEAN_CURVE_TOLERANCE, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createCurveBooleanVector, createVectorFromGeometry, deformVectorPaths, flattenSvgPath, flattenVectorPath, offsetPolygonGeometry, pathToSvg, ringsToMultiPolygon, simplifyPolyline, splitGeometryByLine, vectorPathsToMultiPolygon } from "./vectorGeometry.js";
+import { applyBooleanGeometry, applyEqualBlendGaps, BOOLEAN_CURVE_TOLERANCE, breakApartVector, convertPrimitiveToCurves, createBlendVectors, createBooleanVector, createCompoundVector, createCurveBooleanVector, createVectorFromGeometry, cubicPointAt, deformVectorPaths, findNearestPathSegment, flattenSvgPath, flattenVectorPath, insertNodeAtT, offsetPolygonGeometry, pathSegmentControlPoints, pathToSvg, ringsToMultiPolygon, simplifyPolyline, splitGeometryByLine, vectorPathsToMultiPolygon } from "./vectorGeometry.js";
 import { exportCustomVectorsSvg } from "./vectorSvgExport.js";
 import { parseProjectFile, serializeProjectFile } from "./projectFileManager.js";
 import { toCssPixels, fromCssPixels } from "./documentUnits.js";
@@ -439,4 +439,48 @@ test("document unit conversion preserves physical offset across unit changes", (
   const cssPxIn = toCssPixels(0.2, "in");
   const backPx = fromCssPixels(cssPxIn, "px");
   assert.ok(Math.abs(cssPxIn - backPx) < 1e-6, "0.2in equals its CSS pixel value");
+});
+
+test("insertNodeAtT subdivides a cubic exactly (De Casteljau) without distorting the curve", () => {
+  const nodes = [
+    { x: 0, y: 50, type: "corner", in: { x: 0, y: 0 }, out: { x: 30, y: -40 } },
+    { x: 100, y: 50, type: "corner", in: { x: -30, y: 40 }, out: { x: 0, y: 0 } },
+  ];
+  const { start, control1, control2, end } = pathSegmentControlPoints(nodes[0], nodes[1]);
+  for (const t of [0.25, 0.5, 0.7]) {
+    const { nodes: next, index, point } = insertNodeAtT(nodes, 0, t);
+    assert.equal(next.length, 3);
+    assert.equal(index, 1);
+    const expected = cubicPointAt(start, control1, control2, end, t);
+    assert.ok(Math.abs(point.x - expected.x) < 1e-9 && Math.abs(point.y - expected.y) < 1e-9, `inserted node lies on the original cubic at t=${t}`);
+    const left = pathSegmentControlPoints(next[0], next[1]);
+    const right = pathSegmentControlPoints(next[1], next[2]);
+    for (const sample of [0.1, 0.35, 0.6, 0.9]) {
+      const original = cubicPointAt(start, control1, control2, end, sample);
+      const split = sample <= t
+        ? cubicPointAt(left.start, left.control1, left.control2, left.end, sample / t)
+        : cubicPointAt(right.start, right.control1, right.control2, right.end, (sample - t) / (1 - t));
+      assert.ok(Math.hypot(original.x - split.x, original.y - split.y) < 1e-9, `split curve matches original at ${sample} for t=${t}`);
+    }
+  }
+});
+
+test("insertNodeAtT on a straight segment places the node on the line", () => {
+  const nodes = [
+    { x: 0, y: 10, type: "corner", in: { x: 0, y: 0 }, out: { x: 0, y: 0 } },
+    { x: 40, y: 30, type: "corner", in: { x: 0, y: 0 }, out: { x: 0, y: 0 } },
+  ];
+  const { nodes: next } = insertNodeAtT(nodes, 0, 0.25);
+  assert.equal(next[1].type, "corner");
+  const cross = (next[1].x - 0) * 20 - (next[1].y - 10) * 40;
+  assert.ok(Math.abs(cross) < 1e-9, "inserted node lies on the straight segment line");
+});
+
+test("findNearestPathSegment locates the closest point on a converted rectangle edge", () => {
+  const converted = convertPrimitiveToCurves({ shape: "rectangle" });
+  const found = findNearestPathSegment(converted.paths, 30, 1.2);
+  assert.ok(found);
+  assert.equal(found.segmentIndex, 0);
+  assert.ok(Math.abs(found.point.x - 30) < 0.5 && Math.abs(found.point.y) < 0.5, `nearest point ${JSON.stringify(found.point)} near clicked edge point`);
+  assert.ok(found.distance < 2);
 });

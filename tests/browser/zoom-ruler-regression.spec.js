@@ -13,11 +13,25 @@ async function readZoom(page) {
 }
 
 async function wheelToZoom(page, target) {
-  const current = await readZoom(page);
-  const deltaY = -100 * Math.log(target / current) / Math.log(1.2);
   const wrap = await page.locator(".canvas-wrap").boundingBox();
   await page.mouse.move(wrap.x + wrap.width / 2, wrap.y + wrap.height / 2);
-  await page.mouse.wheel(0, deltaY);
+  const zoomIn = page.locator(".editor-command-bar button[aria-label='Zoom in']");
+  const zoomOut = page.locator(".editor-command-bar button[aria-label='Zoom out']");
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const current = await readZoom(page);
+    if (current < target && current * 1.2 > target * 0.9) break;
+    if (current > target && current / 1.2 < target * 1.1) break;
+    const button = current < target ? zoomIn : zoomOut;
+    await button.click();
+    await expect.poll(() => readZoom(page)).not.toBe(current);
+  }
+  const current = await readZoom(page);
+  const requestedDelta = -100 * Math.log(target / current) / Math.log(1.2);
+  const deltaY = Math.max(-240, Math.min(240, Math.round(requestedDelta)));
+  if (deltaY) {
+    await page.mouse.move(wrap.x + wrap.width / 2, wrap.y + wrap.height / 2);
+    await page.mouse.wheel(0, deltaY);
+  }
   await expect.poll(() => readZoom(page)).toBeGreaterThan(target * 0.98);
   await expect.poll(() => readZoom(page)).toBeLessThan(target * 1.02);
 }
@@ -30,7 +44,18 @@ test.describe("desktop zoom and ruler regressions", () => {
     const zoomIn = page.locator(".editor-command-bar button[aria-label='Zoom in']");
     const wrap = await page.locator(".canvas-wrap").boundingBox();
     await page.mouse.move(wrap.x + wrap.width / 2, wrap.y + wrap.height / 2);
+    const beforeSingleWheel = await readZoom(page);
     await page.mouse.wheel(0, -100000);
+    await expect.poll(() => readZoom(page)).toBeGreaterThan(beforeSingleWheel);
+    const afterSingleWheel = await readZoom(page);
+    const oneEventCapTarget = Math.min(2000, beforeSingleWheel * Math.pow(1.2, 2.4));
+    expect(Math.abs(afterSingleWheel - oneEventCapTarget)).toBeLessThan(2);
+    expect(afterSingleWheel).toBeLessThan(2000);
+    for (let attempt = 0; attempt < 24 && await readZoom(page) < 2000; attempt += 1) {
+      const beforeWheel = await readZoom(page);
+      await page.mouse.wheel(0, -100000);
+      await expect.poll(() => readZoom(page)).toBeGreaterThan(beforeWheel);
+    }
     await expect(page.locator(".zoom-readout")).toHaveText("2000%");
     await page.locator(".editor-command-bar button[aria-label='Zoom out']").click();
     await zoomIn.click();

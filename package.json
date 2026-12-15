@@ -21,7 +21,9 @@
     "test:fonts": "node --test src/utils/personalFonts.test.js src/fontCatalog.test.js src/utils/typography.test.js",
     "test:objects": "node --test src/utils/objectOperations.test.js",
     "test:hadith": "node --test src/data/hadith/importBukhari.test.js",
-    "preview": "vite preview"
+    "test:snapping": "node --test src/utils/snapping.test.js",
+    "preview": "vite preview",
+    "test:textbreak": "node --test src/utils/textBreakApart.test.js"
   },
   "dependencies": {
     "@fontsource-variable/noto-nastaliq-urdu": "^5.3.0",

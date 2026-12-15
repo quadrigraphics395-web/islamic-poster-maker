@@ -152,6 +152,7 @@ test.describe("QPM Save/Reopen + Export Verification (Blend)", () => {
 
   test("QPM reopen restores blend objects, relationships, and live behavior", async ({ page }, testInfo) => {
     test.skip(page.viewportSize().width <= 600, "QPM save/reopen workflow runs on desktop.");
+    test.setTimeout(120_000);
     await setupDownloadFallback(page);
     await openEditor(page);
 

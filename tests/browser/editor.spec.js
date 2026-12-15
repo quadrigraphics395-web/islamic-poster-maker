@@ -82,16 +82,22 @@ test("adds and edits text, checks font controls, and undoes/redoes an edit", asy
   await expect(canvasText).toHaveText("Browser regression title");
   const selectedFont = await selectFont(page, "Inter");
   await expect(selectedFont).toHaveValue('"Inter"');
+  // A real mouse click on the font select moves focus and blurs the textarea,
+  // ending the text-edit undo session; selectOption does not move focus, so
+  // blur explicitly to model leaving the field before the next edit.
+  await editor.evaluate((element) => element.blur());
 
   await openTextInput(page);
   await editor.fill("خوبصورت اردو خطاطی");
   await selectFont(page, "Noto Nastaliq Urdu");
+  await editor.evaluate((element) => element.blur());
   await expect(canvasText).toHaveText("خوبصورت اردو خطاطی");
   await expect.poll(() => canvasText.evaluate((element) => getComputedStyle(element).direction)).toBe("rtl");
 
   await openTextInput(page);
   await editor.fill("بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ");
   await selectFont(page, "Noto Naskh Arabic");
+  await editor.evaluate((element) => element.blur());
   await expect(canvasText).toHaveText("بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ");
 
   await openTextInput(page);

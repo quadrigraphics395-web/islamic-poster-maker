@@ -97,6 +97,18 @@ test("desktop command toolbar uses labeled icon tooltips and compact Page Setup"
     expect(command.labelVisible).toBe(false);
   }
 
+  const importButton = page.locator(".editor-command-actions button[aria-label='Import']");
+  const exportButton = page.locator(".editor-command-actions button[aria-label='Export']");
+  const snapButton = page.locator(".editor-command-actions .snap-settings-popover > summary");
+  await expect(importButton).toHaveCount(1);
+  await expect(exportButton).toHaveCount(1);
+  await expect(snapButton).toHaveCount(1);
+  await expect(page.locator(".editor-command-actions button[aria-label='Import SVG']")).toHaveCount(0);
+  const [importBox, exportBox] = await Promise.all([importButton.boundingBox(), exportButton.boundingBox()]);
+  expect(Math.abs(importBox.y - exportBox.y)).toBeLessThan(1);
+  expect(exportBox.x).toBeGreaterThan(importBox.x);
+  await expect(page.locator("input[type='file'][multiple]").first()).toHaveAttribute("accept", /\.eps/);
+
   const newDocument = page.getByRole("button", { name: "New document" });
   await newDocument.hover();
   await expect.poll(() => newDocument.evaluate((element) => getComputedStyle(element, "::after").visibility)).toBe("visible");
@@ -113,4 +125,29 @@ test("desktop command toolbar uses labeled icon tooltips and compact Page Setup"
   await expect(dialog.locator("#mobile-canvas-unit")).toBeVisible();
   await expect(dialog.locator("#mobile-print-dpi")).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Close Page Setup" })).toBeVisible();
+});
+
+test("desktop editor typography is compact and text fits without clipping", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-edge", "Desktop typography behavior.");
+  await openEditor(page);
+
+  const editorBaseSize = await page.locator(".editor-page")
+    .evaluate((element) => Number.parseFloat(getComputedStyle(element).fontSize));
+  expect(editorBaseSize).toBe(13);
+
+  const panelHeadingSize = await page.locator(".properties-panel > h2").first()
+    .evaluate((element) => Number.parseFloat(getComputedStyle(element).fontSize));
+  expect(panelHeadingSize).toBeLessThan(17);
+  expect(panelHeadingSize).toBeGreaterThanOrEqual(13);
+
+  const swatch = page.locator(".desktop-color-rail .palette-swatch").first();
+  await expect(swatch).toBeVisible();
+  const swatchBox = await swatch.boundingBox();
+  expect(swatchBox.width).toBe(19);
+  expect(swatchBox.height).toBe(19);
+
+  const clipped = await page.locator(".editor-menu > summary")
+    .evaluateAll((elements) => elements.filter((element) => element.offsetParent !== null && element.scrollWidth > element.clientWidth + 1)
+      .map((element) => element.getAttribute("aria-label") ?? element.textContent.trim()));
+  expect(clipped).toEqual([]);
 });

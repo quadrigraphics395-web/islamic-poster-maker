@@ -564,6 +564,90 @@ function cornerNode(x, y) {
   return { x, y, type: "corner", in: { x: 0, y: 0 }, out: { x: 0, y: 0 } };
 }
 
+export function cubicPointAt(start, control1, control2, end, t) {
+  const u = 1 - t;
+  return {
+    x: u * u * u * start.x + 3 * u * u * t * control1.x + 3 * u * t * t * control2.x + t * t * t * end.x,
+    y: u * u * u * start.y + 3 * u * u * t * control1.y + 3 * u * t * t * control2.y + t * t * t * end.y,
+  };
+}
+
+export function pathSegmentControlPoints(first, second) {
+  return {
+    start: { x: first.x, y: first.y },
+    control1: { x: first.x + (first.out?.x ?? 0), y: first.y + (first.out?.y ?? 0) },
+    control2: { x: second.x + (second.in?.x ?? 0), y: second.y + (second.in?.y ?? 0) },
+    end: { x: second.x, y: second.y },
+  };
+}
+
+export function insertNodeAtT(nodes, segmentIndex, t) {
+  if (!Array.isArray(nodes) || nodes.length < 2) throw new Error("A path needs at least two nodes to insert a node.");
+  const clampedT = Math.max(0.001, Math.min(0.999, Number(t)));
+  if (!Number.isFinite(clampedT)) throw new Error("Insert position must be a finite number between 0 and 1.");
+  const fromIndex = ((segmentIndex % nodes.length) + nodes.length) % nodes.length;
+  const toIndex = (fromIndex + 1) % nodes.length;
+  const first = nodes[fromIndex];
+  const second = nodes[toIndex];
+  const { start, control1, control2, end } = pathSegmentControlPoints(first, second);
+  const p01 = { x: start.x + (control1.x - start.x) * clampedT, y: start.y + (control1.y - start.y) * clampedT };
+  const p12 = { x: control1.x + (control2.x - control1.x) * clampedT, y: control1.y + (control2.y - control1.y) * clampedT };
+  const p23 = { x: control2.x + (end.x - control2.x) * clampedT, y: control2.y + (end.y - control2.y) * clampedT };
+  const p012 = { x: p01.x + (p12.x - p01.x) * clampedT, y: p01.y + (p12.y - p01.y) * clampedT };
+  const p123 = { x: p12.x + (p23.x - p12.x) * clampedT, y: p12.y + (p23.y - p12.y) * clampedT };
+  const point = { x: p012.x + (p123.x - p012.x) * clampedT, y: p012.y + (p123.y - p012.y) * clampedT };
+  const curved = Boolean(first.out?.x || first.out?.y || second.in?.x || second.in?.y);
+  const inserted = {
+    x: point.x, y: point.y,
+    type: curved ? "smooth" : "corner",
+    in: { x: p012.x - point.x, y: p012.y - point.y },
+    out: { x: p123.x - point.x, y: p123.y - point.y },
+  };
+  const next = [...nodes];
+  next[fromIndex] = { ...first, out: { x: p01.x - start.x, y: p01.y - start.y } };
+  next[toIndex] = { ...second, in: { x: p23.x - end.x, y: p23.y - end.y } };
+  next.splice(fromIndex + 1, 0, inserted);
+  return { nodes: next, index: fromIndex + 1, point };
+}
+
+export function findNearestPathSegment(paths, x, y) {
+  if (!Array.isArray(paths) || !Number.isFinite(x) || !Number.isFinite(y)) return null;
+  let best = null;
+  paths.forEach((path, pathIndex) => {
+    const nodes = path?.nodes ?? [];
+    if (nodes.length < 2) return;
+    const segmentCount = path.closed ? nodes.length : nodes.length - 1;
+    for (let segmentIndex = 0; segmentIndex < segmentCount; segmentIndex += 1) {
+      const first = nodes[segmentIndex];
+      const second = nodes[(segmentIndex + 1) % nodes.length];
+      const controls = pathSegmentControlPoints(first, second);
+      const distanceAt = (t) => {
+        const point = cubicPointAt(controls.start, controls.control1, controls.control2, controls.end, t);
+        return { point, distance: Math.hypot(point.x - x, point.y - y) };
+      };
+      let bestT = 0;
+      let bestDistance = Infinity;
+      const samples = 24;
+      for (let step = 0; step <= samples; step += 1) {
+        const { distance } = distanceAt(step / samples);
+        if (distance < bestDistance) { bestDistance = distance; bestT = step / samples; }
+      }
+      let low = Math.max(0, bestT - 1 / samples);
+      let high = Math.min(1, bestT + 1 / samples);
+      for (let iteration = 0; iteration < 40; iteration += 1) {
+        const m1 = low + (high - low) / 3;
+        const m2 = high - (high - low) / 3;
+        if (distanceAt(m1).distance < distanceAt(m2).distance) high = m2;
+        else low = m1;
+      }
+      const refinedT = (low + high) / 2;
+      const { point, distance } = distanceAt(refinedT);
+      if (!best || distance < best.distance) best = { pathIndex, segmentIndex, t: refinedT, point, distance };
+    }
+  });
+  return best;
+}
+
 export function regularPolygonPoints(sides, radius = 50, center = 50) {
   const count = Math.max(3, Math.min(32, Math.round(Number(sides) || 6)));
   return Array.from({ length: count }, (_, index) => {

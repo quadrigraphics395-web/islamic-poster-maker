@@ -181,3 +181,31 @@ test("page tabs keep independent text through switching and QPM save/open", asyn
   await expect(page.locator(".canvas-text-fill").last()).toHaveText("Second page artwork");
   expect(errors).toEqual([]);
 });
+
+test("mobile Add Page tab is tappable above the fixed bottom menu bar", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "mobile-edge-emulated", "Mobile tap verification.");
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto("/");
+  await expect(page.locator(".editor-page")).toBeVisible();
+  const setup = page.getByRole("dialog", { name: "Page Setup" });
+  if (await setup.isVisible()) await setup.getByRole("button", { name: "Close Page Setup" }).click();
+
+  const tabs = page.locator(".workspace-page-tabs .page-tabs");
+  await expect(tabs.locator(".page-tab")).toHaveCount(1);
+  const addPage = tabs.locator(".page-tab-add:visible");
+  await expect(addPage).toBeVisible();
+
+  // The button center must hit the button itself, not the fixed bottom menu bar.
+  const hitIsButton = await addPage.evaluate((element) => {
+    const r = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    return hit === element || element.contains(hit);
+  });
+  expect(hitIsButton).toBe(true);
+
+  await addPage.tap();
+  await expect(tabs.locator(".page-tab")).toHaveCount(2);
+  await expect(tabs.getByRole("tab", { name: "Page 2" })).toHaveAttribute("aria-selected", "true");
+  expect(errors).toEqual([]);
+});

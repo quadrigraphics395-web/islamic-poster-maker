@@ -1,0 +1,91 @@
+{
+  "format": "qadri-poster-maker-project",
+  "formatVersion": 1,
+  "project": {
+    "version": 2,
+    "canvasSize": "ISO A4 Portrait",
+    "customWidth": 794,
+    "customHeight": 1123,
+    "documentMeta": {
+      "sizeUnit": "mm",
+      "printDpi": 300,
+      "widthCssPx": 794,
+      "heightCssPx": 1123,
+      "widthIn": 8.270833333333334,
+      "heightIn": 11.697916666666666
+    },
+    "background": "#ffffff",
+    "backgroundMode": "solid",
+    "backgroundImage": null,
+    "backgroundGradientColors": [
+      "#10261f",
+      "#31704b",
+      "#ddbf72"
+    ],
+    "backgroundGradientThirdEnabled": false,
+    "backgroundGradientAngle": 35,
+    "selectedIslamicBackgroundId": null,
+    "backgroundOverlayEnabled": false,
+    "backgroundOverlayOpacity": 25,
+    "objects": [
+      {
+        "id": "shape-1",
+        "type": "shape",
+        "shape": "rectangle",
+        "x": 36.99999484096412,
+        "y": 37.00000376922059,
+        "width": 17.999996560642742,
+        "height": 18.000004133983875,
+        "color": "#d5ad62",
+        "fillEnabled": true,
+        "fillOpacity": 100,
+        "strokeEnabled": true,
+        "strokeColor": "#ff0000",
+        "strokeOpacity": 100,
+        "strokeWidth": 3,
+        "opacity": 100,
+        "keepAspectRatio": false,
+        "locked": false,
+        "effectStrokeEnabled": true,
+        "effectStrokeColor": "#0000ff",
+        "effectStrokeWidth": 5,
+        "effectStrokeOpacity": 65
+      }
+    ],
+    "guidelines": [],
+    "pages": [
+      {
+        "id": 1,
+        "name": "Page 1",
+        "objects": [
+          {
+            "id": "shape-1",
+            "type": "shape",
+            "shape": "rectangle",
+            "x": 36.99999484096412,
+            "y": 37.00000376922059,
+            "width": 17.999996560642742,
+            "height": 18.000004133983875,
+            "color": "#d5ad62",
+            "fillEnabled": true,
+            "fillOpacity": 100,
+            "strokeEnabled": true,
+            "strokeColor": "#ff0000",
+            "strokeOpacity": 100,
+            "strokeWidth": 3,
+            "opacity": 100,
+            "keepAspectRatio": false,
+            "locked": false,
+            "effectStrokeEnabled": true,
+            "effectStrokeColor": "#0000ff",
+            "effectStrokeWidth": 5,
+            "effectStrokeOpacity": 65
+          }
+        ]
+      }
+    ],
+    "currentPageId": 1,
+    "templateName": "Create New Poster",
+    "snapGridEnabled": true
+  }
+}

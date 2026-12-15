@@ -1,0 +1,482 @@
+import { expect, test } from "@playwright/test";
+import fs from "node:fs/promises";
+
+async function openEditor(page) {
+  await page.goto("/");
+  await expect(page.locator(".editor-page")).toBeVisible();
+  const setup = page.getByRole("dialog", { name: "Page Setup" });
+  if (await setup.isVisible()) await setup.getByRole("button", { name: "Close Page Setup" }).click();
+  await expect(page.locator(".poster-canvas")).toBeVisible();
+}
+
+async function drawShape(page, toolName, x = 0.25, y = 0.25) {
+  await page.getByRole("button", { name: new RegExp(toolName.replace(" tool", " tool"), "i") }).click();
+  const canvas = page.locator(".poster-canvas");
+  const bounds = await canvas.boundingBox();
+  await page.mouse.move(bounds.x + bounds.width * x, bounds.y + bounds.height * y);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + bounds.width * (x + 0.18), bounds.y + bounds.height * (y + 0.18), { steps: 4 });
+  await page.mouse.up();
+  const shape = page.locator('.canvas-control-object[data-object-id^="shape-"]').last();
+  await expect(shape).toBeVisible();
+  await shape.click();
+  return shape;
+}
+
+async function shapeSettings(page) {
+  const docker = page.locator(".properties-docker");
+  await docker.getByRole("tab", { name: "properties", exact: true }).click();
+  const section = page.locator('[data-docker-section="shape"]');
+  if (!(await section.evaluate((element) => element.open))) await section.locator("summary").click();
+  return section;
+}
+
+async function setRange(page, locator, value) {
+  const settings = await locator.evaluate((element) => ({ min: Number(element.min), max: Number(element.max), step: Number(element.step || 1) }));
+  const bounds = await locator.boundingBox();
+  const ratio = (value - settings.min) / (settings.max - settings.min);
+  await page.mouse.click(bounds.x + 8 + ratio * Math.max(1, bounds.width - 16), bounds.y + bounds.height / 2);
+  const current = Number(await locator.inputValue());
+  const delta = Math.round((value - current) / settings.step);
+  if (delta) await locator.press(delta > 0 ? "ArrowRight" : "ArrowLeft", { timeout: 3000 });
+  for (let index = 1; index < Math.abs(delta); index += 1) await locator.press(delta > 0 ? "ArrowRight" : "ArrowLeft", { timeout: 3000 });
+}
+
+function jpegDimensions(bytes) {
+  let offset = 2;
+  while (offset + 9 < bytes.length) {
+    if (bytes[offset] !== 0xff) { offset += 1; continue; }
+    const marker = bytes[offset + 1];
+    if ([0xd8, 0xd9, 0x01, ...Array.from({ length: 8 }, (_, index) => 0xd0 + index)].includes(marker)) { offset += 2; continue; }
+    const segmentLength = bytes.readUInt16BE(offset + 2);
+    if ([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker)) {
+      return { width: bytes.readUInt16BE(offset + 7), height: bytes.readUInt16BE(offset + 5) };
+    }
+    offset += 2 + segmentLength;
+  }
+  throw new Error("JPEG dimensions were not found.");
+}
+
+async function downloadFormat(page, format, outputPath) {
+  const dialog = page.getByRole("dialog", { name: "Export poster" });
+  await dialog.getByRole("group", { name: "Export format" }).getByRole("button", { name: format.toUpperCase(), exact: true }).click();
+  const downloadPromise = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: `Download ${format.toUpperCase()}`, exact: true }).click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toMatch(new RegExp(`\\.${format}$`, "i"));
+  await download.saveAs(outputPath);
+  return fs.readFile(outputPath);
+}
+
+test.describe("Effects Phase 4C UI verification", () => {
+  test("rectangle native outline and effect stroke coexist and remain independent", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop Docker interaction test.");
+    await openEditor(page);
+    const shape = await drawShape(page, "Rectangle tool");
+    const section = await shapeSettings(page);
+    const native = section.getByLabel("Stroke enabled", { exact: true });
+    const effect = section.getByLabel("Effects stroke enabled", { exact: true });
+    await section.getByLabel("Fill enabled", { exact: true }).check();
+    await native.check();
+    await effect.check();
+    await section.getByLabel("Stroke color", { exact: true }).fill("#ff0000");
+    await section.getByLabel("Effects stroke color", { exact: true }).fill("#0000ff");
+    await setRange(page, section.locator("#custom-stroke-width"), 3);
+    await setRange(page, section.locator("#effect-stroke-width"), 5);
+    await setRange(page, section.locator("#vector-stroke-opacity"), 40);
+    await setRange(page, section.locator("#effect-stroke-opacity"), 75);
+
+    const svg = page.locator(`.canvas-art-object[data-object-id="${await shape.getAttribute("data-object-id")}"] .canvas-vector-shape`);
+    await expect(svg.locator("rect")).toHaveCount(2);
+    const strokes = await svg.locator("rect").evaluateAll((nodes) => nodes.map((node) => ({
+      fill: node.getAttribute("fill"),
+      stroke: node.getAttribute("stroke"),
+      width: node.getAttribute("stroke-width"),
+      opacity: node.getAttribute("stroke-opacity"),
+    })));
+    expect(strokes).toEqual([
+      { fill: expect.any(String), stroke: "#ff0000", width: "3", opacity: "0.4" },
+      { fill: "none", stroke: "#0000ff", width: "5", opacity: "0.75" },
+    ]);
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/rectangle-both-strokes.png" });
+
+    await native.uncheck();
+    await expect(svg.locator('rect[stroke="#0000ff"]')).toHaveCount(1);
+    await expect(svg.locator('rect[stroke="#ff0000"]')).toHaveCount(0);
+    await native.check();
+    await effect.uncheck();
+    await expect(svg.locator('rect[stroke="#ff0000"]')).toHaveCount(1);
+    await expect(svg.locator('rect[stroke="#0000ff"]')).toHaveCount(0);
+    await effect.check();
+    await native.uncheck();
+    await effect.uncheck();
+    await expect(svg.locator("rect")).toHaveCount(1);
+    await expect(svg.locator("rect").first()).toHaveAttribute("fill", "#d5ad62");
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/rectangle-neither-stroke.png" });
+  });
+
+  test("ellipse renders an independent effect stroke alongside native outline", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop Docker interaction test.");
+    await openEditor(page);
+    const shape = await drawShape(page, "Ellipse tool", 0.3, 0.3);
+    const section = await shapeSettings(page);
+    await section.getByLabel("Fill enabled", { exact: true }).check();
+    await section.getByLabel("Stroke enabled", { exact: true }).check();
+    await section.getByLabel("Effects stroke enabled", { exact: true }).check();
+    await section.getByLabel("Stroke color", { exact: true }).fill("#ff0000");
+    await section.getByLabel("Effects stroke color", { exact: true }).fill("#0000ff");
+    const svg = page.locator(`.canvas-art-object[data-object-id="${await shape.getAttribute("data-object-id")}"] .canvas-vector-shape`);
+    await expect(svg.locator("ellipse")).toHaveCount(2);
+    await expect(svg.locator('ellipse[stroke="#ff0000"]')).toHaveCount(1);
+    await expect(svg.locator('ellipse[stroke="#0000ff"]')).toHaveCount(1);
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/ellipse-both-strokes.png" });
+  });
+
+  test("polygon draws separate native and effect stroke elements", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop vector interaction test.");
+    await openEditor(page);
+    const shape = await drawShape(page, "Polygon tool", 0.35, 0.3);
+    const section = await shapeSettings(page);
+    await section.getByLabel("Fill enabled", { exact: true }).check();
+    await section.getByLabel("Stroke enabled", { exact: true }).check();
+    await section.getByLabel("Effects stroke enabled", { exact: true }).check();
+    const svg = page.locator(`.canvas-art-object[data-object-id="${await shape.getAttribute("data-object-id")}"] .canvas-vector-shape`);
+    await expect(svg.locator("polygon")).toHaveCount(2);
+    await expect(svg.locator('polygon[fill="none"]')).toHaveCount(1);
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/polygon-both-strokes.png" });
+  });
+
+  test("text Stroke, Shadow, and Glow controls render through the UI", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop text and image effects test.");
+    test.setTimeout(120000);
+    await openEditor(page);
+    const addMenu = page.locator("#editor-menu-add");
+    if (!(await addMenu.evaluate((element) => element.open))) await addMenu.locator("summary").click();
+    await addMenu.getByRole("button", { name: "Add Text", exact: true }).click();
+    await page.locator(".properties-docker").getByRole("tab", { name: "text", exact: true }).click();
+    const textSection = page.locator('[data-docker-section="text"]').filter({ has: page.locator("summary").filter({ hasText: /^Text$/ }) });
+    if (!(await textSection.evaluate((element) => element.open))) await textSection.locator("summary").click();
+    const text = page.locator("#poster-text");
+    await expect(text).toBeVisible();
+    await text.fill("Effects verification");
+    const effectsTab = page.locator(".properties-docker").getByRole("tab", { name: "effects", exact: true });
+    await effectsTab.click();
+    const shadow = page.locator('[data-docker-section="effects"]').filter({ has: page.locator("summary").filter({ hasText: /^Outer Shadow$/ }) });
+    if (!(await shadow.evaluate((element) => element.open))) await shadow.locator("summary").click();
+    await shadow.getByLabel("Enable shadow", { exact: true }).check();
+    await shadow.getByLabel("Shadow color", { exact: true }).fill("#123456");
+    await setRange(page, shadow.locator("#shadow-blur"), 12);
+    await setRange(page, shadow.locator("#shadow-x"), 5);
+    await setRange(page, shadow.locator("#shadow-y"), 6);
+    await setRange(page, shadow.locator("#shadow-opacity"), 50);
+    const glow = page.locator('[data-docker-section="effects"]').filter({ has: page.locator("summary").filter({ hasText: /^Glow$/ }) });
+    if (!(await glow.evaluate((element) => element.open))) await glow.locator("summary").click();
+    await glow.getByLabel("Enable glow", { exact: true }).check();
+    await glow.getByLabel("Glow color", { exact: true }).fill("#00ffff");
+    await setRange(page, glow.locator("#glow-blur"), 20);
+    await setRange(page, glow.locator("#glow-opacity"), 60);
+    const textShadow = page.locator(".canvas-control-object.is-selected .canvas-text-shadow");
+    await expect.poll(() => textShadow.evaluate((element) => getComputedStyle(element).textShadow)).not.toBe("none");
+    await page.locator(".properties-docker").getByRole("tab", { name: "outline", exact: true }).click();
+    const textOutline = page.locator('[data-docker-section="outline"]').filter({ has: page.locator("summary").filter({ hasText: /^Outline$/ }) });
+    if (!(await textOutline.evaluate((element) => element.open))) await textOutline.locator("summary").click();
+    await textOutline.getByLabel("Enable outline", { exact: true }).check();
+    await textOutline.getByLabel("Outline color", { exact: true }).fill("#ff0000");
+    await setRange(page, textOutline.locator("#stroke-width"), 3);
+    await expect(textOutline.locator("#stroke-width")).toHaveValue("3");
+    const textOutlineLayer = page.locator(".canvas-control-object.is-selected .canvas-text-outline");
+    await expect.poll(() => getComputedStyleValue(textOutlineLayer, "text-shadow")).not.toBe("none");
+    await page.locator(".properties-docker").getByRole("tab", { name: "effects", exact: true }).click();
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/text-shadow-glow.png" });
+  });
+
+  test("image Effects Docker applies outline and outer shadow filters", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop image effects test.");
+    test.setTimeout(90000);
+    await openEditor(page);
+    const imagePng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j2ioAAAAASUVORK5CYII=", "base64");
+    const imageInput = page.locator('input[type="file"][accept="image/*"]').first();
+    await imageInput.setInputFiles({ name: "effect-test.png", mimeType: "image/png", buffer: imagePng });
+    const imageControl = page.locator('.canvas-control-object[data-object-id^="image-"]').last();
+    await expect(imageControl).toBeVisible();
+    await page.locator(".properties-docker").getByRole("tab", { name: "effects", exact: true }).click();
+    const imageEffects = page.locator('[data-docker-section="effects"].image-effects-section');
+    await imageEffects.locator("summary").click();
+    await imageEffects.getByLabel("Enable outline", { exact: true }).check();
+    await imageEffects.getByLabel("Enable outer shadow", { exact: true }).check();
+    const imageArt = page.locator(`.canvas-art-object[data-object-id="${await imageControl.getAttribute("data-object-id")}"]`);
+    await expect(imageArt.locator("feMorphology")).toHaveCount(1);
+    await expect(imageArt.locator("feGaussianBlur")).toHaveCount(1);
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/image-outline-shadow.png" });
+  });
+
+  test("PNG, JPG, and PDF export through the actual export dialog", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop download verification.");
+    test.setTimeout(120000);
+    await fs.mkdir("test-evidence/effects-phase-4c", { recursive: true });
+    await openEditor(page);
+    await drawShape(page, "Rectangle tool", 0.3, 0.28);
+    const section = await shapeSettings(page);
+    await section.getByLabel("Fill enabled", { exact: true }).check();
+    await section.getByLabel("Stroke enabled", { exact: true }).check();
+    await section.getByLabel("Effects stroke enabled", { exact: true }).check();
+    await section.getByLabel("Stroke color", { exact: true }).fill("#ff0000");
+    await section.getByLabel("Effects stroke color", { exact: true }).fill("#0000ff");
+    await setRange(page, section.locator("#custom-stroke-width"), 4);
+    await setRange(page, section.locator("#effect-stroke-width"), 6);
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/export-source-artwork.png" });
+
+    await page.locator('.editor-command-bar button[title="Export poster"]').click();
+    await expect(page.getByRole("dialog", { name: "Export poster" })).toBeVisible();
+    const pngPath = testInfo.outputPath("effects-poster.png");
+    const png = await downloadFormat(page, "png", pngPath);
+    expect(png.length).toBeGreaterThan(500);
+    expect([...png.subarray(0, 8)]).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    const pngDimensions = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+    expect(pngDimensions.width).toBeGreaterThan(100);
+    expect(pngDimensions.height).toBeGreaterThan(100);
+    const pngPixels = await page.evaluate(async (base64) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${base64}`;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      context.drawImage(image, 0, 0);
+      const pixels = context.getImageData(0, 0, image.width, image.height).data;
+      let red = 0;
+      let blue = 0;
+      for (let index = 0; index < pixels.length; index += 4) {
+        if (pixels[index] > 150 && pixels[index + 1] < 100 && pixels[index + 2] < 100 && pixels[index + 3] > 0) red += 1;
+        if (pixels[index + 2] > 150 && pixels[index] < 100 && pixels[index + 1] < 100 && pixels[index + 3] > 0) blue += 1;
+      }
+      return { width: image.width, height: image.height, red, blue };
+    }, png.toString("base64"));
+    expect(pngPixels.width).toBe(pngDimensions.width);
+    expect(pngPixels.height).toBe(pngDimensions.height);
+    expect(pngPixels.red).toBeGreaterThan(0);
+    expect(pngPixels.blue).toBeGreaterThan(0);
+    await page.getByRole("dialog", { name: "Export poster" }).getByRole("button", { name: "Close export settings" }).click();
+
+    await page.locator('.editor-command-bar button[title="Export poster"]').click();
+    const jpg = await downloadFormat(page, "jpg", testInfo.outputPath("effects-poster.jpg"));
+    expect(jpg.length).toBeGreaterThan(500);
+    expect(jpg[0]).toBe(0xff);
+    expect(jpg[1]).toBe(0xd8);
+    expect(jpg[jpg.length - 2]).toBe(0xff);
+    expect(jpg[jpg.length - 1]).toBe(0xd9);
+    const jpgDimensions = jpegDimensions(jpg);
+    expect(jpgDimensions.width).toBe(pngDimensions.width);
+    expect(jpgDimensions.height).toBe(pngDimensions.height);
+    const jpgPixels = await page.evaluate(async (base64) => {
+      const image = new Image();
+      image.src = `data:image/jpeg;base64,${base64}`;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      context.drawImage(image, 0, 0);
+      const pixels = context.getImageData(0, 0, image.width, image.height).data;
+      let red = 0;
+      let blue = 0;
+      for (let index = 0; index < pixels.length; index += 4) {
+        if (pixels[index] > 120 && pixels[index + 1] < 120 && pixels[index + 2] < 120) red += 1;
+        if (pixels[index + 2] > 120 && pixels[index] < 120 && pixels[index + 1] < 120) blue += 1;
+      }
+      return { width: image.width, height: image.height, red, blue };
+    }, jpg.toString("base64"));
+    expect(jpgPixels.width).toBe(jpgDimensions.width);
+    expect(jpgPixels.height).toBe(jpgDimensions.height);
+    expect(jpgPixels.red).toBeGreaterThan(0);
+    expect(jpgPixels.blue).toBeGreaterThan(0);
+    await page.getByRole("dialog", { name: "Export poster" }).getByRole("button", { name: "Close export settings" }).click();
+
+    await page.locator('.editor-command-bar button[title="Export poster"]').click();
+    const pdf = await downloadFormat(page, "pdf", testInfo.outputPath("effects-poster.pdf"));
+    expect(pdf.length).toBeGreaterThan(500);
+    const pdfText = pdf.toString("latin1");
+    expect(pdfText.startsWith("%PDF-")).toBe(true);
+    expect(pdfText).toContain("/Type /Page");
+    expect(pdfText).toContain("/Subtype /Image");
+    expect(pdfText.endsWith("%%EOF\n")).toBe(true);
+    const startXref = Number(pdfText.match(/startxref\s+(\d+)/)?.[1]);
+    expect(pdf.subarray(startXref, startXref + 4).toString("latin1")).toBe("xref");
+    const mediaBox = pdfText.match(/\/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]/);
+    expect(mediaBox).not.toBeNull();
+    expect(Math.abs(Number(mediaBox[1]) - pngDimensions.width * 72 / 300)).toBeLessThan(1);
+    expect(Math.abs(Number(mediaBox[2]) - pngDimensions.height * 72 / 300)).toBeLessThan(1);
+  });
+
+  test("custom vector SVG download keeps native outline and effect stroke separate", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop SVG download verification.");
+    await fs.mkdir("test-evidence/effects-phase-4c", { recursive: true });
+    await openEditor(page);
+    const sourceSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M10 10 H90 V90 H10 Z" fill="#d5ad62" stroke="#ff0000" stroke-width="3"/></svg>';
+    await page.locator('input[type="file"][accept=".svg,image/svg+xml"]').setInputFiles({ name: "effect-stroke-test.svg", mimeType: "image/svg+xml", buffer: Buffer.from(sourceSvg) });
+    const shape = page.locator(".canvas-control-object").last();
+    await expect(shape).toBeVisible();
+    await shape.click();
+    const objectId = await shape.getAttribute("data-object-id");
+    const art = page.locator(`.canvas-art-object[data-object-id="${objectId}"] .canvas-custom-vector`);
+    const section = await shapeSettings(page);
+    const effect = section.getByLabel("Effects stroke enabled", { exact: true });
+    if (!(await effect.isChecked())) await effect.check();
+    await section.getByLabel("Effects stroke color", { exact: true }).fill("#0000ff");
+    await setRange(page, section.locator("#effect-stroke-width"), 5);
+    await setRange(page, section.locator("#effect-stroke-opacity"), 60);
+    await expect(art.locator("path")).toHaveCount(2);
+    await expect(art.locator('path[fill="none"][stroke="#0000ff"]')).toHaveCount(1);
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/custom-vector-both-strokes.png" });
+
+    const vectorMenu = page.locator("#editor-menu-vector");
+    if (!(await vectorMenu.evaluate((element) => element.open))) await vectorMenu.locator("summary").click();
+    const downloadPromise = page.waitForEvent("download");
+    await vectorMenu.getByRole("button", { name: "Export selected vector as editable SVG", exact: true }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(/\.svg$/i);
+    const outputPath = testInfo.outputPath("custom-vector-effects.svg");
+    await download.saveAs(outputPath);
+    const svgText = await fs.readFile(outputPath, "utf8");
+    const escapedObjectId = objectId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const nativePath = svgText.match(new RegExp(`<path data-object-id="${escapedObjectId}"[^>]*\\/>`));
+    const effectPath = svgText.match(new RegExp(`<path data-object-id="${escapedObjectId}-effect-stroke"[^>]*\\/>`));
+    expect(nativePath).not.toBeNull();
+    expect(nativePath[0]).toContain('stroke="#ff0000"');
+    expect(nativePath[0]).toContain('fill-opacity="1"');
+    expect(nativePath[0]).toContain('stroke-opacity="1"');
+    expect(nativePath[0]).toContain('stroke-width="3"');
+    expect(effectPath).not.toBeNull();
+    expect(effectPath[0]).toContain('fill="none"');
+    expect(effectPath[0]).toContain('stroke="#0000ff"');
+    expect(effectPath[0]).toContain('stroke-opacity="0.6"');
+    expect(effectPath[0]).toContain('stroke-width="5"');
+    expect(svgText.indexOf(effectPath[0])).toBeLessThan(svgText.indexOf(nativePath[0]));
+    const parseResult = await page.evaluate((text) => new DOMParser().parseFromString(text, "image/svg+xml").querySelector("parsererror")?.textContent ?? null, svgText);
+    expect(parseResult).toBeNull();
+    expect(svgText.match(/<svg\b/g)).toHaveLength(1);
+    await fs.copyFile(outputPath, "test-evidence/effects-phase-4c/custom-vector-effects.svg");
+  });
+
+  test("Docker tabs remain available and Ctrl+Shift+D hides and restores the Docker", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop Docker regression.");
+    await openEditor(page);
+    const docker = page.locator(".properties-docker");
+    const stage = page.locator(".editor-stage");
+    const panel = page.locator(".properties-panel");
+    const before = await stage.boundingBox();
+    await expect(docker).toBeVisible();
+    for (const tab of ["properties", "text", "contour", "envelope", "blend", "effects", "fill", "outline", "image", "layers"]) {
+      const tabButton = docker.getByRole("tab", { name: tab, exact: true });
+      await expect(tabButton).toBeVisible();
+      await tabButton.click();
+      await expect(tabButton).toHaveAttribute("aria-selected", "true");
+      await expect(panel).toHaveAttribute("data-docker-tab", tab);
+    }
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/docker-visible.png" });
+    await page.keyboard.press("Control+Shift+D");
+    await expect(page.locator(".editor-workspace")).toHaveClass(/is-docker-hidden/);
+    await expect(docker).toBeHidden();
+    expect((await stage.boundingBox()).width).toBeGreaterThan(before.width + 200);
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/docker-hidden.png" });
+    await page.keyboard.press("Control+Shift+D");
+    await expect(docker).toBeVisible();
+    expect((await stage.boundingBox()).width).toBeLessThan(before.width + 50);
+    await docker.getByRole("button", { name: "Close Docker" }).click();
+    await expect(docker).toBeHidden();
+    await page.getByRole("button", { name: "Show Docker" }).click();
+    await expect(docker).toBeVisible();
+  });
+
+  test("Effect Stroke undo/redo, QPM save/open, copy/paste, and duplicate preserve both strokes", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop QPM persistence verification.");
+    await page.addInitScript(() => Object.defineProperty(window, "showSaveFilePicker", { configurable: true, value: undefined }));
+    await openEditor(page);
+    const shape = await drawShape(page, "Rectangle tool", 0.28, 0.28);
+    let section = await shapeSettings(page);
+    await section.getByLabel("Fill enabled", { exact: true }).check();
+    const native = section.getByLabel("Stroke enabled", { exact: true });
+    const effect = section.getByLabel("Effects stroke enabled", { exact: true });
+    await native.check();
+    await section.getByLabel("Stroke color", { exact: true }).fill("#ff0000");
+    await setRange(page, section.locator("#custom-stroke-width"), 3);
+    await effect.check();
+    const editBar = page.locator(".editor-command-bar");
+    await editBar.getByRole("button", { name: "Undo", exact: true }).click();
+    await expect(effect).not.toBeChecked();
+    await editBar.getByRole("button", { name: "Redo", exact: true }).click();
+    await expect(effect).toBeChecked();
+    const effectColor = section.getByLabel("Effects stroke color", { exact: true });
+    await effectColor.click();
+    await effectColor.fill("#0000ff");
+    const art = page.locator(`.canvas-art-object[data-object-id="${await shape.getAttribute("data-object-id")}"] .canvas-vector-shape`);
+    await editBar.getByRole("button", { name: "Undo", exact: true }).click();
+    await expect(effectColor).toHaveValue("#17352c");
+    await editBar.getByRole("button", { name: "Redo", exact: true }).click();
+    await expect(effectColor).toHaveValue("#0000ff");
+
+    await setRange(page, section.locator("#effect-stroke-width"), 5);
+    await editBar.getByRole("button", { name: "Undo", exact: true }).click();
+    await expect(section.locator("#effect-stroke-width")).toHaveValue("2");
+    await editBar.getByRole("button", { name: "Redo", exact: true }).click();
+    await expect(section.locator("#effect-stroke-width")).toHaveValue("5");
+
+    await setRange(page, section.locator("#effect-stroke-opacity"), 65);
+    await editBar.getByRole("button", { name: "Undo", exact: true }).click();
+    await expect(section.locator("#effect-stroke-opacity")).toHaveValue("100");
+    await editBar.getByRole("button", { name: "Redo", exact: true }).click();
+    await expect(section.locator("#effect-stroke-opacity")).toHaveValue("65");
+    await expect(art.locator('rect[stroke="#ff0000"]')).toHaveCount(1);
+    await expect(art.locator('rect[stroke="#0000ff"]')).toHaveCount(1);
+
+    const savePromise = page.waitForEvent("download");
+    await editBar.locator('button[title="Save project file"]').click();
+    const saveDownload = await savePromise;
+    const qpmPath = testInfo.outputPath("effects-persistence.qpm");
+    await saveDownload.saveAs(qpmPath);
+    const savedFile = JSON.parse(await fs.readFile(qpmPath, "utf8"));
+    const project = savedFile.format === "qadri-poster-maker-project" ? savedFile.project : savedFile;
+    const savedObjectId = await shape.getAttribute("data-object-id");
+    const savedObject = project.objects.find((item) => item.id === savedObjectId);
+    expect(savedObject).toMatchObject({
+      strokeEnabled: true,
+      strokeColor: "#ff0000",
+      strokeWidth: 3,
+      effectStrokeEnabled: true,
+      effectStrokeColor: "#0000ff",
+      effectStrokeWidth: 5,
+      effectStrokeOpacity: 65,
+    });
+    await fs.copyFile(qpmPath, "test-evidence/effects-phase-4c/effects-persistence.qpm");
+
+    await page.locator('input[type="file"][accept=".qpm,.json,application/json"]').setInputFiles(qpmPath);
+    const openedControl = page.locator(`.canvas-control-object[data-object-id="${savedObject.id}"]`);
+    await expect(openedControl).toBeVisible();
+    await openedControl.click();
+    section = await shapeSettings(page);
+    await expect(section.getByLabel("Stroke enabled", { exact: true })).toBeChecked();
+    await expect(section.getByLabel("Effects stroke enabled", { exact: true })).toBeChecked();
+    await expect(section.getByLabel("Effects stroke color", { exact: true })).toHaveValue("#0000ff");
+    await expect(section.locator("#effect-stroke-width")).toHaveValue("5");
+    await expect(section.locator("#effect-stroke-opacity")).toHaveValue("65");
+
+    await page.keyboard.press("Control+c");
+    await page.keyboard.press("Control+v");
+    const shapes = page.locator(".canvas-art-object[data-object-id]");
+    await expect(shapes).toHaveCount(2);
+    await expect(shapes.last().locator(".canvas-vector-shape rect")).toHaveCount(2);
+    await expect(shapes.last().locator('.canvas-vector-shape rect[stroke="#ff0000"]')).toHaveCount(1);
+    await expect(shapes.last().locator('.canvas-vector-shape rect[stroke="#0000ff"]')).toHaveCount(1);
+
+    section = await shapeSettings(page);
+    await section.getByRole("button", { name: "Duplicate", exact: true }).click();
+    await expect(shapes).toHaveCount(3);
+    await expect(shapes.last().locator(".canvas-vector-shape rect")).toHaveCount(2);
+    await page.screenshot({ path: "test-evidence/effects-phase-4c/qpm-copy-duplicate.png" });
+  });
+});
+
+async function getComputedStyleValue(locator, property) {
+  return locator.evaluate((element, cssProperty) => getComputedStyle(element).getPropertyValue(cssProperty), property);
+}

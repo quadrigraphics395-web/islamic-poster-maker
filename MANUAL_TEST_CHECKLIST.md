@@ -599,3 +599,142 @@ Automated coverage is marked per scenario. Anything marked Manual still requires
 - Page Setup: the dialog has tighter desktop spacing, an icon in its heading and icon-accented size/orientation/unit/resolution labels; existing presets, units, custom dimensions, orientation, color mode, and Apply/Close behavior remain. Its mobile layout keeps labels and form controls without the new desktop icons.
 - Automated checks: `tests/browser/ui-refinement.spec.js` covers the desktop Docker's open controls and opacity/rotation updates, page-add position and per-page artwork persistence, icon-only command labels/tooltips, and Page Setup fields. `tests/browser/color-palette-5x6.spec.js` was adjusted to use the Page Setup icon button and to expect compact 30 px command icons while retaining 19 px toolbox buttons.
 - Manual verification still required: review Docker scroll density for image, text, shape, and multi-selection cases; verify page strip usability with many pages; hover and keyboard-focus each toolbar icon; use Page Setup on desktop and narrow devices; and check a phone/tablet layout for regressions.
+
+## Snapping and Alignment Shortcuts (2026-12-14)
+
+### Toolbar location and controls
+- Location: main command toolbar, immediately after Save As and before Undo. Group label "Snap settings" with five toggle buttons (Snap to Guidelines, Snap to Objects, Snap to Page, Snap to Grid, Snap Off) followed by a "Snap" distance select (6px / 10px / 14px / 20px, default 10px).
+- Defaults: Guidelines, Objects, Page and Grid on; Snap Off off; radius 10px. Mode and radius choices persist in `localStorage` key `qpm-snap-settings` across reloads. Snap to Grid uses the existing project grid setting (`snapGridEnabled`, 2% grid) as its source of truth.
+- Snap Off temporarily suspends every mode without forgetting individual preferences: mode buttons show a suspended (dimmed) style while Snap Off is active, and turning Snap Off back off restores the remembered modes. The radius select is disabled while Snap Off is active.
+
+### Snapping behavior
+- Priority when several targets are equally near: guideline > object > page > grid. Axes snap independently, so different axes can snap to different modes in one drag.
+- While drawing a rectangle/ellipse/polygon, the start point, the pointer point (edges/corners) and the shape center can snap. Starting a draw inside a guideline's hit area with a shape tool now starts the draw (and snaps the start edge) instead of dragging the guideline; with the Select tool, guideline dragging/selection is unchanged.
+- While moving objects, the dragged object's corners, edge midpoints and center snap to other objects' points (the moving objects themselves are excluded, so there is no self-snap). Grid rounding during move drags is suppressed while Snap Off is active. Group-edit moves do not snap.
+- Corner resize of a shape uses the same snap candidates (pointer and shape center). Rotation snapping is not implemented. Freehand/Pen/Bézier points and text placement do not snap.
+- A colored indicator (diamond marker + line) and a label pill ("Snap to Guideline" / "Snap to Object" / "Snap to Page" / "Snap to Grid") appear while snapped and disappear when the pointer leaves the snap radius or the gesture ends. The radius is in screen pixels, so it stays constant on screen at any zoom level.
+
+### Alignment shortcuts and reference object
+- Requires at least two selected objects. Keys (canvas focus only, never while typing in a text field): `L` left edges, `R` right edges, `C` vertical centers, `E` horizontal centers, `T` top edges, `B` bottom edges.
+- The last individually selected object is the reference and does not move; every other selected object aligns to it. Marquee selection order follows object order; Layers-panel order follows panel order.
+- Each alignment is a single undo/redo step and preserves the full multi-selection after undo (history now records the selection belonging to the pre-move snapshot, fixing a stale selection-snapshot collision that previously dropped multi-selections on undo after alignment).
+- `T` with fewer than two objects selected keeps its existing behavior (activates the Text tool). Single-object `C/E/L/R/B` presses do not move the object.
+- `P` centers the selection on the page: a single object is centered on the page; multiple objects move together so their combined bounding box is centered. When no object is selected but a guideline is selected, `P` keeps its previous behavior of centering that guideline on the page.
+
+### Automated and browser verified (desktop Edge, 2026-12-14)
+- Unit: `npm run test:snapping` — 13 passed, 0 failed (`src/utils/snapping.test.js`).
+- Browser: `tests/browser/snapping-alignment.spec.js` — 16 passed (toolbar defaults, Snap Off preference memory, radius persistence, guideline/page/grid/object snapping while drawing, indicator show/hide, zoomed guideline snapping, combined-axis snapping, move snapping with no self-snap, `L/C/E/R/T/B` alignment against the reference with undo/redo, single-object no-op keys, `P` single/multi/guideline behavior, typing safety in the text editor).
+- Regressions: `powerclip.spec.js` 16 passed; `phase6-text-rulers-guidelines.spec.js` desktop tests passed (including guideline drag, undo/redo and QPM persistence); `copy-paste-regression.spec.js`, `corel-toolbar-marquee.spec.js`, `image-persistence-phasec.spec.js`, `multipage-color-families.spec.js`, `qpm-export-verification.spec.js` and `ui-refinement.spec.js` — 24 passed combined; `editor.spec.js` 10 passed, 1 mobile skipped, 1 pre-existing failure at line 76 (text-edit undo via Edit menu restores the session-original text instead of the previous fill; reproduced on the pre-snapping tree during deployment verification and the snapping diff does not touch text-edit session code — classified as pre-existing test/app fragility, not a snapping regression).
+- Note: the phase6 test's "Add a page" command-bar locator was stale since before snapping (the button moved to the page tabs strip, `title="Add Page"`, in an earlier UI commit); the locator was updated to the visible page-tab button without changing assertions, after which the test passes.
+- `npm run build` exit 0 (only the existing >500 kB chunk warning); `npm run lint` exit 0 (pre-existing warnings only); `git diff --check` exit 0.
+
+### Not tested / limitations
+- Rotation snapping, freehand/pen/bezier point snapping, text-placement snapping, and group-edit move snapping are not implemented.
+- Snap behavior on touch devices and the mobile-emulated project were not exercised for this feature (desktop Edge only); toolbar buttons remain usable via touch as standard buttons.
+- Manual verification still recommended: hover each Snap toolbar icon for tooltips, drag near guidelines at several zoom levels, align three or more objects (including rotated objects and groups), and confirm `P`/`T` behavior with a selected guideline and with text editing active. No commit, push, or deploy was performed for this work.
+# Bitmap tracing
+
+- [ ] Select an image and open Trace Bitmap from the Image Docker and context menu.
+- [ ] Check Outline and Centerline methods, presets, and live preview updates.
+- [ ] Remove edge-connected background while preserving an enclosed counter.
+- [ ] Reduce/merge colors; remove and recolor an individual region.
+- [ ] Apply with Keep Original both enabled and disabled; verify native paths and group behavior.
+- [ ] Undo/redo the trace; save and reopen QPM; export SVG/PDF and raster output.
+- [ ] Try a large image and confirm progress, cancellation, and bounded processing.
+- [ ] Trace a JPEG and an SVG; verify SVG is rasterized locally before tracing.
+- [ ] Check sampled white/near-white and black backgrounds, plus transparent PNG input.
+- [ ] Change a trace setting and verify the old result clears, the new preview appears, and Apply enables only for valid paths.
+- [ ] Check Before/After at both slider endpoints, zoom/pan, worker error messages, and cancellation.
+
+## Remaining Image Tracing Tasks — Completion Notes (2026-12-15)
+
+### Task 1: Editor Undo regression (editor.spec.js:76)
+- Root cause found: pre-existing, not caused by tracing or snapping changes. The Docker font `<select>` (`#font-family`) is changed in tests via Playwright `selectOption`, which does not move focus, so the text textarea never blurs and the text-edit undo session (one history entry per continuous session, ended on blur) never segments between fills — all fills collapse into one entry, so a single Undo returns the session-original placeholder text. With a real mouse click, focus moves to the select, the textarea blurs, and sessions segment correctly. This was exposed durably when the UI-refinement commit made Docker sections open by default, removing the incidental summary clicks that used to move focus.
+- Resolution: test-only — explicit `editor.evaluate(el => el.blur())` after each font selection in `editor.spec.js` to model leaving the field, exactly as a real click does. Assertions unchanged; app code untouched. Test passes on desktop. (Side observation, left unchanged as out of scope: the Docker font select has no `onFocus={saveHistory}` unlike the toolbar font select, so Docker font changes alone are not independently undoable.)
+
+### Task 2: Mobile Add Page tap + mobile tracing dialog
+- Root cause: on ≤600px the editor menu bar is `position: fixed; bottom: 0` (58px + safe-area), while `.editor-workspace-footer` (page tabs + used colors) sits in normal flow at the viewport bottom underneath it, so the Add Page tab's center was hit-tested to the menu bar's "Object" summary.
+- Fix (mobile-only CSS, no desktop change, no redesign): `.editor-workspace-footer { margin-bottom: calc(58px + env(safe-area-inset-bottom)); }` inside the existing `@media (max-width: 600px)` block in `src/App.css`. Verified by elementFromPoint hit-test and a real tap adding a page; covered by new test "mobile Add Page tab is tappable above the fixed bottom menu bar" in `multipage-color-families.spec.js` (mobile project only).
+- Related pre-existing mobile overflow found while verifying: `.canvas-view-controls` content is wider than the mobile stage and overflowed off the left edge (left ≈ −127px). Minimal correction in the same ≤600px block: `flex-wrap: wrap; max-width: 100%; justify-content: flex-end`. The existing Codex mobile layout test in `bitmap-tracing.spec.js` now passes fully.
+- Mobile tracing dialog verified: new mobile-project test opens the Trace dialog (image properties already show the Trace button on mobile), confirms the dialog fits the 390px viewport, Method control and "Preview ready" appear, Apply enables, and Cancel closes it.
+- Still failing on the mobile project (pre-existing, proven by swapping in the pre-change `App.css` from backup and reproducing identically — not caused by tracing, snapping, or these mobile fixes): 8 editor tests blocked by the mobile Docker tab rail being overlapped by stage elements (`.canvas-caption` / `.canvas-view-controls` intercept tab clicks), and 3 phase6 mobile tests (touch text-tool editor focus, vertical ruler tick rendering, touch guideline placement). These need a broader mobile layout pass (docker rail vs stage stacking/placement) and were intentionally not redesigned here.
+
+### Task 3/4: Final verification results (2026-12-15)
+- Unit: `node --test src/utils/bitmapTrace.test.js` 7/7; `npm run test:snapping` 13/13; `npm run test:background` 6/6.
+- Desktop browser batch (bitmap-tracing, powerclip, snapping-alignment, phase6, multipage, color-palette-5x6, ui-refinement, editor, copy-paste, corel-toolbar-marquee, image-persistence, qpm-export): 90 tests — 85 passed, 5 skipped (mobile-only tests), 0 failed after reruns. Two duration-limited tests (`qpm-export-verification` blend reopen; snapping move test) exceeded the 30s default test timeout under parallel load at different points each run and passed on isolated rerun; their per-test timeouts were raised (120s/90s) with assertions unchanged.
+- Mobile browser: bitmap-tracing mobile tests 2 passed / 7 skipped; multipage mobile Add Page test passed; editor+phase6 mobile-project failures listed above are pre-existing (see Task 2).
+- `npm run build` exit 0 (existing chunk-size warning only); `npm run lint` exit 0 (pre-existing warnings only); `git diff --check` exit 0.
+- No commit, push, or deploy performed. Codex's completed tracing work (dialog, worker, presets, PowerClip, snapping) was preserved; changes in this session were limited to `src/App.css` (mobile-only rules), test files (`editor.spec.js`, `multipage-color-families.spec.js`, `bitmap-tracing.spec.js`, `qpm-export-verification.spec.js`, `snapping-alignment.spec.js`), and this checklist. Pre-session timestamped backup: `.backups/remaining-trace-tasks-20261215-124722`.
+
+## Vector Editability, Sliders, and Typography Refinement (2026-12-15)
+
+### Task 1: Traced output is now fully palette-editable
+- Root cause: traced regions were already native `shape/custom` path objects inside a group, and `applyPaletteColor` already recursed into groups — but the palette's `canApply` gate only inspected top-level selected objects (`shape`/`text`). A trace group is type `group`, so every swatch and the custom-color input were `disabled` whenever a trace group (or any group) was selected, making colors appear unchangeable. The same gate also failed for children selected in group-edit mode (`selectedObjects` is top-level only).
+- Fix (`src/App.jsx`): palette applicability now resolves the selection at any depth (`paletteApplicableObject` recurses into group descendants, `paletteResolvedSelection` also matches nested child ids from group-edit), and the displayed current color/no-paint state derives from the first applicable descendant. Both the palette and the shade flyout use the shared `paletteCanApply`.
+- Verified end-to-end (new test "outline traced paths are native editable vectors recolorable via the palette"): group fill recolor to Yellow, undo/redo, right-click outline recolor to Blue, individual child recolor inside group-edit (only that child changes), ungroup + single-child recolor to Green, QPM save/reopen preserving native paths and colors, selected-vector SVG export containing `<path>` with the recolored fill and no `<image>`, and deleting one component leaving the rest intact. Centerline test verifies open paths keep `fill="none"`, outline-target palette recolor works on the group, and stroke width remains editable in the context toolbar. A no-keep-original test verifies vectors stay editable with no bitmap present. The original bitmap (when kept) is inserted beneath the group and no longer blocks selection/editing.
+- Related pre-existing palette bug fixed along the way: the compact palette inside the Vector menu was crushed by `flex: 1; min-height: 0` inside the scrolling menu panel, overlapping the vector tool row so the Outline/Fill toggle was unclickable (hit-test proved the Multi-select button covered it). `.qadri-color-palette.is-compact` now sets `flex: none`.
+- PDF note: unchanged — PDF still uses the existing rasterized export pipeline; traced paths are vector in the editor, QPM, and SVG export ("Export selected vector as editable SVG").
+
+### Task 2: Slim global sliders
+- Centralized in `src/App.css` right after `body`: all `input[type="range"]` now use `appearance: none` with a 4px rounded track (`#d7e0d7`), a 14px thumb (theme green `#2e7d5b` with white border/shadow, darker on hover/active, grab/grabbing cursors), Firefox `::-moz-range-*` equivalents, visible focus ring, and disabled opacity. The input box stays 22px tall (28px in text sections) so the interaction target remains easy to grab; only the visual track/thumb are slim. The Trace dialog keeps its gold accent via `--range-fill: #a6813e` override. Verified by screenshot pixel scan (exactly 4 track rows; thumb fill run within the 14px thumb) plus slider value/ preview-regeneration checks in the trace dialog test.
+
+### Task 3: Slightly smaller editor typography
+- Controlled, editor-scoped changes only (no global px rewrite): `.editor-page` now sets `font-size: 13px`, which cascades to all `font: inherit` controls that previously rendered at the browser-default 16px (command/context toolbars, many panel inputs and buttons), while explicit sizes are untouched. A few oversized explicit headings were reduced slightly: properties panel h2 17→15px, Docker panel header h2 14→13px, Page Setup dialog h2 20/18/17→17/16/15px, stage heading h1 18→16px (wide layouts), top-menu summary label span 15→13px, Trace dialog title 20→17px. Hierarchy is preserved (headings remain larger than labels). Canvas artwork text uses object font sizes and is unaffected; Arabic/Urdu rendering, the compact 19px palette swatches, and button/menu fit were verified (new typography test in `ui-refinement.spec.js`: editor base 13px, panel heading reduced, swatches still 19px, menu summary labels not clipped). Mobile layout was not redesigned (base size applies there too but all mobile tests still pass).
+
+### Verification (2026-12-15)
+- Unit: bitmapTrace + colorPalette 10/10, snapping 13/13, backgroundRemoval 6/6.
+- Desktop browser: bitmap-tracing (11 passed incl. 4 new editability/slider tests, 2 mobile skipped), color-palette-5x6 and ui-refinement (incl. new typography test) passed; regression batch powerclip/snapping/phase6/multipage/editor/copy-paste/marquee/image-persistence/qpm-export: 67 passed, 3 skipped, 0 failed.
+- Mobile browser: bitmap-tracing mobile tests 2 passed; multipage mobile Add Page test passed.
+- `npm run build` exit 0 (existing chunk warning); `npm run lint` exit 0 (existing warnings); `git diff --check` exit 0.
+- Backup before edits: `.backups/vector-edit-sliders-type-20261215-142514`. No commit, push, or deploy performed.
+
+## CorelDRAW-Style Editing Upgrade (2026-12-15)
+
+### Implemented and tested
+- **Ctrl+Q Convert to Curves** (also in text/shape right-click menus): shapes already converted via `convertPrimitiveToCurves`; text now converts by rendering the exact shaped text (browser shaping, so Urdu Nastaliq/Arabic joining is preserved) at high resolution and tracing its glyph silhouettes into native editable custom-vector paths with the existing potrace tracer. Fill color, opacity, rotation, flip, and pivot are preserved; text stroke is baked into the silhouette; gradient/image text fills collapse to the base fill color (documented limitation below). Undo/redo cover the conversion.
+- **Shape Tool node editing**: double-clicking anywhere on a custom/curves outline with the Shape/Node tool inserts a node at that exact point using De Casteljau subdivision (`insertNodeAtT` in `src/utils/vectorGeometry.js`, unit-tested for exact curve preservation). Existing node move/delete/handle editing, smooth/symmetrical/cusp types, and the Add Node button remain.
+- **Ctrl+K Break Apart** (also in menus): dispatch order keeps existing behaviors (live Contour → Contour break, live Blend → Blend break, compound vector → vector break). Text: first press separates lines into independent text objects at their original positions; second press on a single Latin line separates grapheme characters into independent text objects; for Arabic/Urdu (RTL) lines the second press converts to curves and breaks into connected glyph components so shaping is never broken into isolated letterforms.
+- **Context menus** (right-click, selection-preserving): right-clicking an already-selected object keeps multi-selection; clicking an unselected object selects it first; menu is clamped to the viewport and closes on outside click/Escape. Items by type: text (Edit Text, Convert to Curves, Break Apart, Copy/Cut/Duplicate/Delete/Lock), shape (Convert to Curves for primitives, Break Apart for compounds, common ops), image (PowerClip Inside, Edit/Remove PowerClip, Trace, common ops), group (Ungroup, common ops), multi-selection (Group, 6 Align ops, Copy/Cut/Duplicate/Delete/Paste when clipboard ready/Lock). Paste appears only when the clipboard holds objects.
+- **Clipboard shortcuts**: Ctrl+C/X/V existed; added Ctrl+D Duplicate (plain; Shift+Ctrl+D still toggles the Docker) and plain Ctrl+U Ungroup (Ctrl+Shift+G also ungroups, Ctrl+G groups). Right-click menu actions use the same underlying functions. Paste keeps the existing copy-paste behavior (same position, new ids, PowerClip remapping).
+- **Cursor-anchored zoom**: wheel zoom now tracks zoom in a ref updated synchronously per event (`applyCanvasZoom`), so rapid consecutive wheel events no longer compute anchors from a stale zoom; pinch already used a ref. Measured rapid-burst drift ≈2px at ~3.7× zoom in the automated test (browser wheel-coordinate quantization), versus tens of pixels of accumulated error from the stale-closure behavior.
+- **Performance**: CDP profile during a 20-object drag showed ~87% of time in React dev-mode JSX creation (full monolith re-render per pointer move) under the Vite dev server; the same drag measures ~145 fps against the production build. Targeted fixes: pointer-move handling for drags/node edits is rAF-coalesced (latest point wins, flushed on pointer-up), and the project snapshot JSON is now computed in a debounced effect instead of during every render/move. No rendering quality was reduced and no timeouts were increased.
+
+### Known limitations
+- Text-to-curves outlines are traced from the browser-rendered glyphs (shaping/ligatures preserved exactly as displayed), not extracted from raw font outlines; very small text or heavy text effects (shadow/glow/inner shadow) are not baked into the curves (shadow/glow dropped).
+- Text inside groups: Convert/Break Apart ask to ungroup first (positions are canvas-space).
+- Break Apart character level for RTL produces glyph-component vectors (letters + separate dot components may be separate objects), matching Corel's curves-break behavior rather than editable text characters.
+- Dev-server drag fps remains limited by full-tree re-renders in development mode; production build drags at display rate.
+
+### Verification (2026-12-15)
+- Unit: vectorGeometry 34/34 (incl. 3 new subdivision/nearest-point tests), textBreakApart 5/5 (new), snapping 13/13, bitmapTrace+colorPalette+objectGeometry passed, backgroundRemoval passed.
+- New browser suite `tests/browser/corel-editing.spec.js`: 11/11 passed (Ctrl+Q Latin + Urdu, rectangle dblclick insert + node drag, Ctrl+K lines→chars, Ctrl+K Urdu glyph vectors, text/shape menus, multi-select group/ungroup menu, image menu, clipboard shortcuts, zoom anchor drift ≈2.1px, drag responsiveness).
+- Regressions: contour/blend/vector-tools/zoom-ruler/snapping/phase6 batch 72 passed + 2 skipped; powerclip/multipage/editor/copy-paste/marquee/image-persistence/qpm-export batch 48 passed + 2 skipped; bitmap-tracing/color-palette/ui-refinement 23 passed + 2 skipped; mobile bitmap-tracing+multipage 3 passed + 14 skipped (desktop-only tests).
+- `npm run build` exit 0; `npm run lint` exit 0 (existing warnings); `git diff --check` exit 0.
+- Backup before edits: `.backups/corel-upgrade-20261215-190309`. No commit, push, or deploy performed.
+# Editor refinement follow-up (2026-12-15)
+
+## Zoom and cursor anchoring
+- [ ] Wheel zoom in/out at the page center, near each page edge, and over an object.
+- [ ] Repeat rapid bursts and alternating wheel directions; verify the same document point remains under the pointer through the animation.
+- [ ] Measure anchor drift in the desktop browser; current regression check reports about 2 px per axis (target under 1 px is not yet met).
+- [ ] Pan after zoom, then zoom again; verify workspace guidelines remain aligned.
+
+## Pasteboard snapping and guidelines
+- [ ] Place vertical and horizontal guides on the pasteboard, including left, right, above, and below the page.
+- [ ] Verify horizontal guides span the visible workspace width and vertical guides span its height.
+- [ ] With Snap to Guidelines enabled, hover within tolerance before mouse-down and verify the highlight and marker appear.
+- [ ] Draw a rectangle, ellipse, and polygon from a pasteboard guide; verify each starts at the previewed document coordinate.
+- [ ] Repeat at low and high zoom and after panning; check line sharpness and snap alignment.
+- [ ] Open Snap options, independently toggle each mode, click outside to close, and verify settings persist.
+- [ ] Verify only one permanent Snap toolbar control and one Import/Export pair are visible.
+
+## Import and conversion limitations
+- [ ] Import SVG, PNG, JPG, and JPEG, including multiple files; verify existing artwork remains and each import can be undone.
+- [ ] Select EPS and verify the explicit unsupported-format message (EPS conversion is not enabled pending Ghostscript license decision).
+- [ ] Convert long Nastaliq, Arabic, diacritic-heavy, multiline, and mixed-script text; compare before/after pixels at close zoom.
+
+## Resume verification — zoom/ruler + SVG (2026-12-15, KiloCode)
+- Passed: zoom-ruler-regression 8/8 (25/100/400/800/1200/1500/2000% rulers + 2000% cap). Single settled wheel drift ~0.15–0.20px; rapid burst drift x=7.8px at 2000% cap (sub-fitted-pixel), y=0.13px.
+- Passed: new svg-import-export.spec.js 2/2 — representative SVG import (fills/dims/position), group vector export, valid XML re-import; EPS explicitly unsupported with clear message, nothing imported.
+- Passed: snapping-alignment + phase6 guidelines 20 passed, 1 skipped. Unit: vector/svgImport/textbreak/snapping exit 0. Build exit 0; git diff --check exit 0 (checklist EOF has no extra blank line — verified by byte inspection, no change made).
+- Fix this session: Export selected vector as editable SVG now works for imported-SVG groups (button + grouped export); backup .backups/svg-export-fix-20261215-224727. No commit/push/deploy.
