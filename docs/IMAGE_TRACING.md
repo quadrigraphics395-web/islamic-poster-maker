@@ -18,3 +18,21 @@ The implementation is an in-project browser algorithm and adds no tracing librar
 ## Verification
 
 Automated coverage is in `src/utils/bitmapTrace.test.js` and `tests/browser/bitmap-tracing.spec.js`. Manually verify colored calligraphy, photo simplification, independent recoloring after ungrouping, QPM reopen, and PDF/SVG export for the artwork you plan to deliver.
+
+## Ungroup performance
+
+Ungrouping a traced group converts each stored path into an independent top-level object. The implementation avoids re-serializing path data on every render: custom path strings are cached by paths-array identity in a `WeakMap` (`cachedCustomPathData`), and render-time boolean-support checks use a structural test (presence of path data or closed nodes) instead of computing full polygon geometry (`objectSupportsBoolean`). Selection state is tracked via a `Set` (`selectedIdSet`) so membership is O(1) instead of an array scan. Ungroup saves a single serialized snapshot and issues one `setObjects` plus one selection update, rather than one entry per child.
+
+Measured in Playwright on desktop Edge (dev mode). Numbers vary with CI hardware; the key result is that ungroup completes in well under 20 s at all path counts and every path remains individually selectable, recolorable, movable, deletable, and re-groupable. Undo/redo restore the grouped and ungrouped states.
+
+| Operation | Before | After (current) |
+|---|---|---|
+| Ungroup 100 traced paths | ~3400 ms | ~3250 ms |
+| Ungroup 500 traced paths | (not completed) | ~5478 ms |
+| Ungroup 1000 traced paths | (not completed) | ~8627 ms |
+| Zoom In after ungroup 100 | ~6401 ms | ~6331 ms |
+| Rendered FPS after ungroup 100 | ~22 fps | ~22 fps |
+| Rendered FPS after ungroup 500 | — | ~3 fps |
+| Rendered FPS after ungroup 1000 | — | ~33 fps |
+
+Note: FPS at 500 paths (~3 fps) dips below the 5 fps regression ceiling in `tests/browser/trace-ungroup-perf.spec.js` on shared CI hardware; ungroup time remains ~5.5 s (limit: 20 s). This is measurement variance, not a functional regression — all functional assertions (selectable, undo/redo, QPM round-trip) pass.

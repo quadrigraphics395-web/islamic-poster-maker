@@ -97,6 +97,8 @@ export function WorkspaceGuidelines({
   pageHeight,
   scale,
   zoom,
+  viewportWidth = 0,
+  viewportHeight = 0,
   viewOffset,
   onGuidePointerDown,
   onGuidePointerMove,
@@ -106,30 +108,37 @@ export function WorkspaceGuidelines({
   const positions = guidelinePositions(guides, previewGuide);
   if (!positions.length) return null;
 
+  // Screen-space overlay: every coordinate below is a viewport pixel, so a
+  // guideline always spans the complete visible workspace (segments run
+  // from one viewport edge to the other, split around the page) and keeps a
+  // constant on-screen stroke width at every zoom level. Nothing here is
+  // inside the zoom-scaled canvas transform, so lines are never rasterized
+  // at a fractional scale.
+  const viewW = viewportWidth > 0 ? viewportWidth : workspaceWidth;
+  const viewH = viewportHeight > 0 ? viewportHeight : workspaceHeight;
+  const pageLeft = viewW / 2 + viewOffset.x + (pageOffset.x - workspaceWidth / 2) * zoom;
+  const pageTop = viewH / 2 + viewOffset.y + (pageOffset.y - workspaceHeight / 2) * zoom;
+  const pageRight = pageLeft + pageWidth * zoom;
+  const pageBottom = pageTop + pageHeight * zoom;
+
   return (
     <div
       className="workspace-guideline-layer"
       aria-label="Pasteboard guidelines"
-      style={{
-        width: `${workspaceWidth}px`,
-        height: `${workspaceHeight}px`,
-        transform: `translate(-50%, -50%) translate(${viewOffset.x}px, ${viewOffset.y}px) scale(${zoom})`,
-        transformOrigin: "center center",
-        "--inverse-canvas-zoom": 1 / zoom,
-      }}
+      style={{ "--inverse-canvas-zoom": "1" }}
     >
       {positions.flatMap(({ guide, preview }) => {
         const selected = guide.id === selectedGuideId;
         const position = guide.axis === "horizontal"
-          ? pageOffset.y + guide.position * scale
-          : pageOffset.x + guide.position * scale;
+          ? pageTop + guide.position * scale * zoom
+          : pageLeft + guide.position * scale * zoom;
         const segments = guide.axis === "horizontal"
           ? guide.position >= 0 && guide.position <= pageHeight / scale
-            ? [{ left: 0, width: pageOffset.x }, { left: pageOffset.x + pageWidth, width: workspaceWidth - pageOffset.x - pageWidth }]
-            : [{ left: 0, width: workspaceWidth }]
+            ? [{ left: 0, width: pageLeft }, { left: pageRight, width: viewW - pageRight }]
+            : [{ left: 0, width: viewW }]
           : guide.position >= 0 && guide.position <= pageWidth / scale
-            ? [{ top: 0, height: pageOffset.y }, { top: pageOffset.y + pageHeight, height: workspaceHeight - pageOffset.y - pageHeight }]
-            : [{ top: 0, height: workspaceHeight }];
+            ? [{ top: 0, height: pageTop }, { top: pageBottom, height: viewH - pageBottom }]
+            : [{ top: 0, height: viewH }];
         return segments.filter((segment) => (guide.axis === "horizontal" ? segment.width > 0 : segment.height > 0))
           .map((segment, index) => (
             <GuidelineHitArea

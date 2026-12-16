@@ -1742,11 +1742,9 @@ footer {
 .workspace-guideline-layer {
   position: absolute;
   z-index: 3;
-  top: 50%;
-  left: 50%;
+  inset: 0;
   overflow: visible;
   pointer-events: none;
-  will-change: transform;
 }
 
 .page-guideline-layer {
@@ -1771,7 +1769,7 @@ footer {
 
 .workspace-guideline-hit-area--horizontal {
   height: 16px;
-  transform: translateY(-50%);
+  transform: translateY(-50%) scaleY(var(--inverse-canvas-zoom, 1));
   transform-origin: center;
 }
 
@@ -1793,7 +1791,7 @@ footer {
   right: 0;
   left: 0;
   height: 1px;
-  transform: translateY(-50%) scaleY(var(--inverse-canvas-zoom, 1));
+  transform: translateY(-50%);
 }
 
 .workspace-guideline-hit-area--vertical .workspace-guideline-line {
@@ -2971,6 +2969,77 @@ footer {
 
 .vector-node {
   fill: #176b4d;
+}
+
+.image-node {
+  position: absolute;
+  z-index: 7;
+  width: 14px;
+  height: 14px;
+  margin-left: -7px;
+  margin-top: -7px;
+  border: 2px solid #176b4d;
+  border-radius: 50%;
+  background: #ffffff;
+  cursor: move;
+  touch-action: none;
+  pointer-events: all;
+  box-shadow: 0 0 0 2px rgba(23, 107, 77, 0.35);
+}
+.image-node--active {
+  border-color: #c79b46;
+  background: #c79b46;
+  box-shadow: 0 0 0 3px rgba(199, 155, 70, 0.5);
+}
+.image-node-visual {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.image-node--selected {
+  border-color: #c79b46;
+  background: #fff;
+  box-shadow: 0 0 0 3px rgba(199, 155, 70, 0.5);
+}
+
+.image-node--selected.image-node--active {
+  background: #c79b46;
+}
+
+.image-node-boundary {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.image-node-boundary-hit,
+.vector-node-boundary-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  cursor: crosshair;
+}
+
+.vector-node--selected {
+  fill: #c79b46;
+  stroke: #c79b46;
+  stroke-width: 2;
+}
+
+.vector-node-boundary-hit {
+  cursor: crosshair;
+}
+
+.node-marquee {
+  position: absolute;
+  z-index: 9;
+  border: 1px dashed #176b4d;
+  background: rgba(23, 107, 77, 0.1);
+  pointer-events: none;
+  touch-action: none;
 }
 
 .vector-node.is-active,
@@ -5285,6 +5354,7 @@ body {
   .editor-context-toolbar .boolean-operation-button { width: 27px; min-width: 27px; height: 27px; min-height: 27px; }
   .editor-context-toolbar .property-icon-action { width: 27px; min-width: 27px; height: 27px; min-height: 27px; padding: 0; display: grid; place-items: center; }
   .editor-context-toolbar .property-icon-action > .tool-icon { width: 16px; height: 16px; }
+  .editor-context-toolbar .crop-apply-action { min-width: 44px; padding-inline: 8px; height: 21px; border: 1px solid #176b4d; background: #176b4d; color: #fff; border-radius: 4px; font-size: 11px; font-weight: 700; cursor: pointer; margin-left: 6px; }
 
   .document-size-dialog { width: min(600px, calc(100vw - 40px)); padding: 16px; border-radius: 12px; }
   .document-size-header { align-items: center; margin-bottom: 10px; }

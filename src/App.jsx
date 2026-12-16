@@ -47,6 +47,23 @@ import { readProjectRecovery, writeProjectRecovery } from "./utils/projectRecove
 import { restoreProjectFileHandle, storeProjectFileHandle } from "./utils/projectFileHandleStore.js";
 import { advanceLogoClickSequence, adminSessionRemainingMs, publishedGalleryTemplates, readAdminSessionToken, shouldShowSaveAsTemplate } from "./utils/adminExperience.js";
 
+// Serialized path data cached by paths-array identity. Every editing
+// operation that changes nodes creates a new paths array, so a stable
+// reference guarantees the cached string is still correct. This avoids
+// re-serializing every traced region's nodes on each render (zoom, pan,
+// selection changes).
+const customPathDataCache = new WeakMap();
+function cachedCustomPathData(object) {
+  if (object.svgPathData != null) return object.svgPathData;
+  const paths = object.paths ?? [];
+  let data = customPathDataCache.get(paths);
+  if (data === undefined) {
+    data = pathToSvg(paths);
+    customPathDataCache.set(paths, data);
+  }
+  return data;
+}
+
 const canvasSizes = {
   "Instagram Post 1080x1080": { width: 1080, height: 1080 },
   "YouTube Thumbnail 1280x720": { width: 1280, height: 720 },
@@ -648,11 +665,15 @@ function createImageEffectCanvas(source, object, scaleX, scaleY) {
   return { canvas: result, padding: pad };
 }
 
-function drawTextObject(context, object, x, y, scaleX, scaleY, maxWidth, imageFillImage = null) {
+function drawTextObject(context, object, x, y, scaleX, scaleY, maxWidth, imageFillImage = null, clipWidth, clipHeight, groupClipMap, pageOutputWidth, pageOutputHeight) {
   context.save();
   context.translate(x, y);
   context.rotate(((object.rotation ?? 0) * Math.PI) / 180);
   context.scale(object.flipHorizontal ? -1 : 1, object.flipVertical ? -1 : 1);
+  applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
+  if (object.clip && clipWidth && clipHeight) {
+    applyExportClip(context, object, clipWidth, clipHeight);
+  }
   context.globalAlpha = (object.opacity ?? 100) / 100;
   context.font = `${object.italic ? "italic " : ""}${object.fontWeight ?? (object.bold ? 700 : 400)} ${object.fontSize * scaleX}px ${resolveTextFontFamily(object.fontFamily)}`;
   context.textAlign = object.align ?? "center";
@@ -1154,6 +1175,18 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [exportInitialFormat, setExportInitialFormat] = useState("png");
   const [cropImageId, setCropImageId] = useState(null);
+  const [cropTargetId, setCropTargetId] = useState(null);
+  const [clipDraft, setClipDraft] = useState(null);
+  const [imageNodeEditId, setImageNodeEditId] = useState(null);
+  const [imageNodeIndex, setImageNodeIndex] = useState(null);
+  const [imagePolygonDraft, setImagePolygonDraft] = useState(null);
+  const [selectedImageNodeIds, setSelectedImageNodeIds] = useState([]);
+  const [selectedVectorNodeIds, setSelectedVectorNodeIds] = useState([]);
+  const [nodeEditObjectId, setNodeEditObjectId] = useState(null);
+  const [nodeEditPaths, setNodeEditPaths] = useState(null);
+  const [nodeEditIndex, setNodeEditIndex] = useState(null);
+  const [nodeMarquee, setNodeMarquee] = useState(null);
+  const [dragNodeStart, setDragNodeStart] = useState(null);
   const [isTemplateAdmin, setIsTemplateAdmin] = useState(false);
   const [adminLoginOpen, setAdminLoginOpen] = useState(false);
   const [adminEmail, setAdminEmail] = useState("");
@@ -1730,18 +1763,22 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     ? { width: customWidth, height: customHeight }
     : canvasSizes[canvasSize];
   const pageOrientation = dimensions.width === dimensions.height ? "square" : dimensions.width > dimensions.height ? "landscape" : "portrait";
-  const selectedObjects = objects.filter((object) => selectedIds.includes(object.id));
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedObjects = objects.filter((object) => selectedIdSet.has(object.id));
+  const renderableObjects = useMemo(() => flattenGroups(objects), [objects, dimensions.width, dimensions.height]);
   const selectedVectorOperationEnabled = selectedObjects.length >= 2
     && selectedObjects.every((object) => object.type === "shape" && objectSupportsBoolean(object));
   const selectedBooleanOperationEnabled = selectedObjects.length >= 2
     && selectedObjects.every((object) => object.type === "image"
       || (object.type === "shape" && objectSupportsBoolean(object)));
-  const canBreakApartSelectedVector = selectedObjects.length === 1
-    && selectedObjects[0]?.type === "shape"
-    && selectedObjects[0]?.shape === "custom"
-    && objectSupportsBoolean(selectedObjects[0])
-    && Boolean(objectPolygonGeometry(selectedObjects[0])?.length > 1);
-  const canBreakApart = canBreakApartSelectedVector || selectedIds.some((id) => Boolean(findBlendRoot(objects, id)));
+  const breakApartCandidate = selectedObjects.length === 1 ? selectedObjects[0] : null;
+  const breakApartGeometryCount = useMemo(() => {
+    if (!breakApartCandidate || breakApartCandidate.type !== "shape" || breakApartCandidate.shape !== "custom" || !objectSupportsBoolean(breakApartCandidate)) return 0;
+    try { return objectPolygonGeometry(breakApartCandidate)?.length ?? 0; } catch { return 0; }
+  }, [breakApartCandidate, dimensions.width, dimensions.height]);
+  const canBreakApartSelectedVector = breakApartGeometryCount > 1;
+  const blendSourceGroupIds = new Set(objects.filter((object) => object.isBlendSource && object.blendGroupId).map((object) => object.blendGroupId));
+  const canBreakApart = canBreakApartSelectedVector || selectedObjects.some((object) => object.isBlendSource || Boolean(object.blendGroupId && blendSourceGroupIds.has(object.blendGroupId)));
   const presetPhysicalSize = canvasSize === "Custom" ? null : getPresetPhysicalSize(canvasSizes[canvasSize]);
   const physicalSize = presetPhysicalSize ?? { widthIn: dimensions.width / CSS_PIXELS_PER_INCH, heightIn: dimensions.height / CSS_PIXELS_PER_INCH };
   const pageSizeSummary = `${formatUnitValue(physicalSize.widthIn * CSS_PIXELS_PER_INCH, sizeUnit)} × ${formatUnitValue(physicalSize.heightIn * CSS_PIXELS_PER_INCH, sizeUnit)} ${sizeUnit}`;
@@ -1929,10 +1966,10 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
           }
           const guidelineLayer = workspace.querySelector(".workspace-guideline-layer");
           if (guidelineLayer) {
-            guidelineLayer.style.transform = `translate(-50%, -50%) translate(${anchor.offset.x}px, ${anchor.offset.y}px) scale(${next})`;
-            guidelineLayer.style.setProperty("--inverse-canvas-zoom", String(1 / next));
+            guidelineLayer.style.transform = "";
+            guidelineLayer.style.setProperty("--inverse-canvas-zoom", "1");
           }
-          workspace.querySelectorAll("[style*='--inverse-canvas-zoom']").forEach((element) => {
+          workspace.querySelectorAll("[style*='--inverse-canvas-zoom']:not(.workspace-guideline-layer)").forEach((element) => {
             element.style.setProperty("--inverse-canvas-zoom", String(1 / next));
           });
         }
@@ -3108,6 +3145,293 @@ function renderPageTabs(compact = false) {
     setCropImageId(null);
   }
 
+  const DEFAULT_CLIP_RECT = Object.freeze({ x: 0, y: 0, width: 1, height: 1 });
+
+  function beginUniversalCrop(objectId) {
+    const object = findObject(objects, objectId);
+    if (!object) return;
+    const existing = object.clip ?? null;
+    setClipDraft(existing ? { ...normalizeCropRect(existing) } : { ...DEFAULT_CLIP_RECT });
+    setCropTargetId(objectId);
+  }
+
+  function updateClipDraft(updates) {
+    setClipDraft((previous) => previous ? { ...previous, ...updates } : null);
+  }
+
+  function applyUniversalClip() {
+    if (!cropTargetId || !clipDraft) return;
+    saveHistory();
+    const normalized = normalizeCropRect(clipDraft);
+    setObjects((current) => updateObjectById(current, cropTargetId, { clip: normalized }));
+    setCropTargetId(null);
+    setClipDraft(null);
+  }
+
+  function cancelUniversalClip() {
+    setCropTargetId(null);
+    setClipDraft(null);
+  }
+
+  function startCropTool() {
+    if (!selectedObject) return;
+    if (selectedObject.type === "image") { beginImageCrop(); return; }
+    beginUniversalCrop(selectedObject.id);
+  }
+
+  const DEFAULT_IMAGE_POLYGON = Object.freeze([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }]);
+
+  function activateNodeTool() {
+    if (!selectedObject) return;
+    setActiveTool("node");
+    setSelectedNodeIndex(null);
+    setSelectedNodeIndices([]);
+    setImageNodeIndex(null);
+    setSelectedImageNodeIds([]);
+    setSelectedVectorNodeIds([]);
+    setNodeEditObjectId(null);
+    setNodeEditPaths(null);
+    setNodeEditIndex(null);
+    if (selectedObject.type === "image") {
+      const existing = selectedObject.imageClipPolygon ?? null;
+      setImagePolygonDraft(existing ? existing.map((point) => ({ x: point.x, y: point.y })) : [...DEFAULT_IMAGE_POLYGON]);
+      setImageNodeEditId(selectedObject.id);
+    } else if (selectedObject.type === "shape" && selectedObject.shape === "custom" && selectedObject.paths) {
+      setNodeEditObjectId(selectedObject.id);
+      setNodeEditPaths(selectedObject.paths.map(function(p) {
+        return { ...p, nodes: p.nodes.map(function(n) { return { ...n }; }) };
+      }));
+      setImageNodeEditId(null);
+      setImagePolygonDraft(null);
+    } else {
+      setImageNodeEditId(null);
+      setImagePolygonDraft(null);
+      setNodeEditObjectId(null);
+      setNodeEditPaths(null);
+    }
+  }
+
+  function beginImageNodeDrag(event, index) {
+    if (!imageNodeEditId || (imageNodeIndex != null && !selectedImageNodeIds.includes(index))) return;
+    event.preventDefault();
+    event.stopPropagation();
+    saveHistory();
+    const canvas = canvasRef.current;
+    const bounds = canvas?.getBoundingClientRect();
+    const start = bounds ? clientPointToCanvas(event.clientX, event.clientY, bounds, canvasZoom) : null;
+    const nodeSnapshot = {};
+    (selectedImageNodeIds.length ? selectedImageNodeIds : [index]).forEach((i) => {
+      nodeSnapshot[String(i)] = { x: imagePolygonDraft[i].x, y: imagePolygonDraft[i].y };
+    });
+    dragRef.current = {
+      type: "image-node",
+      id: imageNodeEditId,
+      pointerId: event.pointerId,
+      index,
+      startPointerX: start?.x ?? null,
+      startPointerY: start?.y ?? null,
+      startPolygon: imagePolygonDraft ? imagePolygonDraft.map((point) => ({ x: point.x, y: point.y })) : null,
+      nodeSnapshot,
+    };
+    if (!selectedImageNodeIds.includes(index)) {
+      setSelectedImageNodeIds([index]);
+      setImageNodeIndex(index);
+    }
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function applyImageNodeEdit() {
+    if (!imageNodeEditId || !imagePolygonDraft) return;
+    saveHistory();
+    setObjects((current) => updateObjectById(current, imageNodeEditId, { imageClipPolygon: imagePolygonDraft.map((point) => ({ x: point.x, y: point.y })) }));
+    setImageNodeEditId(null);
+    setImageNodeIndex(null);
+    setImagePolygonDraft(null);
+    setSelectedImageNodeIds([]);
+  }
+
+  function cancelImageNodeEdit() {
+    setImageNodeEditId(null);
+    setImageNodeIndex(null);
+    setImagePolygonDraft(null);
+    setSelectedImageNodeIds([]);
+  }
+
+  function toggleImageNodeSelection(index) {
+    if (!imagePolygonDraft) return;
+    setSelectedImageNodeIds((prev) => {
+      const next = prev.includes(index) ? prev.filter((i) => i !== index) : [...prev, index];
+      setImageNodeIndex(prev.includes(index) ? null : index);
+      return next;
+    });
+  }
+
+  function clearImageNodeSelection() {
+    setSelectedImageNodeIds([]);
+    setImageNodeIndex(null);
+  }
+
+  function selectImageNodesInRect(rect) {
+    if (!imagePolygonDraft) return;
+    const selected = [];
+    imagePolygonDraft.forEach((point, index) => {
+      if (point.x >= rect.left && point.x <= rect.right && point.y >= rect.top && point.y <= rect.bottom) {
+        selected.push(index);
+      }
+    });
+    setSelectedImageNodeIds(selected);
+    setImageNodeIndex(selected.length === 1 ? selected[0] : null);
+  }
+
+  function beginNodeMarquee(x, y) {
+    setNodeMarquee({ active: true, startX: x, startY: y, currentX: x, currentY: y });
+    clearImageNodeSelection();
+  }
+
+  function updateNodeMarquee(x, y) {
+    setNodeMarquee((prev) => prev ? { ...prev, currentX: x, currentY: y } : null);
+  }
+
+  function endNodeMarquee() {
+    const marquee = nodeMarquee;
+    setNodeMarquee(null);
+    if (!marquee || !imagePolygonDraft) return;
+    const left = Math.min(marquee.startX, marquee.currentX);
+    const top = Math.min(marquee.startY, marquee.currentY);
+    const right = Math.max(marquee.startX, marquee.currentX);
+    const bottom = Math.max(marquee.startY, marquee.currentY);
+    selectImageNodesInRect({ left, top, right, bottom });
+  }
+
+  function dragSelectedImageNodes(deltaX, deltaY) {
+    if (!imagePolygonDraft || selectedImageNodeIds.length === 0) return;
+    setImagePolygonDraft((prev) => prev.map((point, index) => {
+      if (selectedImageNodeIds.includes(index)) {
+        return { x: point.x + deltaX, y: point.y + deltaY };
+      }
+      return point;
+    }));
+  }
+
+  function addImageNodeAtSegment(segmentIndex, t) {
+    if (!imagePolygonDraft || imagePolygonDraft.length < 2) return;
+    const count = imagePolygonDraft.length;
+    const fromIndex = segmentIndex % count;
+    const toIndex = (fromIndex + 1) % count;
+    const first = imagePolygonDraft[fromIndex];
+    const second = imagePolygonDraft[toIndex];
+    const point = { x: first.x + (second.x - first.x) * t, y: first.y + (second.y - first.y) * t };
+    const next = [...imagePolygonDraft];
+    next.splice(toIndex, 0, point);
+    setImagePolygonDraft(next);
+    setSelectedImageNodeIds([toIndex]);
+    setImageNodeIndex(toIndex);
+  }
+
+  function deleteImageNodeAt(index) {
+    if (!imagePolygonDraft) return;
+    if (imagePolygonDraft.length <= 3) return;
+    const next = imagePolygonDraft.filter((_, i) => i !== index);
+    setImagePolygonDraft(next);
+    setSelectedImageNodeIds(selectedImageNodeIds.filter((i) => i !== index && i < next.length));
+    setImageNodeIndex(selectedImageNodeIds.length > 0 ? selectedImageNodeIds[0] : null);
+  }
+
+  function activateVectorNodeTool(object) {
+    if (!object) return;
+    setActiveTool("node");
+    setNodeEditObjectId(object.id);
+    setNodeEditIndex(null);
+    setSelectedVectorNodeIds([]);
+    if (object.type === "shape" && object.shape === "custom" && object.paths) {
+      setNodeEditPaths(object.paths.map(function(p) {
+        return { ...p, nodes: p.nodes.map(function(n) { return { ...n }; }) };
+      }));
+    } else {
+      setNodeEditPaths(null);
+    }
+  }
+
+  function toggleVectorNodeSelection(pathIndex, nodeIndex) {
+    const id = pathIndex + ":" + nodeIndex;
+    setSelectedVectorNodeIds((prev) => {
+      const next = prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id];
+      setNodeEditIndex(next.length === 1 ? next[0] : null);
+      return next;
+    });
+  }
+
+  function clearVectorNodeSelection() {
+    setSelectedVectorNodeIds([]);
+    setNodeEditIndex(null);
+  }
+
+  function dragSelectedVectorNodes(deltaX, deltaY) {
+    if (!nodeEditPaths || selectedVectorNodeIds.length === 0) return;
+    setNodeEditPaths((prev) => prev.map((path, pIdx) => {
+      const nextNodes = path.nodes.map((node, nIdx) => {
+        const id = pIdx + ":" + nIdx;
+        if (selectedVectorNodeIds.includes(id)) {
+          return { ...node, x: node.x + deltaX, y: node.y + deltaY };
+        }
+        return node;
+      });
+      return { ...path, nodes: nextNodes };
+    }));
+  }
+
+  function addVectorNodeAtSegment(pathIndex, segmentIndex, t) {
+    if (!nodeEditPaths) return;
+    const path = nodeEditPaths[pathIndex];
+    if (!path || !path.nodes || path.nodes.length < 2) return;
+    const count = path.nodes.length;
+    const fromIndex = segmentIndex % count;
+    const toIndex = (fromIndex + 1) % count;
+    const first = path.nodes[fromIndex];
+    const second = path.nodes[toIndex];
+    const point = { x: first.x + (second.x - first.x) * t, y: first.y + (second.y - first.y) * t, type: "corner", in: { x: 0, y: 0 }, out: { x: 0, y: 0 } };
+    const next = [...nodeEditPaths];
+    const nextNodes = [...path.nodes];
+    nextNodes.splice(toIndex, 0, point);
+    next[pathIndex] = { ...path, nodes: nextNodes };
+    setNodeEditPaths(next);
+    const id = pathIndex + ":" + toIndex;
+    setSelectedVectorNodeIds([id]);
+    setNodeEditIndex(id);
+  }
+
+  function deleteVectorNodeAt(pathIndex, nodeIndex) {
+    if (!nodeEditPaths) return;
+    const path = nodeEditPaths[pathIndex];
+    if (!path || path.nodes.length <= 2) return;
+    const next = [...nodeEditPaths];
+    const nextNodes = path.nodes.filter((_, i) => i !== nodeIndex);
+    next[pathIndex] = { ...path, nodes: nextNodes };
+    setNodeEditPaths(next);
+    setSelectedVectorNodeIds(selectedVectorNodeIds.filter((id) => {
+      const parts = id.split(":");
+      return !(Number(parts[0]) === pathIndex && Number(parts[1]) === nodeIndex);
+    }));
+    setNodeEditIndex(null);
+  }
+
+  function applyVectorNodeEdit() {
+    if (!nodeEditObjectId || !nodeEditPaths) return;
+    saveHistory();
+    setObjects((current) => updateObjectById(current, nodeEditObjectId, { paths: nodeEditPaths }));
+    setNodeEditObjectId(null);
+    setNodeEditPaths(null);
+    setSelectedVectorNodeIds([]);
+    setNodeEditIndex(null);
+  }
+
+  function cancelVectorNodeEdit() {
+    setNodeEditObjectId(null);
+    setNodeEditPaths(null);
+    setSelectedVectorNodeIds([]);
+    setNodeEditIndex(null);
+  }
+
   function updateCustomDimension(axis, value) {
     const pixels = toCssPixels(value, sizeUnit);
     if (!pixels || pixels > 50_000) {
@@ -3255,13 +3579,19 @@ function renderPageTabs(compact = false) {
  }
 
   function flipSelected(axis) {
-    if (!selectedObject) return;
+    if (selectedIds.length === 0) return;
     saveHistory();
-    updateSelected({
-      [axis === "horizontal" ? "flipHorizontal" : "flipVertical"]: !selectedObject[
-        axis === "horizontal" ? "flipHorizontal" : "flipVertical"
-      ],
-    });
+    const field = axis === "horizontal" ? "flipHorizontal" : "flipVertical";
+    const toggles = {};
+    for (const id of selectedIds) {
+      const object = findObject(objects, id);
+      if (object) toggles[id] = !Boolean(object[field]);
+    }
+    let next = objects;
+    for (const id of selectedIds) {
+      if (id in toggles) next = updateObjectById(next, id, { [field]: toggles[id] });
+    }
+    setObjects(next);
   }
 
   function applyTextDesign(design) {
@@ -4509,7 +4839,6 @@ function renderPageTabs(compact = false) {
 
   function ungroupSelected() {
     if (selectedObject?.type !== "group") return;
-    saveHistory();
     const ungrouped = selectedObject.children.map((child, childIndex) => {
       const transformed = transformGroupChild(child, selectedObject);
       delete transformed.groupId;
@@ -4517,8 +4846,12 @@ function renderPageTabs(compact = false) {
       return transformed;
     });
     const index = objects.findIndex((object) => object.id === selectedObject.id);
-    setObjects((current) => [...current.slice(0, index), ...ungrouped, ...current.slice(index + 1)]);
-    const ungroupedSelection = resolveSelectableIds(ungrouped.map((object) => object.id));
+    const nextObjects = [...objects.slice(0, index), ...ungrouped, ...objects.slice(index + 1)];
+    const snapshot = serializeObjectSnapshot(objects);
+    historySelectionSnapshotsRef.current.set(snapshot, [selectedObject.id]);
+    saveHistory(snapshot);
+    setObjects(nextObjects);
+    const ungroupedSelection = resolveSelectableIds(ungrouped.map((object) => object.id), nextObjects);
     setSelectedIds(ungroupedSelection);
     setSelectedId(ungroupedSelection[0] ?? null);
     setGroupEditMode(false);
@@ -4857,11 +5190,16 @@ function renderPageTabs(compact = false) {
   }
 
   function objectSupportsBoolean(object) {
-    try {
-      return Boolean(objectPolygonGeometry(object)?.length);
-    } catch {
-      return false;
+    // Cheap structural check used only for render-time enablement. The full
+    // polygon geometry is computed by the boolean/contour operations
+    // themselves when invoked; deriving it here ran curve flattening plus
+    // polygon clipping for every selected object on every render.
+    if (!object || object.type !== "shape") return false;
+    if (object.shape === "custom") {
+      if (object.svgPathData != null) return object.svgPathData.trim().length > 0;
+      return (object.paths ?? []).some((path) => path?.closed && Array.isArray(path.nodes) && path.nodes.length >= 3);
     }
+    return true;
   }
 
   function imageMaskFromGeometry(imageObject, geometry) {
@@ -5528,6 +5866,14 @@ function renderPageTabs(compact = false) {
       setSelectionMarquee({ startX: point.x, startY: point.y, x: point.x, y: point.y, pointerId: event.pointerId, additive: event.shiftKey });
       return;
     }
+    if (activeTool === "node" && !event.target.closest(".canvas-object") && !event.target.closest(".vector-node-overlay") && !event.target.closest(".image-node")) {
+      event.currentTarget.setPointerCapture(event.pointerId);
+      setNodeMarquee({ active: true, startX: point.x, startY: point.y, currentX: point.x, currentY: point.y });
+      clearImageNodeSelection();
+      setSelectedVectorNodeIds([]);
+      setNodeEditIndex(null);
+      return;
+    }
     if (activeTool === "select" && !event.target.closest(".canvas-object")) {
       if (event.pointerType !== "touch") {
         event.currentTarget.setPointerCapture(event.pointerId);
@@ -5674,6 +6020,48 @@ function renderPageTabs(compact = false) {
       setObjects((current) => updateObjectById(current, data.id, { paths: deformVectorPaths(data.sourcePaths, nextEnvelope) }));
       return;
     }
+    if (drag?.type === "image-node" && drag.pointerId === event.pointerId && event.buttons && imagePolygonDraft) {
+      const object = findObject(objects, drag.id);
+      if (!object) return;
+      const canvasBounds = canvasRef.current.getBoundingClientRect();
+      const centerX = canvasBounds.left + (object.x / 100) * canvasBounds.width;
+      const centerY = canvasBounds.top + (object.y / 100) * canvasBounds.height;
+      const dx = event.clientX - centerX;
+      const dy = event.clientY - centerY;
+      const radians = -((object.rotation ?? 0) * Math.PI) / 180;
+      const cos = Math.cos(radians);
+      const sin = Math.sin(radians);
+      const rotatedX = dx * cos - dy * sin;
+      const rotatedY = dx * sin + dy * cos;
+      const width = (object.width ?? 38) / 100 * canvasBounds.width;
+      const height = (object.height ?? 38) / 100 * canvasBounds.height;
+      const currentLocalX = (rotatedX * (object.flipHorizontal ? -1 : 1) / width + 0.5) * 100 - 50;
+      const currentLocalY = (rotatedY * (object.flipVertical ? -1 : 1) / height + 0.5) * 100 - 50;
+      const startSx = drag.startPointerX != null ? drag.startPointerX - centerX : 0;
+      const startSy = drag.startPointerY != null ? drag.startPointerY - centerY : 0;
+      const startRotatedX = startSx * cos - startSy * sin;
+      const startRotatedY = startSx * sin + startSy * cos;
+      const startLocalX = (startRotatedX * (object.flipHorizontal ? -1 : 1) / width + 0.5) * 100 - 50;
+      const startLocalY = (startRotatedY * (object.flipVertical ? -1 : 1) / height + 0.5) * 100 - 50;
+      const startPoint = drag.startPolygon[drag.index];
+      const deltaX = currentLocalX - startLocalX;
+      const deltaY = currentLocalY - startLocalY;
+      if (drag.nodeSnapshot && Object.keys(drag.nodeSnapshot).length > 1) {
+        setImagePolygonDraft((prev) => prev.map((point, i) => {
+          const key = String(i);
+          if (drag.nodeSnapshot && key in drag.nodeSnapshot) {
+            const snap = drag.nodeSnapshot[key];
+            return { x: snap.x + deltaX, y: snap.y + deltaY };
+          }
+          return point;
+        }));
+      } else {
+        setImagePolygonDraft(imagePolygonDraft.map((point, i) => i === drag.index
+          ? { x: startPoint.x + deltaX, y: startPoint.y + deltaY }
+          : point));
+      }
+      return;
+    }
     if (activeTool === "freehand" && pathDraftRef.current && event.buttons) {
       const point = getCanvasPoint(event);
       const last = pathDraftRef.current.at(-1);
@@ -5694,6 +6082,11 @@ function renderPageTabs(compact = false) {
     if (selectionMarquee?.pointerId === event.pointerId) {
       const point = getCanvasPoint(event);
       setSelectionMarquee((current) => ({ ...current, x: point.x, y: point.y }));
+      return;
+    }
+    if (nodeMarquee?.active && nodeMarquee.startX != null) {
+      const point = getCanvasPoint(event);
+      setNodeMarquee((current) => current ? { ...current, currentX: point.x, currentY: point.y } : null);
       return;
     }
     if (drag?.type === "node") {
@@ -5832,6 +6225,61 @@ function renderPageTabs(compact = false) {
       setSelectedId(nextHits.at(-1) ?? null);
       setSelectionMarquee(null);
     }
+    if (nodeMarquee?.active) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const left = Math.min(nodeMarquee.startX, nodeMarquee.currentX);
+      const right = Math.max(nodeMarquee.startX, nodeMarquee.currentX);
+      const top = Math.min(nodeMarquee.startY, nodeMarquee.currentY);
+      const bottom = Math.max(nodeMarquee.startY, nodeMarquee.currentY);
+      if (imageNodeEditId && imagePolygonDraft) {
+        const object = findObject(objects, imageNodeEditId);
+        if (object) {
+          const bounds = canvasRef.current.getBoundingClientRect();
+          const cx = (object.x / 100) * bounds.width;
+          const cy = (object.y / 100) * bounds.height;
+          const cw = ((object.width ?? 38) / 100) * bounds.width;
+          const ch = ((object.height ?? 38) / 100) * bounds.height;
+          const selected = [];
+          imagePolygonDraft.forEach((point, index) => {
+            const nx = cx + (point.x / 100 - 0.5) * cw;
+            const ny = cy + (point.y / 100 - 0.5) * ch;
+            const pctX = nx / rect.width * 100;
+            const pctY = ny / rect.height * 100;
+            if (pctX >= left && pctX <= right && pctY >= top && pctY <= bottom) selected.push(index);
+          });
+          setSelectedImageNodeIds(selected);
+          setImageNodeIndex(selected.length === 1 ? selected[0] : null);
+        }
+      }
+      if (nodeEditObjectId && nodeEditPaths) {
+        const object = findObject(objects, nodeEditObjectId);
+        if (object) {
+          const bounds = canvasRef.current.getBoundingClientRect();
+          const cx = (object.x / 100) * bounds.width;
+          const cy = (object.y / 100) * bounds.height;
+          const cw = ((object.width ?? 38) / 100) * bounds.width;
+          const ch = ((object.height ?? 38) / 100) * bounds.height;
+          const selected = [];
+          nodeEditPaths.forEach((path, pIdx) => {
+            path.nodes.forEach((node, nIdx) => {
+              const nx = cx + (node.x / 100 - 0.5) * cw;
+              const ny = cy + (node.y / 100 - 0.5) * ch;
+              const pctX = nx / rect.width * 100;
+              const pctY = ny / rect.height * 100;
+              if (pctX >= left && pctX <= right && pctY >= top && pctY <= bottom) selected.push(pIdx + ":" + nIdx);
+            });
+          });
+          setSelectedVectorNodeIds(selected);
+          setNodeEditIndex(selected.length === 1 ? selected[0] : null);
+        }
+      }
+      setNodeMarquee(null);
+    }
+    if (dragRef.current?.type === "image-node") {
+      applyImageNodeEdit();
+      dragRef.current = null;
+      return;
+    }
     if (dragRef.current?.type === "pen-handle") dragRef.current = null;
     else dragRef.current = null;
   }
@@ -5918,7 +6366,7 @@ function renderPageTabs(compact = false) {
             return;
           }
         }
-        if (key === "f10" && selectedObject?.shape === "custom" && !selectedObject.svgPathData) { setActiveTool("node"); setSelectedNodeIndex(null); setSelectedNodeIndices([]); return; }
+        if (key === "f10" && selectedObject && (selectedObject.type === "image" || (selectedObject.shape === "custom" && !selectedObject.svgPathData))) { activateNodeTool(); return; }
         if (key === "f5") { setActiveTool("freehand"); changePathDraft(null); return; }
         if (key === "h") { setActiveTool((current) => current === "pan" ? "select" : "pan"); return; }
         if (key === "t") {
@@ -6594,6 +7042,9 @@ function renderPageTabs(compact = false) {
       ? selectedNodeIndices
       : !handle && event.shiftKey ? [...selectedNodeIndices, nodeIndex] : [nodeIndex];
     setSelectedNodeIndices(nodeIndices);
+    const vectorIds = nodeIndices.map(function(i) { return pathIndex + ":" + i; });
+    setSelectedVectorNodeIds(vectorIds);
+    setNodeEditIndex(vectorIds.length === 1 ? vectorIds[0] : null);
     dragRef.current = { type: "node", id: object.id, pathIndex, nodeIndex, nodeIndices, handle };
   }
 
@@ -7485,6 +7936,64 @@ function renderPageTabs(compact = false) {
     setExportDialogOpen(true);
   }
 
+  function applyExportClip(context, object, width, height) {
+    if (object.type === "image" && object.imageClipPolygon && object.imageClipPolygon.length >= 3) {
+      context.beginPath();
+      const first = object.imageClipPolygon[0];
+      context.moveTo((first.x / 100 - 0.5) * width, (first.y / 100 - 0.5) * height);
+      for (let i = 1; i < object.imageClipPolygon.length; i += 1) {
+        const pt = object.imageClipPolygon[i];
+        context.lineTo((pt.x / 100 - 0.5) * width, (pt.y / 100 - 0.5) * height);
+      }
+      context.closePath();
+      context.clip();
+      return;
+    }
+    if (object.clip) {
+      const rect = normalizeCropRect(object.clip);
+      context.beginPath();
+      context.rect((rect.x - 0.5) * width, (rect.y - 0.5) * height, rect.width * width, rect.height * height);
+      context.clip();
+    }
+  }
+
+  function applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight) {
+    if (!object.groupId) return false;
+    const groupClip = groupClipMap.get(object.groupId);
+    if (!groupClip) return false;
+    const group = objects.find((o) => o.id === object.groupId);
+    if (!group) return false;
+    const rect = normalizeCropRect(groupClip);
+    const gx = (group.x / 100) * pageOutputWidth;
+    const gy = (group.y / 100) * pageOutputHeight;
+    const gw = (group.width / 100) * pageOutputWidth;
+    const gh = (group.height / 100) * pageOutputHeight;
+    const gClipLeft = gx + rect.x * gw;
+    const gClipTop = gy + rect.y * gh;
+    const gClipRight = gx + (rect.x + rect.width) * gw;
+    const gClipBottom = gy + (rect.y + rect.height) * gh;
+    const cx = (object.x / 100) * pageOutputWidth;
+    const cy = (object.y / 100) * pageOutputHeight;
+    const cw = ((object.width ?? 36) / 100) * pageOutputWidth;
+    const ch = ((object.height ?? 36) / 100) * pageOutputHeight;
+    const cLeft = cx - cw / 2;
+    const cRight = cx + cw / 2;
+    const cTop = cy - ch / 2;
+    const cBottom = cy + ch / 2;
+    const intLeft = Math.max(gClipLeft, cLeft);
+    const intTop = Math.max(gClipTop, cTop);
+    const intRight = Math.min(gClipRight, cRight);
+    const intBottom = Math.min(gClipBottom, cBottom);
+    context.beginPath();
+    if (intLeft >= intRight || intTop >= intBottom) {
+      context.rect(0, 0, 0, 0);
+    } else {
+      context.rect(intLeft - cx, intTop - cy, intRight - intLeft, intBottom - intTop);
+    }
+    context.clip();
+    return true;
+  }
+
   function downloadPoster(format, exportBackground, onRendered = null, onError = null) {
     const outputObjects = flattenGroups(objects);
     const printSize = getPrintExportDimensions(dimensions.width, dimensions.height, printDpi);
@@ -7604,6 +8113,12 @@ function renderPageTabs(compact = false) {
       context.beginPath();
       context.rect(workspaceExport ? 0 : pageOffsetX, workspaceExport ? 0 : pageOffsetY, workspaceExport ? output.width : pageOutputWidth, workspaceExport ? output.height : pageOutputHeight);
       context.clip();
+      const groupClipMap = new Map();
+      for (const obj of objects) {
+        if (obj.type === "group" && obj.clip && obj.children) {
+          groupClipMap.set(obj.id, obj.clip);
+        }
+      }
       outputObjects.forEach((object) => {
         if (object.type === "image" && object.powerClipContainerId) {
           const clipContainer = outputObjects.find((item) => item.id === object.powerClipContainerId);
@@ -7627,7 +8142,9 @@ function renderPageTabs(compact = false) {
             ? Number.parseFloat(window.getComputedStyle(previewText).width)
             : canvasRef.current.clientWidth * 0.9;
           const textFillImage = loadedTextFillImages.find((item) => item?.object.id === object.id)?.image ?? null;
-          drawTextObject(context, object, x, y, scaleX, scaleY, previewWidth * scaleX, textFillImage);
+          const textClipWidth = ((object.width ?? 140) / 100) * pageOutputWidth;
+          const textClipHeight = ((object.height ?? 16) / 100) * pageOutputHeight;
+          drawTextObject(context, object, x, y, scaleX, scaleY, previewWidth * scaleX, textFillImage, textClipWidth, textClipHeight, groupClipMap, pageOutputWidth, pageOutputHeight);
         } else if (object.type === "shape") {
           context.save();
           context.translate(x, y);
@@ -7650,6 +8167,8 @@ function renderPageTabs(compact = false) {
               context.scale(width / 100, height / 100);
               path = new Path2D(pathToSvg(object.paths ?? []));
             }
+            applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
+            applyExportClip(context, object, width, height);
             if (object.fillEnabled !== false) {
               context.fillStyle = object.color ?? "#d5ad62";
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.svgImported ? object.fillOpacity ?? 1 : (object.fillOpacity ?? 100) / 100);
@@ -7680,6 +8199,8 @@ function renderPageTabs(compact = false) {
             if (object.shape === "rectangle") path = new Path2D("M0 0 H100 V100 H0 Z");
             else if (object.shape === "ellipse") path = new Path2D("M50 1 A49 49 0 1 1 49.999 1 Z");
             else path = new Path2D(`M ${regularPolygonPoints(object.sides).map((point) => `${point.x} ${point.y}`).join(" L ")} Z`);
+            applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
+            applyExportClip(context, object, width, height);
             if (object.fillEnabled !== false) {
               context.fillStyle = object.color ?? "#d5ad62";
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.fillOpacity ?? 100) / 100;
@@ -7702,6 +8223,8 @@ function renderPageTabs(compact = false) {
             if (loaded) {
               const width = ((object.width ?? 38) / 100) * pageOutputWidth;
               const height = ((object.height ?? 38) / 100) * pageOutputHeight;
+              applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
+              applyExportClip(context, object, width, height);
               context.drawImage(loaded.image, -width / 2, -height / 2, width, height);
             }
           } else {
@@ -7709,6 +8232,8 @@ function renderPageTabs(compact = false) {
             context.fillStyle = object.color;
             const width = (object.width ?? 140) * scaleX;
             const height = (object.height ?? 16) * scaleY;
+            applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
+            applyExportClip(context, object, width, height);
             if (object.shape === "circle-outline") {
               context.beginPath();
               context.ellipse(0, 0, width / 2, height / 2, 0, 0, Math.PI * 2);
@@ -7803,6 +8328,8 @@ function renderPageTabs(compact = false) {
           context.translate(-_eW * (_pX - 0.5), -_eH * (_pY - 0.5));
             context.scale(object.flipHorizontal ? -1 : 1, object.flipVertical ? -1 : 1);
             context.filter = imageFiltersToCss(object.imageFilters);
+            applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
+            applyExportClip(context, object, width, height);
             if (crop) context.drawImage(loaded.image, crop.x, crop.y, crop.width, crop.height, -width / 2, -height / 2, width, height);
             else context.drawImage(loaded.image, -width / 2, -height / 2, width, height);
             context.restore();
@@ -8043,7 +8570,7 @@ function renderPageTabs(compact = false) {
     const strokeOpacity = (object.strokeOpacity ?? 100) / 100;
     const strokeWidth = object.strokeWidth ?? 2;
     const vectorEffect = "non-scaling-stroke";
-    const customMarkup = object.shape === "custom" ? (object.svgPathData ?? pathToSvg(object.paths ?? [])) : null;
+    const customMarkup = object.shape === "custom" ? cachedCustomPathData(object) : null;
     return (
       <svg className="canvas-powerclip-foreground-outline" viewBox={object.shape === "custom" ? (object.svgViewBox ?? [0, 0, 100, 100]).join(" ") : "0 0 100 100"} preserveAspectRatio="none" aria-hidden="true">
         {primitiveVectorShapes.includes(object.shape) && <>
@@ -8068,18 +8595,34 @@ function renderPageTabs(compact = false) {
   }
 
   function renderCanvasObject(sourceObject, interactive) {
+    return buildCanvasObject(sourceObject, interactive);
+  }
+
+  function buildCanvasObject(sourceObject, interactive) {
     const object = colorSettings.mode === "cmyk" ? applyProofColors(sourceObject, proofColors, cmykDisplayColors) : sourceObject;
     const vectorShape = object.type === "shape" && (object.shape === "custom" || primitiveVectorShapes.includes(object.shape) || islamicShapes.some((shape) => shape.id === object.shape));
     const imageCrop = object.type === "image" && object.crop ? normalizeCropRect(object.crop) : null;
     const imageAspectRatio = imageCrop
       ? getCroppedImageAspectRatio(imageCrop, object.naturalWidth ?? 1, object.naturalHeight ?? 1)
       : undefined;
+    const objectClip = object.clip ? normalizeCropRect(object.clip) : null;
+    const imageClipPolygon = object.type === "image" ? object.imageClipPolygon : null;
+    const activePolygon = object.type === "image" && activeTool === "node" && object.id === imageNodeEditId ? imagePolygonDraft : imageClipPolygon;
+    const imageBoundaryPath = activePolygon && activePolygon.length >= 2
+      ? activePolygon.map(function(point, i) { var p = (i === 0 ? "M " : "L ") + point.x + " " + point.y; return p; }).join(" ") + " Z"
+      : "";
+    const clipPath = imageClipPolygon && imageClipPolygon.length >= 3
+      ? `polygon(${imageClipPolygon.map((point) => `${point.x}% ${point.y}%`).join(", ")})`
+      : objectClip
+        ? `inset(${objectClip.y * 100}% ${(1 - objectClip.x - objectClip.width) * 100}% ${(1 - objectClip.y - objectClip.height) * 100}% ${objectClip.x * 100}%)`
+        : undefined;
     const transparencyMasks = [...(object.transparencyMasks ?? []), ...(object.transparencyMask ? [object.transparencyMask] : [])];
     const gradientMask = transparencyMasks.map(transparencyCss).filter(Boolean).join(", ");
     const sourceMask = object.type === "image" ? imageMaskSvg(object.alphaMask) : null;
     const maskImages = [gradientMask, sourceMask].filter(Boolean).join(", ") || undefined;
-    const selected = interactive && selectedIds.includes(object.id) && (!object.groupId || groupEditMode);
-    const groupSelection = interactive && object.type === "group" && selectedIds.includes(object.id);
+    const selected = interactive && selectedIdSet.has(object.id) && (!object.groupId || groupEditMode);
+    const groupSelection = interactive && object.type === "group" && selectedIdSet.has(object.id);
+    const customPathData = object.shape === "custom" ? cachedCustomPathData(object) : null;
     const effectId = `${interactive ? "control" : "art"}-${String(object.id).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
     const hasImageEffects = object.type === "image" && (object.imageOutlineEnabled || object.imageShadowEnabled || object.imageInnerShadowEnabled);
     const estimatedWidth = object.type === "text"
@@ -8177,6 +8720,8 @@ function renderPageTabs(compact = false) {
           maskComposite: transparencyMasks.length && sourceMask ? "intersect" : undefined,
           WebkitMaskComposite: transparencyMasks.length && sourceMask ? "source-in" : undefined,
           filter: hasImageEffects ? `url(#image-effects-${effectId})` : undefined,
+          clipPath,
+          WebkitClipPath: clipPath,
         }}>
           {object.type === "text" && object.innerShadowEnabled && <svg className="effect-filter-definitions" aria-hidden="true" width="0" height="0"><defs><filter id={`text-inner-${effectId}`} x="-30%" y="-30%" width="160%" height="160%" colorInterpolationFilters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation={(object.innerShadowBlur ?? 6) / 2} result="text-inner-blur" /><feOffset in="text-inner-blur" dx={object.innerShadowOffsetX ?? 2} dy={object.innerShadowOffsetY ?? 2} result="text-inner-offset" /><feComposite in="SourceAlpha" in2="text-inner-offset" operator="out" result="text-inner-edge" /><feFlood floodColor={object.innerShadowColor ?? "#000000"} floodOpacity={(object.innerShadowOpacity ?? 55) / 100} result="text-inner-color" /><feComposite in="text-inner-color" in2="text-inner-edge" operator="in" result="text-inner-shadow" /><feMerge><feMergeNode in="SourceGraphic" /><feMergeNode in="text-inner-shadow" /></feMerge></filter></defs></svg>}
           {hasImageEffects && <svg className="effect-filter-definitions" aria-hidden="true" width="0" height="0"><defs><filter id={`image-effects-${effectId}`} x="-80%" y="-80%" width="260%" height="260%" colorInterpolationFilters="sRGB">
@@ -8200,8 +8745,8 @@ function renderPageTabs(compact = false) {
           </svg>}
           {vectorShape && !primitiveVectorShapes.includes(object.shape) && <ShapeArtwork shape={object.shape} color={object.color} className="canvas-vector-shape" suppressStroke={Boolean(powerClipForegroundOutline)} />}
           {object.shape === "custom" && <svg className="canvas-vector-shape canvas-custom-vector" viewBox={(object.svgViewBox ?? [0, 0, 100, 100]).join(" ")} preserveAspectRatio="none">
-            {object.effectStrokeEnabled && <path d={object.svgPathData ?? pathToSvg(object.paths ?? [])} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />}
-            <path d={object.svgPathData ?? pathToSvg(object.paths ?? [])} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill={object.fillEnabled === false ? "none" : object.color ?? "#d5ad62"} fillOpacity={object.svgImported ? object.fillOpacity : (object.fillOpacity ?? 100) / 100} fillRule={object.fillRule ?? "evenodd"} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={object.svgImported ? object.strokeOpacity : (object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 1} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />
+            {object.effectStrokeEnabled && <path d={customPathData} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />}
+            <path d={customPathData} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill={object.fillEnabled === false ? "none" : object.color ?? "#d5ad62"} fillOpacity={object.svgImported ? object.fillOpacity : (object.fillOpacity ?? 100) / 100} fillRule={object.fillRule ?? "evenodd"} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={object.svgImported ? object.strokeOpacity : (object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 1} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />
           </svg>}
           {powerClipOverlay}
           {powerClipForegroundOutline}
@@ -8209,6 +8754,61 @@ function renderPageTabs(compact = false) {
           {object.type === "image" && (imageCrop ? <div className="canvas-image-viewport" style={{ aspectRatio: imageAspectRatio }}>
             <img className="canvas-image canvas-image--cropped" src={resolveDisplayImageSource(object.src, estimatedWidth * canvasZoom * (window.devicePixelRatio || 1))} alt="Cropped poster element" decoding="async" style={{ left: `${-imageCrop.x / imageCrop.width * 100}%`, top: `${-imageCrop.y / imageCrop.height * 100}%`, width: `${100 / imageCrop.width}%`, height: `${100 / imageCrop.height}%`, filter: imageFiltersToCss(object.imageFilters) }} />
           </div> : <img className="canvas-image" src={resolveDisplayImageSource(object.src, estimatedWidth * canvasZoom * (window.devicePixelRatio || 1))} alt="Uploaded poster element" decoding="async" style={{ filter: imageFiltersToCss(object.imageFilters) }} />)}
+          {object.type === "image" && activeTool === "node" && object.id === imageNodeEditId && imagePolygonDraft && <>
+            <svg className="image-node-boundary" viewBox="0 0 100 100" preserveAspectRatio="none" style={{ pointerEvents: "none" }}>
+              <path d={imageBoundaryPath} fill="none" stroke="#176b4d" strokeWidth="1.5" strokeDasharray="6 4" opacity={0.8} />
+            </svg>
+            {imagePolygonDraft.map((point, index) => {
+              const active = index === imageNodeIndex;
+              const isSelected = selectedImageNodeIds.includes(index);
+              return (
+                <button
+                  key={index}
+                  type="button"
+                  className={"image-node image-node--" + index + " " + (active || isSelected ? "image-node--active" : "") + " " + (isSelected ? "image-node--selected" : "")}
+                  aria-label={"Image corner node " + (index + 1)}
+                  title={active ? "Active corner node" : isSelected ? "Selected node (drag to move with others)" : "Drag to reshape image boundary"}
+                  style={{
+                    left: point.x + "%",
+                    top: point.y + "%",
+                    "--inverse-canvas-zoom": 1 / canvasZoom,
+                  }}
+                  onPointerDown={(event) => beginImageNodeDrag(event, index)}
+                  onDoubleClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    deleteImageNodeAt(index);
+                  }}
+                ><span className="image-node-visual" aria-hidden="true" /></button>
+              );
+            })}
+            <div className="image-node-boundary-hit" onDoubleClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              const canvas = canvasRef.current;
+              const bounds = canvas?.getBoundingClientRect();
+              if (!bounds) return;
+              const cx = (event.clientX - bounds.left) / bounds.width * 100;
+              const cy = (event.clientY - bounds.top) / bounds.height * 100;
+              if (imagePolygonDraft.length >= 2) {
+                let best = null;
+                for (let i = 0; i < imagePolygonDraft.length; i++) {
+                  const first = imagePolygonDraft[i];
+                  const second = imagePolygonDraft[(i + 1) % imagePolygonDraft.length];
+                  const dx = second.x - first.x;
+                  const dy = second.y - first.y;
+                  const t = Math.max(0, Math.min(1, ((cx - first.x) * dx + (cy - first.y) * dy) / (dx * dx + dy * dy)));
+                  const px = first.x + dx * t;
+                  const py = first.y + dy * t;
+                  const dist = Math.hypot(cx - px, cy - py);
+                  if (!best || dist < best.distance) best = { segmentIndex: i, t: t, distance: dist };
+                }
+                if (best && best.distance < 8) {
+                  addImageNodeAtSegment(best.segmentIndex, best.t);
+                }
+              }
+            }} />
+          </>}
         </div>
         {selected && !object.locked && !rotationMode && resizeCorners.map((corner) => (
           <button
@@ -8231,12 +8831,52 @@ function renderPageTabs(compact = false) {
         {interactive && object.type === "group" && groupSelection && <div className="group-selection-outline" data-group-id={object.id} onPointerDown={(event) => moveObject(event, object)}>
           {resizeCorners.map((corner) => <button key={corner.id} type="button" className={`resize-handle resize-handle--${corner.id}`} style={{ "--inverse-canvas-zoom": 1 / canvasZoom, "--resize-handle-size": `${resizeHandleSize}px` }} data-resize-corner={corner.id} aria-label={`Resize group from ${corner.label}`} onPointerDown={(event) => resizeGroup(event, object, corner)}><span className="resize-handle-visual" aria-hidden="true" /></button>)}
         </div>}
-        {interactive && selected && object.shape === "custom" && activeTool === "node" && <svg className="vector-node-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" style={{ transform: `scale(${object.flipHorizontal ? -1 : 1}, ${object.flipVertical ? -1 : 1})` }}>
-          {(object.paths ?? []).map((path, pathIndex) => path.nodes.map((node, nodeIndex) => <g key={`${pathIndex}-${nodeIndex}`}>
-            {node.out && (node.out.x || node.out.y) && <><line x1={node.x} y1={node.y} x2={node.x + node.out.x} y2={node.y + node.out.y} /><circle className="vector-node-handle" cx={node.x + node.out.x} cy={node.y + node.out.y} r="2" onPointerDown={(event) => beginNodeDrag(event, object, pathIndex, nodeIndex, "out")} /></>}
-            {node.in && (node.in.x || node.in.y) && <><line x1={node.x} y1={node.y} x2={node.x + node.in.x} y2={node.y + node.in.y} /><circle className="vector-node-handle" cx={node.x + node.in.x} cy={node.y + node.in.y} r="2" onPointerDown={(event) => beginNodeDrag(event, object, pathIndex, nodeIndex, "in")} /></>}
-            <circle className={`vector-node${selectedNodeIndices.includes(nodeIndex) || selectedNodeIndex === nodeIndex ? " is-active" : ""}`} cx={node.x} cy={node.y} r="2.5" onPointerDown={(event) => beginNodeDrag(event, object, pathIndex, nodeIndex)} />
-          </g>))}
+        {interactive && selected && object.shape === "custom" && activeTool === "node" && <svg className="vector-node-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" style={{ transform: `scale(${object.flipHorizontal ? -1 : 1}, ${object.flipVertical ? -1 : 1})`, pointerEvents: "all" }}>
+          <rect className="vector-node-boundary-hit" x="0" y="0" width="100" height="100" fill="transparent" onDoubleClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!nodeEditPaths || nodeEditPaths.length === 0) return;
+            const rect = event.target.getBoundingClientRect();
+            const cx = event.clientX - rect.left;
+            const cy = event.clientY - rect.top;
+            let best = null;
+            nodeEditPaths.forEach((path, pIdx) => {
+              const nodes = path.nodes;
+              if (nodes.length < 2) return;
+              const segmentCount = path.closed ? nodes.length : nodes.length - 1;
+              for (let s = 0; s < segmentCount; s++) {
+                const first = nodes[s];
+                const second = nodes[(s + 1) % nodes.length];
+                const dx = second.x - first.x;
+                const dy = second.y - first.y;
+                const t = Math.max(0, Math.min(1, ((cx - first.x) * dx + (cy - first.y) * dy) / (dx * dx + dy * dy)));
+                const px = first.x + dx * t;
+                const py = first.y + dy * t;
+                const dist = Math.hypot(cx - px, cy - py);
+                if (!best || dist < best.distance) best = { pathIndex: pIdx, segmentIndex: s, t: t, distance: dist };
+              }
+            });
+            if (best && best.distance < 10) {
+              addVectorNodeAtSegment(best.pathIndex, best.segmentIndex, best.t);
+            }
+          }} />
+          {(object.paths ?? []).map((path, pathIndex) => {
+            const pathNodes = path.nodes;
+            if (pathNodes.length === 0) return null;
+            const pathData = pathNodes.map((node, i) => { var p = (i === 0 ? "M " : "L ") + node.x + " " + node.y; return p; }).join(" ") + (path.closed ? " Z" : "");
+            return <g key={pathIndex}>
+              <path d={pathData} fill="none" stroke="#176b4d" strokeWidth="1" strokeDasharray="4 4" opacity={0.6} pointerEvents="none" />
+              {pathNodes.map((node, nodeIndex) => {
+                const id = pathIndex + ":" + nodeIndex;
+                const isSelected = selectedVectorNodeIds.includes(id);
+                return <g key={nodeIndex}>
+                  {node.out && (node.out.x || node.out.y) && <><line x1={node.x} y1={node.y} x2={node.x + node.out.x} y2={node.y + node.out.y} /><circle className="vector-node-handle" cx={node.x + node.out.x} cy={node.y + node.out.y} r="2" onPointerDown={(event) => beginNodeDrag(event, object, pathIndex, nodeIndex, "out")} /></>}
+                  {node.in && (node.in.x || node.in.y) && <><line x1={node.x} y1={node.y} x2={node.x + node.in.x} y2={node.y + node.in.y} /><circle className="vector-node-handle" cx={node.x + node.in.x} cy={node.y + node.in.y} r="2" onPointerDown={(event) => beginNodeDrag(event, object, pathIndex, nodeIndex, "in")} /></>}
+                  <circle className={"vector-node" + (isSelected || selectedNodeIndex === nodeIndex ? " is-active" : "") + " " + (isSelected ? "vector-node--selected" : "")} cx={node.x} cy={node.y} r="2.5" onPointerDown={(event) => { event.stopPropagation(); toggleVectorNodeSelection(pathIndex, nodeIndex); }} onDoubleClick={(event) => { event.preventDefault(); event.stopPropagation(); deleteVectorNodeAt(pathIndex, nodeIndex); }} />
+                </g>;
+              })}
+            </g>;
+          })}
         </svg>}
         {interactive && selected && object.shape === "custom" && activeTool === "envelope" && envelopePoints && <svg className="envelope-node-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" style={{ transform: `scale(${object.flipHorizontal ? -1 : 1}, ${object.flipVertical ? -1 : 1})` }}>
           <polygon points={envelopePoints.map((point) => `${point.x},${point.y}`).join(" ")} />
@@ -8246,7 +8886,6 @@ function renderPageTabs(compact = false) {
     );
   }
 
-  const renderableObjects = flattenGroups(objects);
   const shapeDraftBounds = shapeDraft ? {
     x: Math.min(shapeDraft.start.x, shapeDraft.point.x),
     y: Math.min(shapeDraft.start.y, shapeDraft.point.y),
@@ -8675,6 +9314,10 @@ function renderPageTabs(compact = false) {
                 {selectedObject.width != null && <label title="Object width">W<input aria-label="Selected object width" type="number" min="0.1" step="0.1" value={Number((fromCssPixels((selectedObject.width / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ width: Math.max(0.1, (px / dimensions.width) * 100) }); }} /><small>{sizeUnit}</small></label>}
                 {selectedObject.height != null && <label title="Object height">H<input aria-label="Selected object height" type="number" min="0.1" step="0.1" value={Number((fromCssPixels((selectedObject.height / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ height: Math.max(0.1, (px / dimensions.height) * 100) }); }} /><small>{sizeUnit}</small></label>}
                 <label title="Rotation"><ToolIcon name="rotate" /><input aria-label="Selected object rotation" type="number" step="1" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /><small>°</small></label>
+                <div className="object-flip-actions" role="group" aria-label="Mirror selected object" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+                  <button type="button" className="property-icon-action" aria-pressed={Boolean(selectedObject.flipHorizontal)} title="Flip Horizontal" data-tooltip="Flip Horizontal" aria-label="Flip Horizontal" onClick={() => flipSelected("horizontal")}><ToolIcon name="flipHorizontal" size={14} /></button>
+                  <button type="button" className="property-icon-action" aria-pressed={Boolean(selectedObject.flipVertical)} title="Flip Vertical" data-tooltip="Flip Vertical" aria-label="Flip Vertical" onClick={() => flipSelected("vertical")}><ToolIcon name="flipVertical" size={14} /></button>
+                </div>
                 <label title="Object opacity"><ToolIcon name="opacity" /><input aria-label="Selected object opacity" type="number" min="0" max="100" value={selectedObject.opacity ?? 100} onFocus={saveHistory} onChange={(event) => updateSelected({ opacity: Math.max(0, Math.min(100, Number(event.target.value) || 0)) })} /><small>%</small></label>
                 {selectedObject.type === "text" && <>
                   <select aria-label="Selected text font" title="Font family" value={selectedObject.fontFamily ?? fontOptions[0].value} onFocus={saveHistory} onChange={(event) => { updateSelected({ fontFamily: event.target.value }); trackRecentFont(event.target.value); }}>{recentFonts.length > 0 && <optgroup label="Recently Used">{recentFonts.map((font, i) => <option key={`recent-${i}`} value={font}>{font.replace(/"/g, '').split(',')[0]}</option>)}</optgroup>}{fontOptions.map((font) => <option key={font.value} value={font.value}>{font.label}</option>)}{systemFonts.length > 0 && <optgroup label="System Fonts">{systemFonts.filter((f) => !fontSearch || f.family.toLowerCase().includes(fontSearch.toLowerCase())).map((font) => <option key={`sys-${font.family}`} value={`"${font.family}", sans-serif`}>{font.family}</option>)}</optgroup>}</select>
@@ -8700,9 +9343,22 @@ function renderPageTabs(compact = false) {
                 </>}
                 <button type="button" className="context-delete-action" aria-label="Delete selected object" title="Delete selected object" onClick={deleteSelectedObjects}><ToolIcon name="delete" /></button>
               </>}
+              {cropTargetId && clipDraft && <>
+                <span className="context-object-label">Crop {selectedIds.length === 1 ? (findObject(objects, cropTargetId)?.type ?? "object") : "selection"}</span>
+                <label title="Crop left"><ToolIcon name="crop" /><input aria-label="Crop left %" type="number" min="0" max="100" step="0.1" value={(clipDraft.x * 100).toFixed(1)} onChange={(event) => updateClipDraft({ x: Math.max(0, Math.min(100 - clipDraft.width, Number(event.target.value) || 0)) / 100 })} /><small>%</small></label>
+                <label title="Crop top"><input aria-label="Crop top %" type="number" min="0" max="100" step="0.1" value={(clipDraft.y * 100).toFixed(1)} onChange={(event) => updateClipDraft({ y: Math.max(0, Math.min(100 - clipDraft.height, Number(event.target.value) || 0)) / 100 })} /><small>%</small></label>
+                <label title="Crop width"><input aria-label="Crop width %" type="number" min="1" max="100" step="0.1" value={(clipDraft.width * 100).toFixed(1)} onChange={(event) => updateClipDraft({ width: Math.max(1, Math.min(100 - clipDraft.x, Number(event.target.value) || 1)) / 100 })} /><small>%</small></label>
+                <label title="Crop height"><input aria-label="Crop height %" type="number" min="1" max="100" step="0.1" value={(clipDraft.height * 100).toFixed(1)} onChange={(event) => updateClipDraft({ height: Math.max(1, Math.min(100 - clipDraft.y, Number(event.target.value) || 1)) / 100 })} /><small>%</small></label>
+                <button type="button" className="crop-apply-action" onClick={applyUniversalClip}>Apply</button>
+                <button type="button" onClick={cancelUniversalClip}>Cancel</button>
+              </>}
               {selectedIds.length > 1 && <>
                 <button type="button" className="property-icon-action" aria-label="Group selected objects" data-tooltip="Group selected objects" title="Group selected objects" onClick={groupSelected}><ToolIcon name="group" /></button>
                 <button type="button" className="property-icon-action" aria-label="Delete selected objects" data-tooltip="Delete selected objects" title="Delete selected objects" onClick={deleteSelectedObjects}><ToolIcon name="delete" /></button>
+                <div className="object-flip-actions" role="group" aria-label="Mirror selected objects" style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: 8 }}>
+                  <button type="button" className="property-icon-action" title="Flip Horizontal" data-tooltip="Flip Horizontal" aria-label="Flip Horizontal" onClick={() => flipSelected("horizontal")}><ToolIcon name="flipHorizontal" size={14} /></button>
+                  <button type="button" className="property-icon-action" title="Flip Vertical" data-tooltip="Flip Vertical" aria-label="Flip Vertical" onClick={() => flipSelected("vertical")}><ToolIcon name="flipVertical" size={14} /></button>
+                </div>
               </>}
             </> : <>
               <span className="context-object-label">Page properties</span>
@@ -8725,8 +9381,8 @@ function renderPageTabs(compact = false) {
           <aside className="editor-toolbox" aria-label="Drawing and editing tools">
             <span className="toolbox-section-label">EDIT</span>
             <button type="button" className={activeTool === "select" ? "is-current" : ""} title="Pick / Selection — select and transform objects" aria-label="Pick / Selection tool" aria-pressed={activeTool === "select"} onClick={() => { setActiveTool("select"); changePathDraft(null); }}><ToolIcon name="select" /></button>
-            <button type="button" className={activeTool === "node" ? "is-current" : ""} title={selectedObject?.shape === "custom" ? "Shape / Node — edit selected vector nodes (F10)" : "Convert a rectangle, ellipse, or polygon to curves before node editing"} aria-label="Shape / Node editing tool" aria-pressed={activeTool === "node"} disabled={selectedObject?.shape !== "custom" || Boolean(selectedObject?.svgPathData)} onClick={() => { setActiveTool("node"); setSelectedNodeIndex(null); }}><ToolIcon name="node" /></button>
-            <button type="button" title="Crop — edit the selected image crop" aria-label="Crop selected image" disabled={selectedObject?.type !== "image"} onClick={beginImageCrop}><ToolIcon name="crop" /></button>
+            <button type="button" className={activeTool === "node" ? "is-current" : ""} title={selectedObject?.type === "image" ? "Shape / Node — drag the four image corner nodes to reshape the visible boundary" : selectedObject?.shape === "custom" ? "Shape / Node — edit selected vector nodes (F10)" : "Convert a rectangle, ellipse, or polygon to curves before node editing"} aria-label="Shape / Node editing tool" aria-pressed={activeTool === "node"} disabled={!selectedObject || (selectedObject.type !== "image" && (selectedObject.shape !== "custom" || Boolean(selectedObject.svgPathData)))} onClick={activateNodeTool}><ToolIcon name="node" /></button>
+            <button type="button" title="Crop — non-destructively crop the selected object" aria-label="Crop selected object" disabled={!selectedObject} onClick={startCropTool}><ToolIcon name="crop" /></button>
             <button type="button" className={activeTool === "pan" ? "is-current" : ""} title="Pan canvas — drag to reposition the page (H)" aria-label="Pan tool" aria-pressed={activeTool === "pan"} onClick={() => setActiveTool(activeTool === "pan" ? "select" : "pan")}><ToolIcon name="pan" /></button>
             <button type="button" className={activeTool === "zoom" ? "is-current" : ""} title="Zoom tool — click canvas to zoom in; Shift-click to zoom out" aria-label="Zoom tool" aria-pressed={activeTool === "zoom"} onClick={() => setActiveTool(activeTool === "zoom" ? "select" : "zoom")}><ToolIcon name="zoomIn" /></button>
             <span className="toolbox-divider" />
@@ -8790,6 +9446,8 @@ function renderPageTabs(compact = false) {
                   pageHeight={fittedCanvas.height}
                   scale={fittedCanvas.scale}
                   zoom={canvasZoom}
+                  viewportWidth={canvasViewportSize.width}
+                  viewportHeight={canvasViewportSize.height}
                   viewOffset={canvasViewOffset}
                   onGuidePointerDown={beginGuidelineDrag}
                   onGuidePointerMove={moveGuidelineDrag}
@@ -8821,7 +9479,7 @@ function renderPageTabs(compact = false) {
                 />
                 <div className="canvas-interaction-layer">
                   {renderableObjects.map((object) => renderCanvasObject(object, true))}
-                  {objects.filter((object) => object.type === "group" && selectedIds.includes(object.id)).map((group) => renderCanvasObject(group, true))}
+                  {objects.filter((object) => object.type === "group" && selectedIdSet.has(object.id)).map((group) => renderCanvasObject(group, true))}
                   {pathDraft && <svg className="vector-drawing-preview" viewBox="0 0 100 100" preserveAspectRatio="none"><path d={activeTool === "freehand" ? `M ${pathDraft.map((point) => `${point.x} ${point.y}`).join(" L ")}` : pathToSvg([{ nodes: pathDraft, closed: false }])} fill={closedDrawing ? `${vectorFill}66` : "none"} stroke={vectorStroke} strokeWidth="0.35" vectorEffect="non-scaling-stroke" /></svg>}
                   {shapeDraft && shapeDraftBounds && <svg className="shape-drawing-preview" viewBox="0 0 100 100" preserveAspectRatio="none">
                     {shapeDraft.tool === "rectangle" && <rect x={shapeDraftBounds.x} y={shapeDraftBounds.y} width={shapeDraftBounds.width} height={shapeDraftBounds.height} fill={fillEnabled ? `${vectorFill}66` : "none"} stroke={strokeEnabled ? vectorStroke : "none"} strokeWidth="0.4" vectorEffect="non-scaling-stroke" />}

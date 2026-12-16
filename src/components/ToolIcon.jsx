@@ -61,6 +61,8 @@ const icons = {
   snapGrid: <><path d="M4 4h16M4 12h16M4 20h16M4 4v16M12 4v16M20 4v16" strokeDasharray="2 2.5" /></>,
   snapOff: <><path d="M8 3v9a4 4 0 0 0 8 0V3M8 3h3v4H8zM13 3h3v4h-3z" /><path d="M4 4l16 16" /></>,
   rectangle: <rect x="3" y="5" width="18" height="14" rx="1" />,
+  flipHorizontal: <><path d="M12 4V20M4 12h8M12 12l-3-3 3-3M12 12l3 3-3-3" /></>,
+  flipVertical: <><path d="M4 12H20M12 4l4 3-4 3M12 12l-4 3 4 3M12 12l-4-3 4-3" /></>,
 };
 
 export default function ToolIcon({ name, size = 17, className = "" }) {
