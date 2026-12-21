@@ -13,6 +13,7 @@ import TemplateGallery from "./components/TemplateGallery.jsx";
 import TemplateManager from "./components/TemplateManager.jsx";
 import TemplateSaveDialog from "./components/TemplateSaveDialog.jsx";
 import { resizeObjectFromCorner } from "./utils/objectGeometry.js";
+import { extractPlanarFaces } from "./utils/smartFill.js";
 import { clientPointToCanvas, clientPointToPagePercent } from "./utils/canvasCoordinates.js";
 import { createProjectRecord, readProjects, writeProjects } from "./utils/projectStorage.js";
 import { createTemplateRecord, deleteTemplate, readTemplates, writeTemplate } from "./utils/templateStorage.js";
@@ -357,6 +358,93 @@ function colorWithOpacity(color, opacity) {
   return `rgba(${(value >> 16) & 255}, ${(value >> 8) & 255}, ${value & 255}, ${opacity / 100})`;
 }
 
+function getObjectGradientStops(object) {
+  if (Array.isArray(object?.gradientStops) && object.gradientStops.length >= 2) {
+    return object.gradientStops.map((stop, index) => ({ offset: Math.max(0, Math.min(100, Number(stop.offset) || 0)), color: stop.color ?? (index === 0 ? object.gradientColor1 : object.gradientColor2) ?? object.color ?? "#000000", opacity: Math.max(0, Math.min(100, Number(stop.opacity ?? 100))) }));
+  }
+  const colors = [object?.gradientColor1 ?? object?.color ?? "#e7c36f"];
+  if (object?.gradientColor3Enabled) colors.push(object.gradientColor3 ?? "#ffffff");
+  colors.push(object?.gradientColor2 ?? "#a97826");
+  return colors.map((color, index) => ({ offset: index / (colors.length - 1) * 100, color, opacity: 100 }));
+}
+
+function gradientTypeIsConic(object) {
+  return object?.gradientType === "conic" || object?.gradientType === "conical";
+}
+
+function gradientTypeIsRadial(object) {
+  return object?.gradientType === "radial" || object?.gradientType === "ellipse";
+}
+
+function gradientTypeIsRectangular(object) {
+  return object?.gradientType === "rectangular" || object?.gradientType === "square";
+}
+
+function gradientSvgDefs(object, id) {
+  const stops = getObjectGradientStops(object).map((stop) => (
+    <stop key={stop.offset} offset={`${stop.offset}%`} stopColor={stop.color} stopOpacity={(stop.opacity ?? 100) / 100} />
+  ));
+  if (gradientTypeIsConic(object)) {
+    return <conicGradient id={id} gradientTransform={`rotate(${object.gradientAngle ?? 0} 0.5 0.5)`}>{stops}</conicGradient>;
+  }
+  if (gradientTypeIsRadial(object)) {
+    if (object?.gradientType === "ellipse") {
+      const cx = object.gradientCx ?? 50;
+      const cy = object.gradientCy ?? 50;
+      const rx = object.gradientRadius ?? 70;
+      const ry = object.gradientRadiusY ?? object.gradientRadius ?? 70;
+      return <radialGradient id={id} cx={`${cx}%`} cy={`${cy}%`} r={`${rx}%`} gradientTransform={`rotate(${object.gradientAngle ?? 0} ${cx} ${cy}) scale(1 ${ry / rx})`}>{stops}</radialGradient>;
+    }
+    const cx = object.gradientCx ?? 50;
+    const cy = object.gradientCy ?? 50;
+    const r = object.gradientRadius ?? 70;
+    return <radialGradient id={id} cx={`${cx}%`} cy={`${cy}%`} r={`${r}%`}>{stops}</radialGradient>;
+  }
+  if (gradientTypeIsRectangular(object)) {
+    return <linearGradient id={id} x1="0" y1="0" x2="1" y2="0" gradientUnits="objectBoundingBox" gradientTransform={`rotate(${object.gradientAngle ?? 0} 0.5 0.5)`}>{stops}</linearGradient>;
+  }
+  if (object.gradientStart && object.gradientEnd) {
+    return <linearGradient id={id} x1={`${object.gradientStart.x}%`} y1={`${object.gradientStart.y}%`} x2={`${object.gradientEnd.x}%`} y2={`${object.gradientEnd.y}%`} gradientUnits="objectBoundingBox">{stops}</linearGradient>;
+  }
+  return <linearGradient id={id} x1="0" y1="0" x2="1" y2="0" gradientTransform={`rotate(${object.gradientAngle ?? 0} 0.5 0.5)`}>{stops}</linearGradient>;
+}
+
+function createObjectCanvasGradient(context, object) {
+  const stops = getObjectGradientStops(object);
+  const angle = ((object.gradientAngle ?? 0) * Math.PI) / 180;
+  if (gradientTypeIsConic(object) && typeof context.createConicGradient === "function") {
+    const gradient = context.createConicGradient(angle, 50, 50);
+    stops.forEach((stop) => gradient.addColorStop(Math.max(0, Math.min(1, stop.offset / 100)), colorWithOpacity(stop.color, stop.opacity)));
+    return gradient;
+  }
+  if (gradientTypeIsRadial(object)) {
+    const cx = object.gradientCx ?? 50;
+    const cy = object.gradientCy ?? 50;
+    const r = object.gradientRadius ?? 70;
+    // Canvas 2D radial gradients are circular; true elliptical geometry is
+    // rendered by the SVG gradient defs (and SVG export) via gradientTransform.
+    return context.createRadialGradient(cx, cy, 0, cx, cy, r);
+  }
+  if (!gradientTypeIsRectangular(object) && object.gradientStart && object.gradientEnd) {
+    const gradient = context.createLinearGradient(object.gradientStart.x, object.gradientStart.y, object.gradientEnd.x, object.gradientEnd.y);
+    stops.forEach((stop) => gradient.addColorStop(Math.max(0, Math.min(1, stop.offset / 100)), colorWithOpacity(stop.color, stop.opacity)));
+    return gradient;
+  }
+  const gradient = context.createLinearGradient(0, 0, 100, 0);
+  const dx = Math.cos(angle) * 70;
+  const dy = Math.sin(angle) * 70;
+  if (gradientTypeIsRectangular(object)) {
+    // Rectangular gradient: linear across the bounding box from corner to corner.
+    gradient.addColorStop && stops.forEach((stop) => gradient.addColorStop(Math.max(0, Math.min(1, stop.offset / 100)), colorWithOpacity(stop.color, stop.opacity)));
+    return gradient;
+  }
+  return (() => {
+    const linear = context.createLinearGradient(50 - dx, 50 - dy, 50 + dx, 50 + dy);
+    stops.forEach((stop) => linear.addColorStop(Math.max(0, Math.min(1, stop.offset / 100)), colorWithOpacity(stop.color, stop.opacity)));
+    return linear;
+  })();
+}
+
 function getTextTypographyStyle(object) {
   return {
     fontSize: `${object.fontSize}px`,
@@ -387,11 +475,10 @@ function getTextPreviewStyle(object) {
     style.WebkitBackgroundClip = "text";
     style.WebkitTextFillColor = "transparent";
   } else if (object.fillMode === "gradient") {
-    const colors = [object.gradientColor1 ?? "#e7c36f"];
-    if (object.gradientColor3Enabled) colors.push(object.gradientColor3 ?? "#ffffff");
-    colors.push(object.gradientColor2 ?? "#a97826");
-    const stops = colors.map((color, index) => `${color} ${(index / (colors.length - 1)) * 100}%`).join(", ");
-    style.backgroundImage = `linear-gradient(${90 + (object.gradientAngle ?? 0)}deg, ${stops})`;
+    const stops = getObjectGradientStops(object).map((stop) => `${colorWithOpacity(stop.color, stop.opacity)} ${stop.offset}%`).join(", ");
+    style.backgroundImage = object.gradientType === "radial"
+      ? `radial-gradient(circle, ${stops})`
+      : `linear-gradient(${90 + (object.gradientAngle ?? 0)}deg, ${stops})`;
     style.backgroundClip = "text";
     style.WebkitBackgroundClip = "text";
     style.WebkitTextFillColor = "transparent";
@@ -732,13 +819,15 @@ function drawTextObject(context, object, x, y, scaleX, scaleY, maxWidth, imageFi
       const radius = Math.hypot(lineWidth, lineOffset) / 2;
       const centerX = lineX + lineWidth / 2;
       const centerY = lineY;
-      const gradient = context.createLinearGradient(
-        centerX - Math.cos(angle) * radius,
-        centerY - Math.sin(angle) * radius,
-        centerX + Math.cos(angle) * radius,
-        centerY + Math.sin(angle) * radius,
-      );
-      gradientColors.forEach((color, colorIndex) => gradient.addColorStop(colorIndex / (gradientColors.length - 1), color));
+      const gradient = object.gradientType === "radial"
+        ? context.createRadialGradient(centerX, centerY, 0, centerX, centerY, radius)
+        : context.createLinearGradient(
+            centerX - Math.cos(angle) * radius,
+            centerY - Math.sin(angle) * radius,
+            centerX + Math.cos(angle) * radius,
+            centerY + Math.sin(angle) * radius,
+          );
+      getObjectGradientStops(object).forEach((stop) => gradient.addColorStop(stop.offset / 100, colorWithOpacity(stop.color, stop.opacity)));
       context.fillStyle = gradient;
     } else if (object.fillMode !== "image" || !imageFillImage) {
       context.fillStyle = object.color ?? textEffectDefaults.color;
@@ -893,6 +982,8 @@ const personalFontInputRef = useRef(null);
   const objectsRef = useRef([]);
   useEffect(() => { objectsRef.current = objects; }, [objects]);
   const [activeTool, setActiveTool] = useState("select");
+  const [smartFillOptions, setSmartFillOptions] = useState({ fillEnabled: true, fillColor: "#d5ad62", outlineEnabled: false, outlineColor: "#17352c", outlineWidth: 0.5, gapTolerance: 0 });
+  const [smartFillPreview, setSmartFillPreview] = useState(null);
   const [curveFlyoutOpen, setCurveFlyoutOpen] = useState(false);
   const [curveFlyoutPosition, setCurveFlyoutPosition] = useState({ top: 0, left: 58 });
   const [advancedFlyoutOpen, setAdvancedFlyoutOpen] = useState(false);
@@ -903,6 +994,12 @@ const personalFontInputRef = useRef(null);
   const envelopeDragRef = useRef(null);
   const envelopeSourceRef = useRef(null);
   const [envelopePoints, setEnvelopePoints] = useState(null);
+  // Interactive Fill state.
+  const [interactiveFillObjectId, setInteractiveFillObjectId] = useState(null);
+  const interactiveFillDragRef = useRef(null);
+  const [interactiveFillHandles, setInteractiveFillHandles] = useState(null);
+  const [interactiveFillStopDrag, setInteractiveFillStopDrag] = useState(null);
+  const [interactiveFillSelectedStop, setInteractiveFillSelectedStop] = useState(0);
   const [polygonSides, setPolygonSides] = useState(6);
   const [contourDistance, setContourDistance] = useState(12);
   const [contourSteps, setContourSteps] = useState(1);
@@ -933,9 +1030,12 @@ const personalFontInputRef = useRef(null);
   const [closedDrawing, setClosedDrawing] = useState(true);
   const [vectorFill, setVectorFill] = useState("#d5ad62");
   const [vectorStroke, setVectorStroke] = useState("#17352c");
-  const [vectorStrokeWidth, setVectorStrokeWidth] = useState(2);
+  const [vectorStrokeWidth, setVectorStrokeWidth] = useState(0.5);
   const [vectorOpacity, setVectorOpacity] = useState(100);
   const [paletteTarget, setPaletteTarget] = useState("fill");
+  const [eyedropperSampledColor, setEyedropperSampledColor] = useState(null);
+  const [eyedropperSampledGradient, setEyedropperSampledGradient] = useState(null);
+  const [eyedropperMode, setEyedropperMode] = useState("sample");
   const [shadeFlyoutColor, setShadeFlyoutColor] = useState(null);
   const [shadeAnchorEl, setShadeAnchorEl] = useState(null);
   const [shadeFlyoutStyle, setShadeFlyoutStyle] = useState({});
@@ -954,6 +1054,12 @@ const personalFontInputRef = useRef(null);
   const [clipboardReady, setClipboardReady] = useState(false);
   const [imageDerivativeVersion, setImageDerivativeVersion] = useState(0);
   useEffect(() => subscribeImageDerivatives(() => setImageDerivativeVersion((version) => version + 1)), []);
+  useEffect(() => {
+    if (activeTool !== "eyedropper" && activeTool !== "gradientEyedropper") {
+      setEyedropperMode("sample");
+      setEyedropperSampledColor(null);
+    }
+  }, [activeTool]);
   const [canvasViewportSize, setCanvasViewportSize] = useState({ width: 0, height: 0 });
   const [guidelines, setGuidelines] = useState([]);
   const [selectedGuidelineId, setSelectedGuidelineId] = useState(null);
@@ -1146,6 +1252,8 @@ useEffect(() => {
   const [editingImageId, setEditingImageId] = useState(null);
   const [templateName, setTemplateName] = useState("Create New Poster");
   const [history, setHistory] = useState([]);
+  const effectRangeHistoryRef = useRef(new Set());
+  const effectRangePointerRef = useRef(null);
 const [redoStack, setRedoStack] = useState([]);
 const pageHistoryRef = useRef(new Map());
 const pageRedoHistoryRef = useRef(new Map());
@@ -1591,6 +1699,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     const nextPaths = object.paths.map((item, index) => index === found.pathIndex ? { ...item, nodes: result.nodes } : item);
     saveHistory();
     setObjects((current) => updateObjectById(current, object.id, { paths: nextPaths }));
+    setNodeEditPaths(nextPaths);
     selectObject(object.id);
     setSelectedNodeIndex(result.index);
     setSelectedNodeIndices([result.index]);
@@ -1752,6 +1861,18 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   };
   const nextBlendGroupId = () => nextObjectId("blend-group");
   const selectedObject = findObject(objects, selectedId);
+  useEffect(() => {
+    if (!import.meta.env.DEV) return undefined;
+    const readOnlySnapshot = () => ({
+      selectedIds: [...selectedIds], selectedId,
+      selectedObject: selectedObject ? { ...selectedObject } : null,
+      objects: objects.map((object) => ({ ...object })),
+      history: history.map((entry) => ({ ...entry, snapshot: entry.kind === "objects" ? JSON.parse(entry.snapshot) : entry.snapshot })),
+      redoStack: redoStack.map((entry) => ({ ...entry, snapshot: entry.kind === "objects" ? JSON.parse(entry.snapshot) : entry.snapshot })),
+    });
+    Object.defineProperty(window, "__QPM_DEV_INSPECT__", { configurable: true, value: readOnlySnapshot });
+    return () => { delete window.__QPM_DEV_INSPECT__; };
+  }, [selectedIds, selectedId, selectedObject, objects, history, redoStack]);
   const selectedBlendRoot = findBlendRoot(objects, selectedId);
   const activeCanvasTextObject = canvasTextEdit
     ? canvasTextEdit.isNew ? canvasTextEdit.object : findObject(objects, canvasTextEdit.objectId)
@@ -1766,6 +1887,14 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const selectedObjects = objects.filter((object) => selectedIdSet.has(object.id));
   const renderableObjects = useMemo(() => flattenGroups(objects), [objects, dimensions.width, dimensions.height]);
+  const smartFillFaces = useMemo(() => {
+    if (activeTool !== "smartFill") return [];
+    try {
+      return extractPlanarFaces(smartFillSourcePaths(), { gapTolerance: smartFillOptions.gapTolerance });
+    } catch {
+      return [];
+    }
+  }, [activeTool, objects, dimensions.width, dimensions.height, smartFillOptions.gapTolerance]);
   const selectedVectorOperationEnabled = selectedObjects.length >= 2
     && selectedObjects.every((object) => object.type === "shape" && objectSupportsBoolean(object));
   const selectedBooleanOperationEnabled = selectedObjects.length >= 2
@@ -2579,8 +2708,40 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   function saveHistory(snapshot = serializeObjectSnapshot(objects), kind = "objects") {
     // React may pass a pointer event when this function is used directly as a handler.
     if (typeof snapshot !== "string") snapshot = serializeObjectSnapshot(objects);
-    setHistory((previous) => pushHistoryEntry(previous, { kind, snapshot }));
+    if (import.meta.env.DEV) {
+      const seq = (window.__QPM_TRACE_SEQ__ = (window.__QPM_TRACE_SEQ__ ?? 0) + 1);
+      console.info("[QPM_HISTORY_TRACE]", JSON.stringify({ seq, event: "saveHistory-call", kind, caller: new Error().stack?.split("\n").slice(2, 5), selectedIds, selectedId, selectedObject: selectedObject ? { ...selectedObject } : null, objects: objects.map((item) => ({ ...item })), serialized: JSON.parse(snapshot), historyLength: history.length, top: history.at(-1) ?? null, redoLength: redoStack.length }));
+    }
+    setHistory((previous) => {
+      const next = pushHistoryEntry(previous, { kind, snapshot });
+      if (import.meta.env.DEV) { const seq = (window.__QPM_TRACE_SEQ__ = (window.__QPM_TRACE_SEQ__ ?? 0) + 1); console.info("[QPM_HISTORY_TRACE]", JSON.stringify({ seq, event: "saveHistory-commit", beforeLength: previous.length, afterLength: next.length, entry: next.at(-1) })); }
+      return next;
+    });
     setRedoStack([]);
+  }
+
+  function beginEffectRangeHistory(field, event) {
+    if (event?.type === "keydown" && !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) return;
+    if (effectRangeHistoryRef.current.has(field)) {
+      if (event?.type === "pointerdown" && (!effectRangePointerRef.current || effectRangePointerRef.current.field !== field)) {
+        effectRangePointerRef.current = { field, x: event.clientX, y: event.clientY };
+      }
+      return;
+    }
+    effectRangeHistoryRef.current.add(field);
+    effectRangePointerRef.current = event?.type === "pointerdown" ? { field, x: event.clientX, y: event.clientY } : null;
+    saveHistory();
+  }
+
+  function endEffectRangeHistory(field, event) {
+    if (!effectRangeHistoryRef.current.has(field)) return;
+    if (event?.type === "pointerup") {
+      const pointer = effectRangePointerRef.current;
+      const moved = pointer && (Math.abs(event.clientX - pointer.x) > 3 || Math.abs(event.clientY - pointer.y) > 3);
+      if (!moved) return;
+    }
+    effectRangeHistoryRef.current.delete(field);
+    if (effectRangePointerRef.current?.field === field) effectRangePointerRef.current = null;
   }
 
   function beginTextEdit(object) {
@@ -2636,6 +2797,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   }
 
 function undo() {
+  if (import.meta.env.DEV) console.info("[QPM_HISTORY_TRACE]", JSON.stringify({ event: "undo-enter", selectedIds, selectedId, objects: objects.map((item) => ({ ...item })), historyLength: history.length, redoLength: redoStack.length, top: history.at(-1) ?? null }));
   if (pathDraft?.length) {
     changePathDraft((current) => current.length > 1 ? current.slice(0, -1) : null);
     return;
@@ -2654,7 +2816,10 @@ function undo() {
     historySelectionSnapshotsRef.current.set(serializeObjectSnapshot(objects), [...selectedIds]);
     setRedoStack((previous) => [...previous, { kind: "objects", snapshot: serializeObjectSnapshot(objects) }]);
     const restored = restoreObjectSnapshot(last.snapshot);
+    if (import.meta.env.DEV) console.info("[QPM_HISTORY_TRACE]", JSON.stringify({ event: "undo-restored", restored, selectedIds }));
     setObjects(restored);
+    if (imageNodeEditId) setImagePolygonDraft(findObject(restored, imageNodeEditId)?.imageClipPolygon ?? [...DEFAULT_IMAGE_POLYGON]);
+    if (nodeEditObjectId) setNodeEditPaths(findObject(restored, nodeEditObjectId)?.paths ?? null);
     const rememberedSelection = historySelectionSnapshotsRef.current.get(last.snapshot);
     const stillSelected = resolveSelectableIds((rememberedSelection ?? selectedIds).filter((id) => findObject(restored, id)), restored);
     setSelectedIds(stillSelected);
@@ -2666,6 +2831,7 @@ function undo() {
   );
 }
 function redo() {
+  if (import.meta.env.DEV) console.info("[QPM_HISTORY_TRACE]", JSON.stringify({ event: "redo-enter", selectedIds, selectedId, objects: objects.map((item) => ({ ...item })), historyLength: history.length, redoLength: redoStack.length, top: redoStack.at(-1) ?? null }));
   if (!redoStack.length) return;
 
   const last =
@@ -2680,7 +2846,10 @@ function redo() {
     historySelectionSnapshotsRef.current.set(serializeObjectSnapshot(objects), [...selectedIds]);
     setHistory((previous) => pushHistoryEntry(previous, { kind: "objects", snapshot: serializeObjectSnapshot(objects) }));
     const restored = restoreObjectSnapshot(last.snapshot);
+    if (import.meta.env.DEV) console.info("[QPM_HISTORY_TRACE]", JSON.stringify({ event: "redo-restored", restored, selectedIds }));
     setObjects(restored);
+    if (imageNodeEditId) setImagePolygonDraft(findObject(restored, imageNodeEditId)?.imageClipPolygon ?? [...DEFAULT_IMAGE_POLYGON]);
+    if (nodeEditObjectId) setNodeEditPaths(findObject(restored, nodeEditObjectId)?.paths ?? null);
     const rememberedSelection = historySelectionSnapshotsRef.current.get(last.snapshot);
     const stillSelected = resolveSelectableIds((rememberedSelection ?? selectedIds).filter((id) => findObject(restored, id)), restored);
     setSelectedIds(stillSelected);
@@ -2891,6 +3060,7 @@ function renderPageTabs(compact = false) {
   }
 
   function updateSelected(updates) {
+    if (import.meta.env.DEV) { const seq = (window.__QPM_TRACE_SEQ__ = (window.__QPM_TRACE_SEQ__ ?? 0) + 1); console.info("[QPM_HISTORY_TRACE]", JSON.stringify({ seq, event: "updateSelected-call", selectedId, updates, current: findObject(objects, selectedId) })); }
     setObjects((current) => {
       let next = updateObjectById(current, selectedId, updates);
       const previous = findObject(current, selectedId);
@@ -2900,6 +3070,7 @@ function renderPageTabs(compact = false) {
         const content = findObject(current, previous.powerClipImageId);
         if (content) next = updateObjectById(next, content.id, mapPowerClipContentWithContainer(previous, updated, content));
       }
+      if (import.meta.env.DEV) { const seq = (window.__QPM_TRACE_SEQ__ = (window.__QPM_TRACE_SEQ__ ?? 0) + 1); console.info("[QPM_HISTORY_TRACE]", JSON.stringify({ seq, event: "updateSelected-commit", selectedId, updated: findObject(next, selectedId) })); }
       return next;
     });
   }
@@ -2910,6 +3081,15 @@ function renderPageTabs(compact = false) {
   }
 
   function applyPaletteColor(color, target = paletteTarget) {
+    if (activeTool === "interactiveFill" && interactiveFillObjectId && target === "fill" && color !== "none") {
+      const current = findFlattenedObject(objects, interactiveFillObjectId);
+      const stops = current ? getObjectGradientStops(current) : [];
+      const index = Math.max(0, Math.min(stops.length - 1, interactiveFillSelectedStop));
+      if (stops[index]) {
+        patchInteractiveFillStop(index, { color });
+        return;
+      }
+    }
     const ids = new Set(selectedIds);
     if (!ids.size) {
       if (target === "fill") setVectorFill(color === "none" ? vectorFill : color);
@@ -2925,7 +3105,7 @@ function renderPageTabs(compact = false) {
       if (!chosen) return item;
       let updates;
       if (target === "fill" && item.type === "shape") {
-        updates = color === "none" ? { fillEnabled: false } : { color, fillEnabled: true };
+        updates = color === "none" ? { fillEnabled: false } : { color, fillEnabled: true, fillMode: "solid" };
       } else if (target === "fill" && item.type === "text") {
         updates = color === "none"
           ? { color: "transparent", fillMode: "solid", fillOpacity: 0 }
@@ -3029,9 +3209,13 @@ function renderPageTabs(compact = false) {
 
   function renderColorPalette(compact = false) {
     const paletteObject = paletteFirstApplicable(paletteTarget);
-    const currentColor = paletteTarget === "outline"
+    const interactiveStop = activeTool === "interactiveFill" && paletteTarget === "fill"
+      ? interactiveFillObject()?.gradientStops?.[interactiveFillSelectedStop]
+        ?? getObjectGradientStops(interactiveFillObject() ?? {})[interactiveFillSelectedStop]
+      : null;
+    const currentColor = interactiveStop?.color ?? (paletteTarget === "outline"
       ? paletteObject?.strokeColor ?? paletteObject?.imageOutlineColor ?? selectedObject?.strokeColor ?? selectedObject?.imageOutlineColor ?? vectorStroke
-      : paletteObject?.color ?? selectedObject?.color ?? vectorFill;
+      : paletteObject?.color ?? selectedObject?.color ?? vectorFill);
     const noPaint = paletteTarget === "fill"
       ? (paletteObject ? paletteObject.fillEnabled === false || paletteObject.color === "transparent" : selectedObject?.fillEnabled === false || selectedObject?.color === "transparent")
       : (paletteObject ? paletteObject.strokeEnabled === false || paletteObject.imageOutlineEnabled === false : selectedObject?.strokeEnabled === false || selectedObject?.imageOutlineEnabled === false);
@@ -3075,6 +3259,7 @@ function renderPageTabs(compact = false) {
         <button type="button" className={paletteTarget === "fill" ? "is-active" : ""} aria-pressed={paletteTarget === "fill"} onClick={() => setPaletteTarget("fill")}>Fill</button>
         <button type="button" className={paletteTarget === "outline" ? "is-active" : ""} aria-pressed={paletteTarget === "outline"} onClick={() => setPaletteTarget("outline")}>Outline</button>
       </div>
+      {eyedropperMode === "apply" && eyedropperSampledColor && <div className="palette-sampled-color" style={{ backgroundColor: eyedropperSampledColor }} title={`Sampled: ${eyedropperSampledColor} · Click objects to apply`}><span className="sampled-color-label">Sampled</span><span className="sampled-color-hex">{eyedropperSampledColor}</span></div>}
       <div className="palette-current-color">
         <span>{paletteTarget === "fill" ? "Current fill" : "Current outline"}</span>
         <label title="Choose a custom color" style={{ backgroundColor: noPaint ? "transparent" : getDisplayColor(currentColor) }}>
@@ -3212,15 +3397,12 @@ function renderPageTabs(compact = false) {
   }
 
   function beginImageNodeDrag(event, index) {
-    if (!imageNodeEditId || (imageNodeIndex != null && !selectedImageNodeIds.includes(index))) return;
+    if (!imageNodeEditId) return;
     event.preventDefault();
     event.stopPropagation();
-    saveHistory();
-    const canvas = canvasRef.current;
-    const bounds = canvas?.getBoundingClientRect();
-    const start = bounds ? clientPointToCanvas(event.clientX, event.clientY, bounds, canvasZoom) : null;
+    const nodesToMove = selectedImageNodeIds.includes(index) ? selectedImageNodeIds : [index];
     const nodeSnapshot = {};
-    (selectedImageNodeIds.length ? selectedImageNodeIds : [index]).forEach((i) => {
+    nodesToMove.forEach((i) => {
       nodeSnapshot[String(i)] = { x: imagePolygonDraft[i].x, y: imagePolygonDraft[i].y };
     });
     dragRef.current = {
@@ -3228,8 +3410,9 @@ function renderPageTabs(compact = false) {
       id: imageNodeEditId,
       pointerId: event.pointerId,
       index,
-      startPointerX: start?.x ?? null,
-      startPointerY: start?.y ?? null,
+      historySaved: false,
+      startPointerX: event.clientX,
+      startPointerY: event.clientY,
       startPolygon: imagePolygonDraft ? imagePolygonDraft.map((point) => ({ x: point.x, y: point.y })) : null,
       nodeSnapshot,
     };
@@ -3242,12 +3425,35 @@ function renderPageTabs(compact = false) {
 
   function applyImageNodeEdit() {
     if (!imageNodeEditId || !imagePolygonDraft) return;
-    saveHistory();
     setObjects((current) => updateObjectById(current, imageNodeEditId, { imageClipPolygon: imagePolygonDraft.map((point) => ({ x: point.x, y: point.y })) }));
-    setImageNodeEditId(null);
-    setImageNodeIndex(null);
-    setImagePolygonDraft(null);
-    setSelectedImageNodeIds([]);
+  }
+
+  function getNodeMarqueeSelection(marquee) {
+    const canvas = canvasRef.current;
+    const bounds = canvas?.getBoundingClientRect();
+    if (!bounds || !marquee) return { image: [], vector: [] };
+    const left = bounds.left + Math.min(marquee.startX, marquee.currentX) / 100 * bounds.width;
+    const right = bounds.left + Math.max(marquee.startX, marquee.currentX) / 100 * bounds.width;
+    const top = bounds.top + Math.min(marquee.startY, marquee.currentY) / 100 * bounds.height;
+    const bottom = bounds.top + Math.max(marquee.startY, marquee.currentY) / 100 * bounds.height;
+    const containsCenter = (element) => {
+      const rect = element.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      return x >= left && x <= right && y >= top && y <= bottom;
+    };
+    const image = imageNodeEditId
+      ? [...document.querySelectorAll(`.canvas-control-object[data-object-id="${CSS.escape(String(imageNodeEditId))}"] .image-node`)]
+        .filter(containsCenter)
+        .map((node) => Number(node.dataset.nodeIndex))
+        .filter(Number.isFinite)
+      : [];
+    const vector = nodeEditObjectId
+      ? [...document.querySelectorAll(`.canvas-control-object[data-object-id="${CSS.escape(String(nodeEditObjectId))}"] .vector-node`)]
+        .filter(containsCenter)
+        .map((node) => `${node.dataset.pathIndex}:${node.dataset.nodeIndex}`)
+      : [];
+    return { image, vector };
   }
 
   function cancelImageNodeEdit() {
@@ -3283,36 +3489,6 @@ function renderPageTabs(compact = false) {
     setImageNodeIndex(selected.length === 1 ? selected[0] : null);
   }
 
-  function beginNodeMarquee(x, y) {
-    setNodeMarquee({ active: true, startX: x, startY: y, currentX: x, currentY: y });
-    clearImageNodeSelection();
-  }
-
-  function updateNodeMarquee(x, y) {
-    setNodeMarquee((prev) => prev ? { ...prev, currentX: x, currentY: y } : null);
-  }
-
-  function endNodeMarquee() {
-    const marquee = nodeMarquee;
-    setNodeMarquee(null);
-    if (!marquee || !imagePolygonDraft) return;
-    const left = Math.min(marquee.startX, marquee.currentX);
-    const top = Math.min(marquee.startY, marquee.currentY);
-    const right = Math.max(marquee.startX, marquee.currentX);
-    const bottom = Math.max(marquee.startY, marquee.currentY);
-    selectImageNodesInRect({ left, top, right, bottom });
-  }
-
-  function dragSelectedImageNodes(deltaX, deltaY) {
-    if (!imagePolygonDraft || selectedImageNodeIds.length === 0) return;
-    setImagePolygonDraft((prev) => prev.map((point, index) => {
-      if (selectedImageNodeIds.includes(index)) {
-        return { x: point.x + deltaX, y: point.y + deltaY };
-      }
-      return point;
-    }));
-  }
-
   function addImageNodeAtSegment(segmentIndex, t) {
     if (!imagePolygonDraft || imagePolygonDraft.length < 2) return;
     const count = imagePolygonDraft.length;
@@ -3323,7 +3499,9 @@ function renderPageTabs(compact = false) {
     const point = { x: first.x + (second.x - first.x) * t, y: first.y + (second.y - first.y) * t };
     const next = [...imagePolygonDraft];
     next.splice(toIndex, 0, point);
+    saveHistory();
     setImagePolygonDraft(next);
+    setObjects((current) => updateObjectById(current, imageNodeEditId, { imageClipPolygon: next }));
     setSelectedImageNodeIds([toIndex]);
     setImageNodeIndex(toIndex);
   }
@@ -3332,7 +3510,9 @@ function renderPageTabs(compact = false) {
     if (!imagePolygonDraft) return;
     if (imagePolygonDraft.length <= 3) return;
     const next = imagePolygonDraft.filter((_, i) => i !== index);
+    saveHistory();
     setImagePolygonDraft(next);
+    setObjects((current) => updateObjectById(current, imageNodeEditId, { imageClipPolygon: next }));
     setSelectedImageNodeIds(selectedImageNodeIds.filter((i) => i !== index && i < next.length));
     setImageNodeIndex(selectedImageNodeIds.length > 0 ? selectedImageNodeIds[0] : null);
   }
@@ -3381,33 +3561,33 @@ function renderPageTabs(compact = false) {
   }
 
   function addVectorNodeAtSegment(pathIndex, segmentIndex, t) {
-    if (!nodeEditPaths) return;
-    const path = nodeEditPaths[pathIndex];
+    const paths = findObject(objects, nodeEditObjectId)?.paths ?? nodeEditPaths;
+    if (!paths) return;
+    const path = paths[pathIndex];
     if (!path || !path.nodes || path.nodes.length < 2) return;
-    const count = path.nodes.length;
-    const fromIndex = segmentIndex % count;
-    const toIndex = (fromIndex + 1) % count;
-    const first = path.nodes[fromIndex];
-    const second = path.nodes[toIndex];
-    const point = { x: first.x + (second.x - first.x) * t, y: first.y + (second.y - first.y) * t, type: "corner", in: { x: 0, y: 0 }, out: { x: 0, y: 0 } };
-    const next = [...nodeEditPaths];
-    const nextNodes = [...path.nodes];
-    nextNodes.splice(toIndex, 0, point);
-    next[pathIndex] = { ...path, nodes: nextNodes };
+    const fromIndex = segmentIndex % path.nodes.length;
+    const result = insertNodeAtT(path.nodes, fromIndex, t);
+    const next = [...paths];
+    next[pathIndex] = { ...path, nodes: result.nodes };
+    saveHistory();
     setNodeEditPaths(next);
-    const id = pathIndex + ":" + toIndex;
+    setObjects((current) => updateObjectById(current, nodeEditObjectId, { paths: next }));
+    const id = pathIndex + ":" + result.index;
     setSelectedVectorNodeIds([id]);
     setNodeEditIndex(id);
   }
 
   function deleteVectorNodeAt(pathIndex, nodeIndex) {
-    if (!nodeEditPaths) return;
-    const path = nodeEditPaths[pathIndex];
-    if (!path || path.nodes.length <= 2) return;
-    const next = [...nodeEditPaths];
+    const paths = findObject(objects, nodeEditObjectId)?.paths ?? nodeEditPaths;
+    if (!paths) return;
+    const path = paths[pathIndex];
+    if (!path || path.nodes.length <= (path.closed ? 3 : 2)) return;
+    const next = [...paths];
     const nextNodes = path.nodes.filter((_, i) => i !== nodeIndex);
     next[pathIndex] = { ...path, nodes: nextNodes };
+    saveHistory();
     setNodeEditPaths(next);
+    setObjects((current) => updateObjectById(current, nodeEditObjectId, { paths: next }));
     setSelectedVectorNodeIds(selectedVectorNodeIds.filter((id) => {
       const parts = id.split(":");
       return !(Number(parts[0]) === pathIndex && Number(parts[1]) === nodeIndex);
@@ -4691,6 +4871,382 @@ function renderPageTabs(compact = false) {
     setActiveTool("envelope");
   }
 
+  function interactiveFillHandlesFor(object) {
+    if (!object) return null;
+    const type = object.gradientType ?? "linear";
+    const storedStart = object.gradientStart;
+    const storedEnd = object.gradientEnd;
+    const angle = storedStart && storedEnd
+      ? (Math.atan2(storedEnd.y - storedStart.y, storedEnd.x - storedStart.x) * 180 / Math.PI + 360) % 360
+      : object.gradientAngle ?? 0;
+    const stops = getObjectGradientStops(object);
+    const baseStops = stops.map((stop) => ({ offset: stop.offset, color: stop.color, opacity: stop.opacity ?? 100 }));
+if (object?.gradientType === "ellipse") {
+      const cx = Number.isFinite(object.gradientCx) ? object.gradientCx : 50;
+      const cy = Number.isFinite(object.gradientCy) ? object.gradientCy : 50;
+      const rx = object.gradientRadius ?? 70;
+      const ry = object.gradientRadiusY ?? object.gradientRadius ?? 70;
+      const radians = (angle * Math.PI) / 180;
+      const start = { x: cx, y: cy };
+      const end = { x: cx + Math.cos(radians) * rx, y: cy + Math.sin(radians) * ry };
+      return {
+        type: "ellipse",
+        cx, cy, r: rx, radiusY: ry,
+        angle,
+        stops: baseStops,
+        start,
+        end,
+        stopsPositioned: baseStops.map((stop) => ({
+          ...stop,
+          x: cx + Math.cos(radians) * rx * stop.offset / 100,
+          y: cy + Math.sin(radians) * ry * stop.offset / 100,
+        })),
+      };
+    }
+    if (gradientTypeIsRadial(object)) {
+      const cx = Number.isFinite(object.gradientCx) ? object.gradientCx : 50;
+      const cy = Number.isFinite(object.gradientCy) ? object.gradientCy : 50;
+      const radians = (angle * Math.PI) / 180;
+      const radius = object.gradientRadius ?? 70;
+      const start = { x: cx, y: cy };
+      const end = { x: cx + Math.cos(radians) * radius, y: cy + Math.sin(radians) * radius };
+      return {
+        type: "radial",
+        cx, cy, r: radius,
+        angle,
+        stops: baseStops,
+        start,
+        end,
+        stopsPositioned: baseStops.map((stop) => ({
+          ...stop,
+          x: cx + Math.cos(radians) * radius * stop.offset / 100,
+          y: cy + Math.sin(radians) * radius * stop.offset / 100,
+        })),
+      };
+    }
+    if (gradientTypeIsConic(object)) {
+      return {
+        type: "conic",
+        angle,
+        stops: baseStops,
+        start: { x: 50, y: 50 },
+        end: { x: 50, y: 50 },
+        stopsPositioned: baseStops.map((stop) => {
+          const radians = ((angle + stop.offset * 3.6) * Math.PI) / 180;
+          return { ...stop, x: 50 + Math.cos(radians) * 50, y: 50 + Math.sin(radians) * 50 };
+        }),
+      };
+    }
+    if (gradientTypeIsRectangular(object)) {
+      const radians = (angle * Math.PI) / 180;
+      const start = { x: 0 - Math.sin(radians) * 50, y: 0 + Math.cos(radians) * 50 };
+      const end = { x: 100 + Math.sin(radians) * 50, y: 100 - Math.cos(radians) * 50 };
+      return {
+        type: "rectangular",
+        angle,
+        stops: baseStops,
+        start,
+        end,
+        stopsPositioned: baseStops.map((stop) => ({
+          ...stop,
+          x: start.x + (end.x - start.x) * stop.offset / 100,
+          y: start.y + (end.y - start.y) * stop.offset / 100,
+        })),
+      };
+    }
+    const radians = (angle * Math.PI) / 180;
+    const dx = Math.cos(radians) * 50;
+    const dy = Math.sin(radians) * 50;
+    const start = storedStart ? { x: storedStart.x, y: storedStart.y } : { x: 50 - dx, y: 50 - dy };
+    const end = storedEnd ? { x: storedEnd.x, y: storedEnd.y } : { x: 50 + dx, y: 50 + dy };
+    return {
+      type: "linear",
+      angle,
+      stops: baseStops,
+      start,
+      end,
+      stopsPositioned: baseStops.map((stop) => ({
+        ...stop,
+        x: start.x + (end.x - start.x) * stop.offset / 100,
+        y: start.y + (end.y - start.y) * stop.offset / 100,
+      })),
+    };
+  }
+
+  function hexToRgb(color) {
+    if (typeof color !== "string") return null;
+    const value = color.trim().replace(/^#/, "");
+    const full = value.length === 3 ? [...value].map((c) => c + c).join("") : value;
+    if (!/^[0-9a-fA-F]{6}$/.test(full)) return null;
+    return [parseInt(full.slice(0, 2), 16), parseInt(full.slice(2, 4), 16), parseInt(full.slice(4, 6), 16)];
+  }
+
+  function mixHexColor(start, end, t) {
+    const a = hexToRgb(start);
+    const b = hexToRgb(end);
+    if (!a || !b) return end;
+    const clamped = Math.max(0, Math.min(1, t));
+    const mix = (x, y) => Math.round(x + (y - x) * clamped);
+    return `#${[mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+  }
+
+  function interpolateStopColor(stops, offset) {
+    const sorted = [...stops].sort((a, b) => a.offset - b.offset);
+    if (!sorted.length) return "#d5ad62";
+    if (offset <= sorted[0].offset) return sorted[0].color;
+    const last = sorted[sorted.length - 1];
+    if (offset >= last.offset) return last.color;
+    for (let i = 0; i < sorted.length - 1; i += 1) {
+      const a = sorted[i];
+      const b = sorted[i + 1];
+      if (offset >= a.offset && offset <= b.offset) {
+        const t = b.offset === a.offset ? 0 : (offset - a.offset) / (b.offset - a.offset);
+        const opacity = (a.opacity ?? 100) + ((b.opacity ?? 100) - (a.opacity ?? 100)) * t;
+        return { color: mixHexColor(a.color, b.color, t), opacity: Math.max(0, Math.min(100, opacity)) };
+      }
+    }
+    return last.color;
+  }
+
+  function interactiveFillStopsSorted(object) {
+    return getObjectGradientStops(object).slice().sort((a, b) => a.offset - b.offset);
+  }
+
+  function insertInteractiveFillStopAt(offset, color) {
+    if (!interactiveFillObjectId) return;
+    const current = findObject(objects, interactiveFillObjectId);
+    if (!current) return;
+    const stops = interactiveFillStopsSorted(current);
+    const clamped = Math.max(0, Math.min(100, Number(offset) || 0));
+    if (stops.some((stop) => Math.abs(stop.offset - clamped) < 0.5)) return;
+    const sampled = interpolateStopColor(stops, clamped);
+    const newStop = {
+      offset: clamped,
+      color: color ?? (sampled && typeof sampled === "object" ? sampled.color : sampled),
+      opacity: sampled && typeof sampled === "object" ? sampled.opacity : 100,
+    };
+    const next = [...stops, newStop].sort((a, b) => a.offset - b.offset);
+    updateInteractiveFillObject({ gradientStops: next });
+    setInteractiveFillSelectedStop(next.findIndex((stop) => Math.abs(stop.offset - clamped) < 0.5));
+  }
+
+  function removeInteractiveFillStopAt(index) {
+    if (!interactiveFillObjectId) return;
+    const current = findObject(objects, interactiveFillObjectId);
+    if (!current) return;
+    const stops = interactiveFillStopsSorted(current);
+    if (index <= 0 || index >= stops.length - 1) return;
+    const next = stops.filter((_, i) => i !== index);
+    updateInteractiveFillObject({ gradientStops: next });
+    setInteractiveFillSelectedStop(Math.max(0, Math.min(next.length - 1, index - 1)));
+  }
+
+  function patchInteractiveFillStop(index, patch) {
+    if (!interactiveFillObjectId) return;
+    const current = findObject(objects, interactiveFillObjectId);
+    if (!current) return;
+    const stops = interactiveFillStopsSorted(current);
+    if (index < 0 || index >= stops.length) return;
+    const next = stops.map((stop, i) => (i === index ? { ...stop, ...patch } : stop));
+    updateInteractiveFillObject({ gradientStops: next });
+    setInteractiveFillSelectedStop(index);
+  }
+
+  function setInteractiveFillMidpoint(gapIndex, value, { history = true } = {}) {
+    if (!interactiveFillObjectId) return;
+    const current = findObject(objects, interactiveFillObjectId);
+    if (!current) return;
+    const stops = interactiveFillStopsSorted(current);
+    const i = Math.max(0, Math.min(stops.length - 2, gapIndex));
+    const a = stops[i];
+    const b = stops[i + 1];
+    const target = Math.max(0, Math.min(100, Number(value) || 0));
+    const delta = target - (a.offset + b.offset) / 2;
+    const newA = Math.min(a.offset + delta, b.offset - 0.5);
+    const newB = Math.max(b.offset + delta, newA + 0.5);
+    const next = stops.map((stop, idx) => {
+      if (idx === i) return { ...stop, offset: Math.max(0, Math.min(100, newA)) };
+      if (idx === i + 1) return { ...stop, offset: Math.max(0, Math.min(100, newB)) };
+      return stop;
+    }).sort((x, y) => x.offset - y.offset);
+    updateInteractiveFillObject({ gradientStops: next }, { history });
+  }
+
+  function changeInteractiveFillType(type) {
+    if (!interactiveFillObjectId) return;
+    const current = findObject(objects, interactiveFillObjectId);
+    if (!current) return;
+    let patch = {};
+    if (type === "none") {
+      patch.fillEnabled = false;
+    } else {
+      patch.fillEnabled = true;
+      patch.gradientType = type === "ellipse" ? "ellipse" : type === "radial" ? "radial" : type === "conic" ? "conic" : type === "rectangular" ? "rectangular" : "linear";
+    }
+    updateInteractiveFillObject(patch);
+  }
+
+  function setInteractiveFillAngle(value) {
+    const current = interactiveFillObject();
+    if (!current) return;
+    const angle = ((Number(value) || 0) % 360 + 360) % 360;
+    const handles = interactiveFillHandlesFor(current);
+    const length = Math.max(1, Math.hypot(handles.end.x - handles.start.x, handles.end.y - handles.start.y));
+    const center = { x: (handles.start.x + handles.end.x) / 2, y: (handles.start.y + handles.end.y) / 2 };
+    const radians = angle * Math.PI / 180;
+    const vector = { x: Math.cos(radians) * length / 2, y: Math.sin(radians) * length / 2 };
+    updateInteractiveFillObject({ gradientAngle: angle, gradientStart: { x: center.x - vector.x, y: center.y - vector.y }, gradientEnd: { x: center.x + vector.x, y: center.y + vector.y } });
+  }
+
+  function reverseInteractiveFill() {
+    const current = interactiveFillObject();
+    if (!current) return;
+    updateInteractiveFillObject({
+      gradientReversed: !current.gradientReversed,
+      gradientStops: interactiveFillStopsSorted(current).map((stop) => ({ ...stop, offset: 100 - stop.offset })).sort((a, b) => a.offset - b.offset),
+    });
+  }
+
+  function setInteractiveFillLength(value) {
+    const current = interactiveFillObject();
+    if (!current) return;
+    const handles = interactiveFillHandlesFor(current);
+    const length = Math.max(1, Math.min(300, Number(value) || 1));
+    const angle = (handles.angle * Math.PI) / 180;
+    const center = { x: (handles.start.x + handles.end.x) / 2, y: (handles.start.y + handles.end.y) / 2 };
+    const vector = { x: Math.cos(angle) * length / 2, y: Math.sin(angle) * length / 2 };
+    updateInteractiveFillObject({ gradientStart: { x: center.x - vector.x, y: center.y - vector.y }, gradientEnd: { x: center.x + vector.x, y: center.y + vector.y } });
+  }
+
+  function addInteractiveFillStop() {
+    const current = findObject(objects, interactiveFillObjectId);
+    if (!current) return;
+    const stops = interactiveFillStopsSorted(current);
+    if (stops.length < 2) return;
+    const gap = stops.length > 2 ? Math.floor(stops.length / 2) - 1 : 0;
+    insertInteractiveFillStopAt((stops[gap].offset + stops[gap + 1].offset) / 2);
+  }
+
+  function interactiveFillObject() {
+    return findFlattenedObject(objects, interactiveFillObjectId);
+  }
+
+  function interactiveFillTypeValue() {
+    const obj = interactiveFillObject();
+    if (!obj || obj.fillEnabled === false) return "none";
+    const type = obj.gradientType ?? "linear";
+    return ["linear", "ellipse", "radial", "conic", "rectangular"].includes(type) ? type : "linear";
+  }
+
+  function interactiveFillAxisEndpoints(handles) {
+    if (!handles) return null;
+    if (handles.type === "radial" || handles.type === "ellipse") {
+      const rad = ((handles.angle ?? 0) * Math.PI) / 180;
+      const r = handles.r ?? 70;
+      const ry = handles.type === "ellipse" ? handles.radiusY ?? r : r;
+      return { x1: handles.cx, y1: handles.cy, x2: handles.cx + Math.cos(rad) * r, y2: handles.cy + Math.sin(rad) * ry };
+    }
+    if (handles.type === "conic") {
+      const rad = ((handles.angle ?? 0) * Math.PI) / 180;
+      return { x1: 50, y1: 50, x2: 50 + Math.cos(rad) * 50, y2: 50 + Math.sin(rad) * 50 };
+    }
+    return { x1: handles.start.x, y1: handles.start.y, x2: handles.end.x, y2: handles.end.y };
+  }
+
+  function interactiveFillOffsetFromPoint(event, object, handles) {
+    const point = interactiveFillPointFromEvent(event, object);
+    if (!point || !handles) return null;
+    if (handles.type === "radial" || handles.type === "ellipse") {
+      const cx = Number.isFinite(object.gradientCx) ? object.gradientCx : 50;
+      const cy = Number.isFinite(object.gradientCy) ? object.gradientCy : 50;
+      const r = object.gradientRadius ?? 70;
+      const ry = handles.type === "ellipse" ? object.gradientRadiusY ?? r : r;
+      const normalizedDistance = Math.hypot((point.x - cx) / r, (point.y - cy) / ry);
+      return Math.max(0, Math.min(100, normalizedDistance * 100));
+    }
+    if (handles.type === "conic") {
+      const angle = Math.atan2(point.y - 50, point.x - 50) * 180 / Math.PI;
+      const base = ((handles.angle ?? 0) % 360 + 360) % 360;
+      let diff = angle - base;
+      diff = ((diff % 360) + 360) % 360;
+      return Math.max(0, Math.min(100, (diff / 360) * 100));
+    }
+    const dx = handles.end.x - handles.start.x;
+    const dy = handles.end.y - handles.start.y;
+    const len2 = dx * dx + dy * dy;
+    if (len2 < 1e-6) return null;
+    const t = ((point.x - handles.start.x) * dx + (point.y - handles.start.y) * dy) / len2;
+    return Math.max(0, Math.min(100, t * 100));
+  }
+
+  function interactiveFillMidpoints(handles) {
+    if (!handles) return [];
+    const stops = handles.stops ?? [];
+    const result = [];
+    for (let i = 0; i < stops.length - 1; i += 1) {
+      const offset = (stops[i].offset + stops[i + 1].offset) / 2;
+      let x = 50;
+      let y = 50;
+      if (handles.type === "radial" || handles.type === "ellipse") {
+        const rad = ((handles.angle ?? 0) * Math.PI) / 180;
+        const r = handles.r ?? 70;
+        x = handles.cx + Math.cos(rad) * r * offset / 100;
+        const ry = handles.type === "ellipse" ? handles.radiusY ?? r : r;
+        y = handles.cy + Math.sin(rad) * ry * offset / 100;
+      } else if (handles.type === "conic") {
+        const rad = ((handles.angle ?? 0) + offset * 3.6) * Math.PI / 180;
+        x = 50 + Math.cos(rad) * 50;
+        y = 50 + Math.sin(rad) * 50;
+      } else {
+        x = handles.start.x + (handles.end.x - handles.start.x) * offset / 100;
+        y = handles.start.y + (handles.end.y - handles.start.y) * offset / 100;
+      }
+      result.push({ index: i, offset, x, y });
+    }
+    return result;
+  }
+
+  function activateInteractiveFillTool() {
+    if (!selectedObject) {
+      setInteractiveFillObjectId(null);
+      setInteractiveFillHandles(null);
+      setActiveTool("interactiveFill");
+      setVectorMessage("Drag across a text or vector object to create an editable linear gradient.");
+      return;
+    }
+    if (selectedObject.type === "image") {
+      setVectorMessage("Interactive Fill works on text, shapes, and custom vectors. Select such an object first.");
+      return;
+    }
+    const hasGradient = Array.isArray(selectedObject.gradientStops) && selectedObject.gradientStops.length >= 2;
+    const patch = {};
+    if (!hasGradient) {
+      patch.fillMode = "gradient";
+      patch.gradientType = selectedObject.gradientType ?? "linear";
+      patch.gradientStops = getObjectGradientStops(selectedObject);
+      if (selectedObject.fillEnabled === false) patch.fillEnabled = true;
+    }
+    if (Object.keys(patch).length) {
+      saveHistory();
+      const next = objects.map((object) => (object.id === selectedObject.id ? { ...object, ...patch } : object));
+      setObjects(next);
+    }
+    setInteractiveFillObjectId(selectedObject.id);
+    setInteractiveFillHandles(interactiveFillHandlesFor({ ...selectedObject, ...patch }));
+    setActiveTool("interactiveFill");
+  }
+
+  function updateInteractiveFillObject(patch, { history = true } = {}) {
+    if (!interactiveFillObjectId) return;
+    const current = findFlattenedObject(objects, interactiveFillObjectId);
+    if (!current) return;
+    if (history) saveHistory();
+    const next = updateObjectById(objects, interactiveFillObjectId, patch);
+    setObjects(next);
+    const updated = findFlattenedObject(next, interactiveFillObjectId);
+    if (updated) setInteractiveFillHandles(interactiveFillHandlesFor(updated));
+  }
+
   function beginEnvelopeHandle(event, object, index) {
     event.preventDefault();
     event.stopPropagation();
@@ -4698,6 +5254,111 @@ function renderPageTabs(compact = false) {
     saveHistory();
     envelopeDragRef.current = { id: object.id, index, sourcePaths: envelopeSourceRef.current?.id === object.id ? envelopeSourceRef.current.paths : object.paths };
     dragRef.current = { type: "envelope", pointerId: event.pointerId };
+  }
+
+  function interactiveFillPointFromEvent(event, object) {
+    const bounds = canvasRef.current?.getBoundingClientRect();
+    if (!bounds?.width || !bounds?.height) return null;
+    const pageX = (event.clientX - bounds.left) / bounds.width * dimensions.width;
+    const pageY = (event.clientY - bounds.top) / bounds.height * dimensions.height;
+    const centerX = (object.x ?? 50) * dimensions.width / 100;
+    const centerY = (object.y ?? 50) * dimensions.height / 100;
+    const width = (object.width ?? 38) * dimensions.width / 100;
+    const height = (object.height ?? 38) * dimensions.height / 100;
+    const pivotX = (object.pivotX ?? 50) / 100;
+    const pivotY = (object.pivotY ?? 50) / 100;
+    const pivotDocX = centerX + (pivotX - 0.5) * width;
+    const pivotDocY = centerY + (pivotY - 0.5) * height;
+    const radians = ((object.rotation ?? 0) * Math.PI) / 180;
+    const dx = pageX - pivotDocX;
+    const dy = pageY - pivotDocY;
+    const localDocX = pivotDocX + dx * Math.cos(radians) + dy * Math.sin(radians) - centerX;
+    const localDocY = pivotDocY - dx * Math.sin(radians) + dy * Math.cos(radians) - centerY;
+    const unflippedX = localDocX * (object.flipHorizontal ? -1 : 1);
+    const unflippedY = localDocY * (object.flipVertical ? -1 : 1);
+    return {
+      x: Math.max(-200, Math.min(300, (unflippedX / width + 0.5) * 100)),
+      y: Math.max(-200, Math.min(300, (unflippedY / height + 0.5) * 100)),
+    };
+  }
+
+  function objectElementBounds(object) {
+    const element = canvasRef.current?.querySelector(`.canvas-control-object[data-object-id="${CSS.escape(String(object.id))}"]`);
+    if (element) {
+      const canvasRect = canvasRef.current.getBoundingClientRect();
+      const elRect = element.getBoundingClientRect();
+      // Return the object's content box relative to the canvas in page percentages.
+      return {
+        left: elRect.left - canvasRect.left,
+        top: elRect.top - canvasRect.top,
+        width: elRect.width,
+        height: elRect.height,
+      };
+    }
+    return { left: 0, top: 0, width: canvasRef.current?.clientWidth ?? 1, height: canvasRef.current?.clientHeight ?? 1 };
+  }
+
+  function beginInteractiveFillHandleDrag(event, object, handle) {
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    interactiveFillDragRef.current = { id: object.id, handle, moved: false, startX: event.clientX, startY: event.clientY };
+    dragRef.current = { type: "interactive-fill-handle", pointerId: event.pointerId, handle };
+  }
+
+  function beginInteractiveFillCreate(event, object) {
+    if (!object || object.locked || (object.type !== "shape" && object.type !== "text")) return;
+    const point = interactiveFillPointFromEvent(event, object);
+    if (!point) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const stops = object.fillMode === "gradient" ? getObjectGradientStops(object) : [
+      { offset: 0, color: object.color ?? "#d5ad62", opacity: object.fillOpacity ?? 100 },
+      { offset: 100, color: object.gradientColor2 ?? "#17352c", opacity: 100 },
+    ];
+    const patch = {
+      fillEnabled: true,
+      fillMode: "gradient",
+      gradientType: "linear",
+      gradientStops: stops,
+      gradientStart: { ...point },
+      gradientEnd: { ...point },
+      gradientAngle: 0,
+    };
+    saveHistory(serializeObjectSnapshot(objects));
+    setObjects((current) => updateObjectById(current, object.id, patch));
+    setSelectedId(object.id);
+    setSelectedIds([object.id]);
+    setInteractiveFillObjectId(object.id);
+    setInteractiveFillSelectedStop(0);
+    setInteractiveFillHandles(interactiveFillHandlesFor({ ...object, ...patch }));
+    interactiveFillDragRef.current = { id: object.id, kind: "create", moved: true };
+    dragRef.current = { type: "interactive-fill-create", pointerId: event.pointerId };
+  }
+
+  function beginInteractiveFillStopDrag(event, object, index) {
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    interactiveFillDragRef.current = { id: object.id, kind: "stop", index, moved: false, startX: event.clientX, startY: event.clientY };
+    dragRef.current = { type: "interactive-fill-stop", pointerId: event.pointerId, index };
+    setInteractiveFillSelectedStop(index);
+  }
+
+  function beginInteractiveFillMidpointDrag(event, object, gapIndex) {
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    interactiveFillDragRef.current = { id: object.id, kind: "midpoint", index: gapIndex, moved: false, startX: event.clientX, startY: event.clientY };
+    dragRef.current = { type: "interactive-fill-midpoint", pointerId: event.pointerId, index: gapIndex };
+  }
+
+  function startInteractiveFillHistoryOnMove(event, data) {
+    if (data.moved) return true;
+    if (Math.hypot(event.clientX - data.startX, event.clientY - data.startY) < 2) return false;
+    saveHistory();
+    data.moved = true;
+    return true;
   }
 
   function addFlower(src) {
@@ -5094,6 +5755,110 @@ function renderPageTabs(compact = false) {
       }
     });
     return parts.filter(Boolean).join(" ");
+  }
+
+  function objectSmartFillPaths(object) {
+    const geometry = objectPolygonGeometry(object);
+    if (!geometry || !geometry.length) return null;
+    const paths = [];
+    for (const polygon of geometry) {
+      for (const ring of polygon) {
+        if (!Array.isArray(ring) || ring.length < 3) continue;
+        const path = ring.slice(0, -1).map(([x, y]) => ({
+          x: (x / dimensions.width) * 100,
+          y: (y / dimensions.height) * 100,
+        }));
+        if (path.length >= 3) paths.push(path);
+      }
+    }
+    return paths.length ? paths : null;
+  }
+
+  function objectSmartFillGeometryInPagePercentages(object) {
+    if (object.type === "image") return objectSmartFillPaths(object);
+    if (object.type !== "shape") return null;
+    return objectSmartFillPaths(object);
+  }
+
+  function smartFillSourcePaths() {
+    const paths = [];
+    for (const object of objects) {
+      if (object.locked) continue;
+      if (object.type === "image") {
+        const imagePaths = objectSmartFillPaths(object);
+        if (imagePaths) paths.push(...imagePaths);
+        continue;
+      }
+      if (object.type !== "shape") continue;
+      const objectPaths = objectSmartFillPaths(object);
+      if (objectPaths) paths.push(...objectPaths);
+    }
+    return paths;
+  }
+
+  function pointInRing(point, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const xi = ring[i].x;
+      const yi = ring[i].y;
+      const xj = ring[j].x;
+      const yj = ring[j].y;
+      const intersects = ((yi > point.y) !== (yj > point.y))
+        && (point.x < ((xj - xi) * (point.y - yi)) / (yj - yi) + xi);
+      if (intersects) inside = !inside;
+    }
+    return inside;
+  }
+
+  function findSmartFillFace(faces, point) {
+    return faces.find((ring) => pointInRing(point, ring)) ?? null;
+  }
+
+  function createSmartFillObject(face, options) {
+    // `face` is in page percentages (0-100) with no closing duplicate (the
+    // half-edge traversal breaks before re-pushing the start vertex). Close the
+    // ring here so `geometryToCustomVector`'s `ring.slice(0, -1)` removes the
+    // duplicate instead of dropping the last vertex (which would collapse a
+    // four-corner face into a triangle with a diagonal closing edge).
+    const closedFace = [...face, face[0]];
+    const geometry = [[closedFace.map((point) => [
+      (point.x / 100) * dimensions.width,
+      (point.y / 100) * dimensions.height,
+    ])]];
+    const created = createVectorFromGeometry(geometry, {
+      color: options.fillColor,
+      fillEnabled: options.fillEnabled,
+      strokeEnabled: options.outlineEnabled,
+      strokeColor: options.outlineColor,
+      strokeWidth: options.outlineWidth,
+      fillOpacity: 100,
+      strokeOpacity: 100,
+      strokeLineJoin: "sharp",
+      opacity: 100,
+      canvasWidth: dimensions.width,
+      canvasHeight: dimensions.height,
+      fillRule: "evenodd",
+    });
+    created.id = nextObjectId("shape");
+    created.smartFill = true;
+    return created;
+  }
+
+  function computeSmartFillFaces(point) {
+    return findSmartFillFace(smartFillFaces, point);
+  }
+
+  function performSmartFill(point) {
+    const face = computeSmartFillFaces(point);
+    if (!face) {
+      setVectorMessage("Smart Fill found no enclosed region at that location.");
+      return;
+    }
+    const options = smartFillOptions;
+    const created = createSmartFillObject(face, options);
+    const next = [...objects, created];
+    commitVectorOperation(next, [], [created.id]);
+    setVectorMessage("Smart Fill created a new editable vector from the enclosed region. Original objects were left unchanged.");
   }
 
   function objectCurveBooleanInput(object) {
@@ -5736,7 +6501,236 @@ function renderPageTabs(compact = false) {
     beginGuidelineDrag({ axis }, event, "ruler");
   }
 
+  function performEyedropperSample(event) {
+    const canvas = canvasRef.current;
+    const bounds = canvas?.getBoundingClientRect();
+    const workspaceBounds = canvasWrapRef.current?.getBoundingClientRect();
+    if (!bounds?.width || !bounds.height || !workspaceBounds
+      || event.clientX < workspaceBounds.left || event.clientX >= workspaceBounds.right
+      || event.clientY < workspaceBounds.top || event.clientY >= workspaceBounds.bottom) return;
+    const mode = activeTool;
+    const pointerX = event.clientX;
+    const pointerY = event.clientY;
+    const onPage = pointerX >= bounds.left && pointerX < bounds.right && pointerY >= bounds.top && pointerY < bounds.bottom;
+    const isShiftSample = event.shiftKey && eyedropperMode === "apply";
+    const pointerPage = clientPointToPagePercent(pointerX, pointerY, bounds);
+    const sourceHit = pointerPage ? findEyedropperObjectAtPoint(pointerPage, pointerX, pointerY, bounds, "sample") : null;
+    const source = sourceHit?.object ?? null;
+
+    if (eyedropperMode === "sample" || isShiftSample) {
+      if (mode === "gradientEyedropper" && source && (source.type === "text" || source.type === "shape") && source.fillMode === "gradient") {
+        setEyedropperSampledGradient({
+          gradientColor1: source.gradientColor1 ?? source.color ?? "#000000",
+          gradientColor2: source.gradientColor2 ?? source.color ?? "#000000",
+          gradientColor3: source.gradientColor3,
+          gradientColor3Enabled: Boolean(source.gradientColor3Enabled),
+          gradientAngle: source.gradientAngle ?? 0,
+          gradientType: source.gradientType ?? "linear",
+          gradientStops: source.gradientStops,
+        });
+        setEyedropperSampledColor(source.gradientColor1 ?? source.color ?? "#000000");
+        setEyedropperMode("apply");
+        return;
+      }
+      if (!onPage) {
+        if (!source) return;
+        const sampledPaint = sampleEyedropperObject(source, event);
+        if (!sampledPaint) return;
+        setEyedropperSampledColor(sampledPaint.color);
+        setEyedropperSampledGradient(null);
+        setEyedropperMode("apply");
+        return;
+      }
+      downloadPoster("png", { mode: "poster", color: "#ffffff", scope: "page" }, (rendered) => {
+        try {
+          const pixel = rendered.getContext("2d", { willReadFrequently: true }).getImageData(
+            Math.min(rendered.width - 1, Math.max(0, Math.floor((pointerX - bounds.left) / bounds.width * rendered.width))),
+            Math.min(rendered.height - 1, Math.max(0, Math.floor((pointerY - bounds.top) / bounds.height * rendered.height))), 1, 1,
+          ).data;
+          if (pixel[3] === 0) return;
+          const hex = `#${[pixel[0], pixel[1], pixel[2]].map((value) => value.toString(16).padStart(2, "0")).join("")}`;
+          setEyedropperSampledColor(hex);
+          setEyedropperSampledGradient(null);
+          setEyedropperMode("apply");
+        } catch (error) {
+          window.alert(`Color sampling failed: ${error.message || "The rendered page is not readable."}`);
+        }
+      }, (error) => window.alert(error.message), true);
+      return;
+    }
+
+    if (eyedropperMode === "apply" && source) {
+      // The apply target follows the click location (over the visible stroke ->
+      // outline, inside -> fill) rather than the palette Fill/Outline toggle, so
+      // a single sample can be applied to either region by clicking it directly.
+      const target = sourceHit?.target ?? null;
+      if (!target) return;
+      if (mode === "gradientEyedropper" && eyedropperSampledGradient && target === "fill" && (source.type === "text" || source.type === "shape")) {
+        applyGradientToObjectById(source.id, eyedropperSampledGradient);
+      } else {
+        const color = eyedropperSampledColor ?? "#000000";
+        applyColorToObjectById(source.id, color, target);
+      }
+    }
+  }
+
+  function applyGradientToObjectById(id, gradient) {
+    const current = objectsRef.current;
+    const target = findFlattenedObject(current, id);
+    if (!target) return;
+    saveHistory(serializeObjectSnapshot(current));
+    setObjects((latest) => updateObjectById(latest, id, { ...gradient, fillMode: "gradient", fillEnabled: true }));
+  }
+
+  function sampleEyedropperObject(object, event) {
+    const requested = findEyedropperObjectAtPoint(
+      clientPointToPagePercent(event.clientX, event.clientY, canvasRef.current?.getBoundingClientRect()),
+      event.clientX,
+      event.clientY,
+      canvasRef.current?.getBoundingClientRect(),
+      "sample",
+    );
+    if (!requested) return null;
+    const { target } = requested;
+    if (target === "outline") return { color: object.type === "image" ? object.imageOutlineColor : object.strokeColor };
+    if (object.fillMode === "gradient") {
+      const handles = interactiveFillHandlesFor(object);
+      const offset = interactiveFillOffsetFromPoint(event, object, handles);
+      if (offset != null) {
+        const sampled = interpolateStopColor(getObjectGradientStops(object), offset);
+        return { color: typeof sampled === "string" ? sampled : sampled.color };
+      }
+      return { color: object.gradientColor1 ?? object.color ?? "#000000" };
+    }
+    return { color: object.type === "image" ? "#ffffff" : object.color ?? "#000000" };
+  }
+
+  function findEyedropperObjectAtPoint(pagePoint, pointerX, pointerY, bounds, requestedTarget) {
+    const point = { x: pagePoint.x * dimensions.width / 100, y: pagePoint.y * dimensions.height / 100 };
+    const scaleX = bounds.width / dimensions.width;
+    const scaleY = bounds.height / dimensions.height;
+    const distanceToSegment = (a, b) => {
+      const ax = bounds.left + a[0] * scaleX;
+      const ay = bounds.top + a[1] * scaleY;
+      const bx = bounds.left + b[0] * scaleX;
+      const by = bounds.top + b[1] * scaleY;
+      const dx = bx - ax;
+      const dy = by - ay;
+      const lengthSquared = dx * dx + dy * dy;
+      const t = lengthSquared ? Math.max(0, Math.min(1, ((pointerX - ax) * dx + (pointerY - ay) * dy) / lengthSquared)) : 0;
+      return Math.hypot(pointerX - ax - t * dx, pointerY - ay - t * dy);
+    };
+    const pointInPolygon = (ring) => {
+      let inside = false;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const [xi, yi] = ring[i];
+        const [xj, yj] = ring[j];
+        if ((yi > point.y) !== (yj > point.y) && point.x < ((xj - xi) * (point.y - yi)) / (yj - yi) + xi) inside = !inside;
+      }
+      return inside;
+    };
+    const candidates = renderableObjects;
+    for (let index = candidates.length - 1; index >= 0; index -= 1) {
+      const object = candidates[index];
+      if (object.locked || !["shape", "text", "image"].includes(object.type)) continue;
+      let polygons = [];
+      try { polygons = objectPolygonGeometry(object) ?? []; } catch { /* malformed or unavailable geometry is skipped */ }
+      let inside = false;
+      let edgeDistance = Infinity;
+      for (const polygon of polygons) {
+        let polygonInside = false;
+        for (const ring of polygon) {
+          if (ring.length < 2) continue;
+          if (pointInPolygon(ring)) polygonInside = !polygonInside;
+          for (let i = 1; i < ring.length; i += 1) edgeDistance = Math.min(edgeDistance, distanceToSegment(ring[i - 1], ring[i]));
+          if (ring.length > 2) edgeDistance = Math.min(edgeDistance, distanceToSegment(ring.at(-1), ring[0]));
+        }
+        inside ||= polygonInside;
+      }
+      if (object.type === "text" && !polygons.length) {
+        const left = (object.x - (object.width ?? 38) / 2) * dimensions.width / 100;
+        const top = (object.y - (object.height ?? 12) / 2) * dimensions.height / 100;
+        inside = point.x >= left && point.x <= left + (object.width ?? 38) * dimensions.width / 100
+          && point.y >= top && point.y <= top + (object.height ?? 12) * dimensions.height / 100;
+      }
+      if (!inside && !Number.isFinite(edgeDistance)) continue;
+      const strokeEnabled = object.type === "image" ? object.imageOutlineEnabled : object.strokeEnabled;
+      const strokeWidth = Math.max(0, Number(object.type === "image" ? object.imageOutlineWidth ?? 2 : object.strokeWidth ?? 2));
+      const nativeStrokeHit = strokeEnabled && thisPointHitsRenderedSvgStroke(object, pointerX, pointerY);
+      const screenHalfWidth = object.type === "image"
+        ? strokeWidth * Math.min(scaleX, scaleY) / 2
+        : strokeWidth / 2;
+      const geometricStrokeHit = strokeEnabled && strokeWidth > 0 && edgeDistance <= screenHalfWidth + 2;
+      const missingOutlineEdgeHit = requestedTarget === "outline" && (!strokeEnabled || strokeWidth <= 0)
+        && edgeDistance <= 4;
+      const strokeHit = nativeStrokeHit || geometricStrokeHit || missingOutlineEdgeHit;
+      const fillEnabled = object.type === "image" || object.type === "text" || object.fillEnabled !== false;
+      if ((requestedTarget === "outline" || requestedTarget === "sample") && strokeHit) return { object, target: "outline" };
+      if (requestedTarget === "fill" && inside && object.type !== "image" && !strokeHit) return { object, target: "fill" };
+      if (requestedTarget === "sample" && inside && fillEnabled) return { object, target: "fill" };
+      // The topmost visible object owns the pointer even when its clicked
+      // region does not match the active Fill/Outline target.
+      if (inside || strokeHit) return { object, target: null };
+    }
+    return null;
+  }
+
+  function thisPointHitsRenderedSvgStroke(object, clientX, clientY) {
+    const wrapper = canvasRef.current?.querySelector(`.canvas-control-object[data-object-id="${CSS.escape(String(object.id))}"]`);
+    if (!wrapper) return false;
+    const elements = wrapper.querySelectorAll(".canvas-vector-shape path, .canvas-vector-shape rect, .canvas-vector-shape ellipse, .canvas-vector-shape polygon, .canvas-vector-shape line, .canvas-vector-shape polyline");
+    for (const element of elements) {
+      const style = window.getComputedStyle(element);
+      if (style.stroke === "none" || style.strokeOpacity === "0" || Number(style.strokeWidth) <= 0) continue;
+      if (typeof element.isPointInStroke !== "function" || typeof element.getScreenCTM !== "function") continue;
+      try {
+        const matrix = element.getScreenCTM();
+        if (!matrix) continue;
+        const screenPoint = element.ownerSVGElement.createSVGPoint();
+        screenPoint.x = clientX;
+        screenPoint.y = clientY;
+        if (element.isPointInStroke(screenPoint.matrixTransform(matrix.inverse()))) return true;
+      } catch {
+        // Fall back to flattened document-space distance when an SVG transform is unavailable.
+      }
+    }
+    return false;
+  }
+
+  function applyColorToObjectById(id, color, target) {
+    const current = objectsRef.current;
+    const source = findFlattenedObject(current, id);
+    if (!source) return;
+    const updated = applyColorUpdate(source, color, target);
+    if (updated === source) return;
+    const updates = Object.fromEntries(Object.entries(updated).filter(([key, value]) => value !== source[key]));
+    if (!Object.keys(updates).length) return;
+    saveHistory(serializeObjectSnapshot(current));
+    setObjects((latest) => updateObjectById(latest, id, updates));
+  }
+
+  function applyColorUpdate(item, color, target) {
+    if (target === "fill" && item.type === "shape") {
+      return { ...item, color, fillEnabled: true, fillMode: "solid" };
+    } else if (target === "fill" && item.type === "text") {
+      return { ...item, color, fillMode: "solid", fillOpacity: 100 };
+    } else if (target === "outline" && item.type === "image") {
+      return { ...item, imageOutlineColor: color, imageOutlineEnabled: true };
+    } else if (target === "outline" && (item.type === "shape" || item.type === "text")) {
+      return { ...item, strokeColor: color, strokeEnabled: true };
+    }
+    return item;
+  }
+
   function handleWorkspacePointerDownCapture(event) {
+    if (activeTool === "eyedropper" || activeTool === "gradientEyedropper") {
+      if (event.button === 0 || event.pointerType === "touch") {
+        event.preventDefault();
+        event.stopPropagation();
+        performEyedropperSample(event);
+      }
+      return;
+    }
     if (guidePlacementAxis && !event.target.closest(".workspace-ruler")) {
       if (event.button !== 0 && event.pointerType !== "touch") return;
       event.preventDefault();
@@ -5751,6 +6745,14 @@ function renderPageTabs(compact = false) {
       event.stopPropagation();
       beginCanvasPointer(event, true);
       return;
+    }
+    if (activeTool === "interactiveFill") {
+      if (event.target.closest?.(".interactive-fill-overlay")) return;
+      if (event.target.closest?.(".canvas-control-object")) {
+        event.stopPropagation();
+        beginCanvasPointer(event, true);
+        return;
+      }
     }
     beginCanvasPointer(event);
   }
@@ -5826,12 +6828,26 @@ function renderPageTabs(compact = false) {
       }
       return;
     }
+    if (activeTool === "interactiveFill") {
+      const targetId = event.target.closest?.(".canvas-control-object")?.dataset?.objectId;
+      const targetObject = targetId ? findFlattenedObject(objects, targetId) : null;
+      if (targetObject) beginInteractiveFillCreate(event, targetObject);
+      return;
+    }
     if (["rectangle", "ellipse", "polygon", "knife"].includes(activeTool)) {
       event.currentTarget.setPointerCapture(event.pointerId);
       const startSnap = activeTool === "knife" ? { dx: 0, dy: 0 } : runSnap([point], new Set(), { includeGrid: true });
       const startPoint = { x: point.x + startSnap.dx, y: point.y + startSnap.dy };
       setShapeDraftState({ tool: activeTool, start: startPoint, point: startPoint, keepSquare: event.shiftKey || event.ctrlKey || event.metaKey });
       dragRef.current = { type: "shape-draw", pointerId: event.pointerId };
+      return;
+    }
+    if (activeTool === "smartFill") {
+      event.currentTarget.setPointerCapture(event.pointerId);
+      const startSnap = runSnap([point], new Set(), { includeGrid: true });
+      const startPoint = { x: point.x + startSnap.dx, y: point.y + startSnap.dy };
+      setShapeDraftState({ tool: "smartFill", start: startPoint, point: startPoint });
+      dragRef.current = { type: "smart-fill", pointerId: event.pointerId };
       return;
     }
     if (activeTool === "freehand") {
@@ -5868,10 +6884,12 @@ function renderPageTabs(compact = false) {
     }
     if (activeTool === "node" && !event.target.closest(".canvas-object") && !event.target.closest(".vector-node-overlay") && !event.target.closest(".image-node")) {
       event.currentTarget.setPointerCapture(event.pointerId);
-      setNodeMarquee({ active: true, startX: point.x, startY: point.y, currentX: point.x, currentY: point.y });
-      clearImageNodeSelection();
-      setSelectedVectorNodeIds([]);
-      setNodeEditIndex(null);
+      setNodeMarquee({ active: true, startX: point.x, startY: point.y, currentX: point.x, currentY: point.y, additive: event.shiftKey, initialImageNodeIds: selectedImageNodeIds, initialVectorNodeIds: selectedVectorNodeIds });
+      if (!event.shiftKey) {
+        clearImageNodeSelection();
+        setSelectedVectorNodeIds([]);
+        setNodeEditIndex(null);
+      }
       return;
     }
     if (activeTool === "select" && !event.target.closest(".canvas-object")) {
@@ -5973,6 +6991,17 @@ function renderPageTabs(compact = false) {
       setCanvasViewOffset(clampCanvasViewOffset({ x: drag.offset.x + event.clientX - drag.startX, y: drag.offset.y + event.clientY - drag.startY }));
       return;
     }
+    if (drag?.type === "smart-fill" && shapeDraftRef.current?.tool === "smartFill") {
+      const point = getCanvasPoint(event);
+      if (point) {
+        const draft = shapeDraftRef.current;
+        const nextPoint = { x: point.x, y: point.y };
+        setShapeDraftState({ ...draft, point: nextPoint });
+        const face = computeSmartFillFaces(nextPoint);
+        setSmartFillPreview(face ? { ring: face } : null);
+      }
+      return;
+    }
     if (drag?.type === "shape-draw" && shapeDraftRef.current && event.buttons) {
       const point = getCanvasPoint(event);
       if (point) {
@@ -6001,7 +7030,7 @@ function renderPageTabs(compact = false) {
     }
     if (drag?.type === "envelope" && event.buttons && envelopeDragRef.current) {
       const data = envelopeDragRef.current;
-      const object = findObject(objects, data.id);
+      const object = findFlattenedObject(objects, data.id);
       if (!object) return;
       const canvasBounds = canvasRef.current.getBoundingClientRect();
       const centerX = canvasBounds.left + object.x / 100 * canvasBounds.width;
@@ -6020,10 +7049,74 @@ function renderPageTabs(compact = false) {
       setObjects((current) => updateObjectById(current, data.id, { paths: deformVectorPaths(data.sourcePaths, nextEnvelope) }));
       return;
     }
+    if (drag?.type === "interactive-fill-handle" && event.buttons && interactiveFillDragRef.current) {
+      const data = interactiveFillDragRef.current;
+      if (!startInteractiveFillHistoryOnMove(event, data)) return;
+      const object = findFlattenedObject(objects, data.id);
+      if (!object) return;
+      const point = interactiveFillPointFromEvent(event, object);
+      if (!point) return;
+      const handles = interactiveFillHandlesFor(object);
+      let patch = {};
+      if (data.handle === "start" || data.handle === "end") {
+        const start = data.handle === "start" ? point : handles.start;
+        const end = data.handle === "end" ? point : handles.end;
+        patch.gradientStart = { ...start };
+        patch.gradientEnd = { ...end };
+        patch.gradientAngle = Math.round((((Math.atan2(end.y - start.y, end.x - start.x) * 180 / Math.PI) + 360) % 360) * 10) / 10;
+      } else if (data.handle === "center") {
+        patch.gradientCx = point.x;
+        patch.gradientCy = point.y;
+      }
+      if (Object.keys(patch).length) updateInteractiveFillObject(patch, { history: false });
+      return;
+    }
+    if (drag?.type === "interactive-fill-create" && event.buttons && interactiveFillDragRef.current) {
+      const data = interactiveFillDragRef.current;
+      const object = findFlattenedObject(objects, data.id);
+      if (!object) return;
+      const point = interactiveFillPointFromEvent(event, object);
+      if (!point) return;
+      const start = object.gradientStart ?? point;
+      const angle = (Math.atan2(point.y - start.y, point.x - start.x) * 180 / Math.PI + 360) % 360;
+      updateInteractiveFillObject({ gradientEnd: { ...point }, gradientAngle: angle }, { history: false });
+      return;
+    }
+    if (drag?.type === "interactive-fill-stop" && event.buttons && interactiveFillDragRef.current) {
+      const data = interactiveFillDragRef.current;
+      if (!startInteractiveFillHistoryOnMove(event, data)) return;
+      const object = findFlattenedObject(objects, data.id);
+      if (!object) return;
+      const handles = interactiveFillHandlesFor(object);
+      const offset = interactiveFillOffsetFromPoint(event, object, handles);
+      if (offset == null) return;
+      const stops = [...(object.gradientStops ?? getObjectGradientStops(object))];
+      if (stops[data.index]) {
+        stops[data.index] = { ...stops[data.index], offset: Math.round(offset * 10) / 10 };
+      } else {
+        stops[data.index] = { offset: Math.round(offset * 10) / 10, color: object.gradientColor1 ?? "#e7c36f", opacity: 100 };
+      }
+      updateInteractiveFillObject({ gradientStops: stops }, { history: false });
+      setInteractiveFillSelectedStop(data.index);
+      return;
+    }
+    if (drag?.type === "interactive-fill-midpoint" && event.buttons && interactiveFillDragRef.current) {
+      const data = interactiveFillDragRef.current;
+      if (!startInteractiveFillHistoryOnMove(event, data)) return;
+      const object = findObject(objects, data.id);
+      if (!object) return;
+      const handles = interactiveFillHandlesFor(object);
+      const offset = interactiveFillOffsetFromPoint(event, object, handles);
+      if (offset == null) return;
+      setInteractiveFillMidpoint(data.index, offset, { history: false });
+      return;
+    }
     if (drag?.type === "image-node" && drag.pointerId === event.pointerId && event.buttons && imagePolygonDraft) {
       const object = findObject(objects, drag.id);
       if (!object) return;
       const canvasBounds = canvasRef.current.getBoundingClientRect();
+      const objectElement = canvasRef.current.querySelector(`.canvas-control-object[data-object-id="${CSS.escape(String(drag.id))}"]`);
+      if (!objectElement) return;
       const centerX = canvasBounds.left + (object.x / 100) * canvasBounds.width;
       const centerY = canvasBounds.top + (object.y / 100) * canvasBounds.height;
       const dx = event.clientX - centerX;
@@ -6033,8 +7126,8 @@ function renderPageTabs(compact = false) {
       const sin = Math.sin(radians);
       const rotatedX = dx * cos - dy * sin;
       const rotatedY = dx * sin + dy * cos;
-      const width = (object.width ?? 38) / 100 * canvasBounds.width;
-      const height = (object.height ?? 38) / 100 * canvasBounds.height;
+      const width = objectElement.offsetWidth * canvasZoom;
+      const height = objectElement.offsetHeight * canvasZoom;
       const currentLocalX = (rotatedX * (object.flipHorizontal ? -1 : 1) / width + 0.5) * 100 - 50;
       const currentLocalY = (rotatedY * (object.flipVertical ? -1 : 1) / height + 0.5) * 100 - 50;
       const startSx = drag.startPointerX != null ? drag.startPointerX - centerX : 0;
@@ -6046,6 +7139,10 @@ function renderPageTabs(compact = false) {
       const startPoint = drag.startPolygon[drag.index];
       const deltaX = currentLocalX - startLocalX;
       const deltaY = currentLocalY - startLocalY;
+      if (!drag.historySaved && Math.hypot(deltaX, deltaY) > 0.01) {
+        saveHistory();
+        drag.historySaved = true;
+      }
       if (drag.nodeSnapshot && Object.keys(drag.nodeSnapshot).length > 1) {
         setImagePolygonDraft((prev) => prev.map((point, i) => {
           const key = String(i);
@@ -6086,7 +7183,15 @@ function renderPageTabs(compact = false) {
     }
     if (nodeMarquee?.active && nodeMarquee.startX != null) {
       const point = getCanvasPoint(event);
-      setNodeMarquee((current) => current ? { ...current, currentX: point.x, currentY: point.y } : null);
+      const current = { ...nodeMarquee, currentX: point.x, currentY: point.y };
+      setNodeMarquee(current);
+      const selected = getNodeMarqueeSelection(current);
+      const imageSelection = current.additive ? [...new Set([...current.initialImageNodeIds, ...selected.image])] : selected.image;
+      const vectorSelection = current.additive ? [...new Set([...current.initialVectorNodeIds, ...selected.vector])] : selected.vector;
+      setSelectedImageNodeIds(imageSelection);
+      setImageNodeIndex(imageSelection.length === 1 ? imageSelection[0] : null);
+      setSelectedVectorNodeIds(vectorSelection);
+      setNodeEditIndex(vectorSelection.length === 1 ? vectorSelection[0] : null);
       return;
     }
     if (drag?.type === "node") {
@@ -6167,6 +7272,16 @@ function renderPageTabs(compact = false) {
         return;
       }
     }
+    if (dragRef.current?.type === "smart-fill") {
+      const draft = shapeDraftRef.current;
+      dragRef.current = null;
+      setShapeDraftState(null);
+      setSmartFillPreview(null);
+      if (draft?.start && draft?.point) {
+        performSmartFill({ x: draft.point.x, y: draft.point.y });
+      }
+      return;
+    }
     if (dragRef.current?.type === "shape-draw") {
       finishShapeGesture();
       dragRef.current = null;
@@ -6226,58 +7341,25 @@ function renderPageTabs(compact = false) {
       setSelectionMarquee(null);
     }
     if (nodeMarquee?.active) {
-      const rect = canvasRef.current.getBoundingClientRect();
-      const left = Math.min(nodeMarquee.startX, nodeMarquee.currentX);
-      const right = Math.max(nodeMarquee.startX, nodeMarquee.currentX);
-      const top = Math.min(nodeMarquee.startY, nodeMarquee.currentY);
-      const bottom = Math.max(nodeMarquee.startY, nodeMarquee.currentY);
-      if (imageNodeEditId && imagePolygonDraft) {
-        const object = findObject(objects, imageNodeEditId);
-        if (object) {
-          const bounds = canvasRef.current.getBoundingClientRect();
-          const cx = (object.x / 100) * bounds.width;
-          const cy = (object.y / 100) * bounds.height;
-          const cw = ((object.width ?? 38) / 100) * bounds.width;
-          const ch = ((object.height ?? 38) / 100) * bounds.height;
-          const selected = [];
-          imagePolygonDraft.forEach((point, index) => {
-            const nx = cx + (point.x / 100 - 0.5) * cw;
-            const ny = cy + (point.y / 100 - 0.5) * ch;
-            const pctX = nx / rect.width * 100;
-            const pctY = ny / rect.height * 100;
-            if (pctX >= left && pctX <= right && pctY >= top && pctY <= bottom) selected.push(index);
-          });
-          setSelectedImageNodeIds(selected);
-          setImageNodeIndex(selected.length === 1 ? selected[0] : null);
-        }
-      }
-      if (nodeEditObjectId && nodeEditPaths) {
-        const object = findObject(objects, nodeEditObjectId);
-        if (object) {
-          const bounds = canvasRef.current.getBoundingClientRect();
-          const cx = (object.x / 100) * bounds.width;
-          const cy = (object.y / 100) * bounds.height;
-          const cw = ((object.width ?? 38) / 100) * bounds.width;
-          const ch = ((object.height ?? 38) / 100) * bounds.height;
-          const selected = [];
-          nodeEditPaths.forEach((path, pIdx) => {
-            path.nodes.forEach((node, nIdx) => {
-              const nx = cx + (node.x / 100 - 0.5) * cw;
-              const ny = cy + (node.y / 100 - 0.5) * ch;
-              const pctX = nx / rect.width * 100;
-              const pctY = ny / rect.height * 100;
-              if (pctX >= left && pctX <= right && pctY >= top && pctY <= bottom) selected.push(pIdx + ":" + nIdx);
-            });
-          });
-          setSelectedVectorNodeIds(selected);
-          setNodeEditIndex(selected.length === 1 ? selected[0] : null);
-        }
-      }
+      const selected = getNodeMarqueeSelection(nodeMarquee);
+      const imageSelection = nodeMarquee.additive ? [...new Set([...nodeMarquee.initialImageNodeIds, ...selected.image])] : selected.image;
+      const vectorSelection = nodeMarquee.additive ? [...new Set([...nodeMarquee.initialVectorNodeIds, ...selected.vector])] : selected.vector;
+      setSelectedImageNodeIds(imageSelection);
+      setImageNodeIndex(imageSelection.length === 1 ? imageSelection[0] : null);
+      setSelectedVectorNodeIds(vectorSelection);
+      setNodeEditIndex(vectorSelection.length === 1 ? vectorSelection[0] : null);
       setNodeMarquee(null);
     }
     if (dragRef.current?.type === "image-node") {
       applyImageNodeEdit();
       dragRef.current = null;
+      return;
+    }
+    if (dragRef.current?.type === "interactive-fill-handle" || dragRef.current?.type === "interactive-fill-stop" || dragRef.current?.type === "interactive-fill-midpoint" || dragRef.current?.type === "interactive-fill-create") {
+      interactiveFillDragRef.current = null;
+      dragRef.current = null;
+      // One history transaction per drag gesture: history was saved when the
+      // drag began, and live updates used history:false.
       return;
     }
     if (dragRef.current?.type === "pen-handle") dragRef.current = null;
@@ -6346,6 +7428,26 @@ function renderPageTabs(compact = false) {
         if (event.shiftKey && event.key.toLowerCase() === "f") { event.preventDefault(); fitSelectionInView(); return; }
         if (event.shiftKey && event.key.toLowerCase() === "a") { event.preventDefault(); fitDrawingInView(); return; }
         if (event.shiftKey && event.key.toLowerCase() === "d") { event.preventDefault(); setDesktopDockerVisible((prev) => !prev); setDesktopPropertiesCollapsed(false); return; }
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "e") {
+        event.preventDefault();
+        if (activeTool === "eyedropper") { setActiveTool("select"); setEyedropperMode("sample"); setEyedropperSampledColor(null); }
+        else { setActiveTool("eyedropper"); setEyedropperMode("sample"); setEyedropperSampledColor(null); }
+        return;
+      }
+      if (event.key === "Escape" && (activeTool === "eyedropper" || activeTool === "gradientEyedropper")) {
+        event.preventDefault();
+        setActiveTool("select");
+        setEyedropperMode("sample");
+        setEyedropperSampledColor(null);
+        return;
+      }
+      }
+      if (event.key === "Escape" && activeTool === "interactiveFill") {
+        event.preventDefault();
+        setActiveTool("select");
+        setInteractiveFillObjectId(null);
+        setInteractiveFillHandles(null);
+        return;
       }
       if (pathDraft && (event.key === "Backspace" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z"))) {
         event.preventDefault();
@@ -6368,6 +7470,8 @@ function renderPageTabs(compact = false) {
         }
         if (key === "f10" && selectedObject && (selectedObject.type === "image" || (selectedObject.shape === "custom" && !selectedObject.svgPathData))) { activateNodeTool(); return; }
         if (key === "f5") { setActiveTool("freehand"); changePathDraft(null); return; }
+        if (key === "f7") { setActiveTool("smartFill"); return; }
+        if (key === "g" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) { activateInteractiveFillTool(); return; }
         if (key === "h") { setActiveTool((current) => current === "pan" ? "select" : "pan"); return; }
         if (key === "t") {
           if (!event.repeat && alignSelectionOnShortcut("top")) { event.preventDefault(); return; }
@@ -7038,14 +8142,17 @@ function renderPageTabs(compact = false) {
     saveHistory();
     selectObject(object.id);
     setSelectedNodeIndex(nodeIndex);
-    const nodeIndices = !handle && event.shiftKey && selectedNodeIndices.includes(nodeIndex)
-      ? selectedNodeIndices
-      : !handle && event.shiftKey ? [...selectedNodeIndices, nodeIndex] : [nodeIndex];
+    const selectedOnPath = selectedVectorNodeIds
+      .filter((id) => id.startsWith(pathIndex + ":"))
+      .map((id) => Number(id.split(":")[1]));
+    const nodeIndices = !handle && selectedOnPath.includes(nodeIndex)
+      ? selectedOnPath
+      : !handle && event.shiftKey ? [...new Set([...selectedOnPath, nodeIndex])] : [nodeIndex];
     setSelectedNodeIndices(nodeIndices);
     const vectorIds = nodeIndices.map(function(i) { return pathIndex + ":" + i; });
     setSelectedVectorNodeIds(vectorIds);
     setNodeEditIndex(vectorIds.length === 1 ? vectorIds[0] : null);
-    dragRef.current = { type: "node", id: object.id, pathIndex, nodeIndex, nodeIndices, handle };
+    dragRef.current = { type: "node", id: object.id, pointerId: event.pointerId, pathIndex, nodeIndex, nodeIndices, handle };
   }
 
   function dragObject(event) {
@@ -7717,6 +8824,7 @@ function renderPageTabs(compact = false) {
 
   function closeEditorMenuAfterAction(event) {
     if (!event.target.closest("button")) return;
+    if (event.target.closest(".interactive-fill-property-bar")) return;
     setOpenEditorMenuId(null);
   }
 
@@ -7936,23 +9044,63 @@ function renderPageTabs(compact = false) {
     setExportDialogOpen(true);
   }
 
-  function applyExportClip(context, object, width, height) {
-    if (object.type === "image" && object.imageClipPolygon && object.imageClipPolygon.length >= 3) {
-      context.beginPath();
-      const first = object.imageClipPolygon[0];
-      context.moveTo((first.x / 100 - 0.5) * width, (first.y / 100 - 0.5) * height);
-      for (let i = 1; i < object.imageClipPolygon.length; i += 1) {
-        const pt = object.imageClipPolygon[i];
-        context.lineTo((pt.x / 100 - 0.5) * width, (pt.y / 100 - 0.5) * height);
+  function intersectRectPolygon(rect, polygon) {
+    if (!rect || !Array.isArray(polygon) || polygon.length < 3) return null;
+    const rectRight = rect.x + rect.width;
+    const rectBottom = rect.y + rect.height;
+    const inside = (point, edge) => {
+      if (edge === "left") return point.x >= rect.x;
+      if (edge === "right") return point.x <= rectRight;
+      if (edge === "top") return point.y >= rect.y;
+      return point.y <= rectBottom;
+    };
+    const crossing = (p1, p2, edge) => {
+      if (edge === "left" || edge === "right") {
+        const x = edge === "left" ? rect.x : rectRight;
+        const t = (x - p1.x) / (p2.x - p1.x);
+        return { x, y: p1.y + t * (p2.y - p1.y) };
       }
-      context.closePath();
-      context.clip();
-      return;
+      const y = edge === "top" ? rect.y : rectBottom;
+      const t = (y - p1.y) / (p2.y - p1.y);
+      return { x: p1.x + t * (p2.x - p1.x), y };
+    };
+    let output = polygon.map((point) => ({ x: point.x, y: point.y }));
+    for (const edge of ["left", "right", "top", "bottom"]) {
+      const input = output;
+      output = [];
+      if (!input.length) break;
+      for (let i = 0; i < input.length; i += 1) {
+        const current = input[i];
+        const previous = input[i - 1] ?? input[input.length - 1];
+        const currentIn = inside(current, edge);
+        const previousIn = inside(previous, edge);
+        if (currentIn) {
+          if (!previousIn) output.push(crossing(previous, current, edge));
+          output.push(current);
+        } else if (previousIn) {
+          output.push(crossing(previous, current, edge));
+        }
+      }
     }
+    return output.length >= 3 ? output : null;
+  }
+
+  function applyExportClip(context, object, width, height) {
     if (object.clip) {
       const rect = normalizeCropRect(object.clip);
       context.beginPath();
-      context.rect((rect.x - 0.5) * width, (rect.y - 0.5) * height, rect.width * width, rect.height * height);
+      context.rect(rect.x * width, rect.y * height, rect.width * width, rect.height * height);
+      context.clip();
+    }
+    if (object.type === "image" && object.imageClipPolygon && object.imageClipPolygon.length >= 3) {
+      context.beginPath();
+      const first = object.imageClipPolygon[0];
+      context.moveTo((first.x / 100) * width, (first.y / 100) * height);
+      for (let i = 1; i < object.imageClipPolygon.length; i += 1) {
+        const pt = object.imageClipPolygon[i];
+        context.lineTo((pt.x / 100) * width, (pt.y / 100) * height);
+      }
+      context.closePath();
       context.clip();
     }
   }
@@ -7994,7 +9142,7 @@ function renderPageTabs(compact = false) {
     return true;
   }
 
-  function downloadPoster(format, exportBackground, onRendered = null, onError = null) {
+  function downloadPoster(format, exportBackground, onRendered = null, onError = null, returnRenderedCanvas = false) {
     const outputObjects = flattenGroups(objects);
     const printSize = getPrintExportDimensions(dimensions.width, dimensions.height, printDpi);
     const workspaceExport = exportBackground.scope === "workspace" && ["png", "jpg"].includes(format);
@@ -8170,14 +9318,14 @@ function renderPageTabs(compact = false) {
             applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
             applyExportClip(context, object, width, height);
             if (object.fillEnabled !== false) {
-              context.fillStyle = object.color ?? "#d5ad62";
+              context.fillStyle = object.fillMode === "gradient" ? createObjectCanvasGradient(context, object) : object.color ?? "#d5ad62";
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.svgImported ? object.fillOpacity ?? 1 : (object.fillOpacity ?? 100) / 100);
               context.fill(path, object.fillRule ?? "evenodd");
             }
             if (object.effectStrokeEnabled) {
               context.strokeStyle = object.effectStrokeColor ?? "#17352c";
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.effectStrokeOpacity ?? 100) / 100;
-              context.lineWidth = (object.effectStrokeWidth ?? 2) * 100 / Math.max(width, height);
+              context.lineWidth = object.effectStrokeWidth ?? 2;
               context.lineCap = object.strokeLineCap ?? "butt";
               context.lineJoin = object.strokeLineJoin ?? "miter";
               context.stroke(path);
@@ -8185,7 +9333,7 @@ function renderPageTabs(compact = false) {
             if (object.strokeEnabled) {
               context.strokeStyle = object.strokeColor ?? object.color ?? "#17352c";
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.svgImported ? object.strokeOpacity ?? 1 : (object.strokeOpacity ?? 100) / 100);
-              context.lineWidth = object.svgImported ? object.strokeWidth ?? 1 : (object.strokeWidth ?? 1) * 100 / Math.max(width, height);
+              context.lineWidth = object.strokeWidth ?? 1;
               context.lineCap = object.strokeLineCap ?? "butt";
               context.lineJoin = object.strokeLineJoin ?? "miter";
               context.stroke(path);
@@ -8202,20 +9350,20 @@ function renderPageTabs(compact = false) {
             applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
             applyExportClip(context, object, width, height);
             if (object.fillEnabled !== false) {
-              context.fillStyle = object.color ?? "#d5ad62";
+              context.fillStyle = object.fillMode === "gradient" ? createObjectCanvasGradient(context, object) : object.color ?? "#d5ad62";
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.fillOpacity ?? 100) / 100;
               context.fill(path);
             }
             if (object.effectStrokeEnabled) {
               context.strokeStyle = object.effectStrokeColor ?? "#17352c";
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.effectStrokeOpacity ?? 100) / 100;
-              context.lineWidth = (object.effectStrokeWidth ?? 2) * 100 / Math.max(width, height);
+              context.lineWidth = object.effectStrokeWidth ?? 2;
               context.stroke(path);
             }
             if (object.strokeEnabled) {
               context.strokeStyle = object.strokeColor ?? "#17352c";
               context.globalAlpha = (object.opacity ?? 100) / 100 * (object.strokeOpacity ?? 100) / 100;
-              context.lineWidth = (object.strokeWidth ?? 2) * 100 / Math.max(width, height);
+              context.lineWidth = object.strokeWidth ?? 2;
               context.stroke(path);
             }
           } else if (vectorShape) {
@@ -8456,6 +9604,10 @@ function renderPageTabs(compact = false) {
         context.restore();
       }
       if (onRendered) {
+        if (returnRenderedCanvas) {
+          onRendered(output);
+          return;
+        }
         const preview = document.createElement("canvas");
         const previewScale = Math.min(1, 420 / output.width, 520 / output.height);
         preview.width = Math.max(1, Math.round(output.width * previewScale));
@@ -8569,7 +9721,7 @@ function renderPageTabs(compact = false) {
     const strokeColor = object.strokeColor ?? "#17352c";
     const strokeOpacity = (object.strokeOpacity ?? 100) / 100;
     const strokeWidth = object.strokeWidth ?? 2;
-    const vectorEffect = "non-scaling-stroke";
+    const vectorEffect = "none";
     const customMarkup = object.shape === "custom" ? cachedCustomPathData(object) : null;
     return (
       <svg className="canvas-powerclip-foreground-outline" viewBox={object.shape === "custom" ? (object.svgViewBox ?? [0, 0, 100, 100]).join(" ") : "0 0 100 100"} preserveAspectRatio="none" aria-hidden="true">
@@ -8607,12 +9759,17 @@ function renderPageTabs(compact = false) {
       : undefined;
     const objectClip = object.clip ? normalizeCropRect(object.clip) : null;
     const imageClipPolygon = object.type === "image" ? object.imageClipPolygon : null;
-    const activePolygon = object.type === "image" && activeTool === "node" && object.id === imageNodeEditId ? imagePolygonDraft : imageClipPolygon;
+    const editingImageNode = object.type === "image" && activeTool === "node" && object.id === imageNodeEditId;
+    const activePolygon = editingImageNode ? imagePolygonDraft : imageClipPolygon;
     const imageBoundaryPath = activePolygon && activePolygon.length >= 2
       ? activePolygon.map(function(point, i) { var p = (i === 0 ? "M " : "L ") + point.x + " " + point.y; return p; }).join(" ") + " Z"
       : "";
-    const clipPath = imageClipPolygon && imageClipPolygon.length >= 3
-      ? `polygon(${imageClipPolygon.map((point) => `${point.x}% ${point.y}%`).join(", ")})`
+    const bothClips = !editingImageNode && objectClip && imageClipPolygon && imageClipPolygon.length >= 3;
+    const objectClip100 = objectClip ? { x: objectClip.x * 100, y: objectClip.y * 100, width: objectClip.width * 100, height: objectClip.height * 100 } : null;
+    const effectiveClipPolygon = bothClips ? intersectRectPolygon(objectClip100, imageClipPolygon) : null;
+    const clipPolygon = effectiveClipPolygon ?? (activePolygon && activePolygon.length >= 3 ? activePolygon : imageClipPolygon);
+    const clipPath = clipPolygon && clipPolygon.length >= 3
+      ? `polygon(${clipPolygon.map((point) => `${point.x}% ${point.y}%`).join(", ")})`
       : objectClip
         ? `inset(${objectClip.y * 100}% ${(1 - objectClip.x - objectClip.width) * 100}% ${(1 - objectClip.y - objectClip.height) * 100}% ${objectClip.x * 100}%)`
         : undefined;
@@ -8624,6 +9781,8 @@ function renderPageTabs(compact = false) {
     const groupSelection = interactive && object.type === "group" && selectedIdSet.has(object.id);
     const customPathData = object.shape === "custom" ? cachedCustomPathData(object) : null;
     const effectId = `${interactive ? "control" : "art"}-${String(object.id).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+    const shapeGradientId = `shape-gradient-${effectId}`;
+    const shapeGradientStops = object.fillMode === "gradient" ? getObjectGradientStops(object) : [];
     const hasImageEffects = object.type === "image" && (object.imageOutlineEnabled || object.imageShadowEnabled || object.imageInnerShadowEnabled);
     const estimatedWidth = object.type === "text"
       ? Math.max(16, String(object.text ?? "").length * (object.fontSize ?? 32) * 0.58)
@@ -8720,8 +9879,8 @@ function renderPageTabs(compact = false) {
           maskComposite: transparencyMasks.length && sourceMask ? "intersect" : undefined,
           WebkitMaskComposite: transparencyMasks.length && sourceMask ? "source-in" : undefined,
           filter: hasImageEffects ? `url(#image-effects-${effectId})` : undefined,
-          clipPath,
-          WebkitClipPath: clipPath,
+          clipPath: editingImageNode ? undefined : clipPath,
+          WebkitClipPath: editingImageNode ? undefined : clipPath,
         }}>
           {object.type === "text" && object.innerShadowEnabled && <svg className="effect-filter-definitions" aria-hidden="true" width="0" height="0"><defs><filter id={`text-inner-${effectId}`} x="-30%" y="-30%" width="160%" height="160%" colorInterpolationFilters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation={(object.innerShadowBlur ?? 6) / 2} result="text-inner-blur" /><feOffset in="text-inner-blur" dx={object.innerShadowOffsetX ?? 2} dy={object.innerShadowOffsetY ?? 2} result="text-inner-offset" /><feComposite in="SourceAlpha" in2="text-inner-offset" operator="out" result="text-inner-edge" /><feFlood floodColor={object.innerShadowColor ?? "#000000"} floodOpacity={(object.innerShadowOpacity ?? 55) / 100} result="text-inner-color" /><feComposite in="text-inner-color" in2="text-inner-edge" operator="in" result="text-inner-shadow" /><feMerge><feMergeNode in="SourceGraphic" /><feMergeNode in="text-inner-shadow" /></feMerge></filter></defs></svg>}
           {hasImageEffects && <svg className="effect-filter-definitions" aria-hidden="true" width="0" height="0"><defs><filter id={`image-effects-${effectId}`} x="-80%" y="-80%" width="260%" height="260%" colorInterpolationFilters="sRGB">
@@ -8736,24 +9895,26 @@ function renderPageTabs(compact = false) {
             <span className="canvas-text-layer canvas-text-fill" dir={object.direction ?? "auto"} style={{ ...getTextPreviewStyle({ ...object, strokeEnabled: false, shadowEnabled: false, glowEnabled: false, opacity: 100 }), WebkitTextStroke: "0 transparent", paintOrder: "normal", filter: object.innerShadowEnabled ? `url(#text-inner-${effectId})` : undefined }}>{object.text}</span>
           </span>}
           {vectorShape && primitiveVectorShapes.includes(object.shape) && <svg className="canvas-vector-shape canvas-primitive-vector" viewBox="0 0 100 100" preserveAspectRatio="none">
-            {object.effectStrokeEnabled && object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
-            {object.effectStrokeEnabled && object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
-            {object.effectStrokeEnabled && object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
-            {object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
-            {object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
-            {object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill={object.fillEnabled === false ? "none" : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="non-scaling-stroke" />}
+            {shapeGradientStops.length > 0 && <defs>{gradientSvgDefs(object, shapeGradientId)}</defs>}
+            {object.effectStrokeEnabled && object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="none" />}
+            {object.effectStrokeEnabled && object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="none" />}
+            {object.effectStrokeEnabled && object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} vectorEffect="none" />}
+            {object.shape === "rectangle" && <rect x="0" y="0" width="100" height="100" fill={object.fillEnabled === false ? "none" : object.fillMode === "gradient" ? `url(#${shapeGradientId})` : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="none" />}
+            {object.shape === "ellipse" && <ellipse cx="50" cy="50" rx="49" ry="49" fill={object.fillEnabled === false ? "none" : object.fillMode === "gradient" ? `url(#${shapeGradientId})` : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="none" />}
+            {object.shape === "polygon" && <polygon points={regularPolygonPoints(object.sides).map((point) => `${point.x},${point.y}`).join(" ")} fill={object.fillEnabled === false ? "none" : object.fillMode === "gradient" ? `url(#${shapeGradientId})` : object.color} fillOpacity={(object.fillOpacity ?? 100) / 100} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={(object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 2} vectorEffect="none" />}
           </svg>}
           {vectorShape && !primitiveVectorShapes.includes(object.shape) && <ShapeArtwork shape={object.shape} color={object.color} className="canvas-vector-shape" suppressStroke={Boolean(powerClipForegroundOutline)} />}
           {object.shape === "custom" && <svg className="canvas-vector-shape canvas-custom-vector" viewBox={(object.svgViewBox ?? [0, 0, 100, 100]).join(" ")} preserveAspectRatio="none">
-            {object.effectStrokeEnabled && <path d={customPathData} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />}
-            <path d={customPathData} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill={object.fillEnabled === false ? "none" : object.color ?? "#d5ad62"} fillOpacity={object.svgImported ? object.fillOpacity : (object.fillOpacity ?? 100) / 100} fillRule={object.fillRule ?? "evenodd"} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={object.svgImported ? object.strokeOpacity : (object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 1} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect={object.svgImported ? "none" : "non-scaling-stroke"} />
+            {shapeGradientStops.length > 0 && <defs>{gradientSvgDefs(object, shapeGradientId)}</defs>}
+            {object.effectStrokeEnabled && <path d={customPathData} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill="none" stroke={powerClipForegroundOutline ? "none" : object.effectStrokeColor ?? "#17352c"} strokeOpacity={(object.effectStrokeOpacity ?? 100) / 100} strokeWidth={object.effectStrokeWidth ?? 2} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect="none" />}
+            <path d={customPathData} transform={object.svgTransform ? `matrix(${object.svgTransform.join(" ")})` : undefined} fill={object.fillEnabled === false ? "none" : object.fillMode === "gradient" ? `url(#${shapeGradientId})` : object.color ?? "#d5ad62"} fillOpacity={object.svgImported ? object.fillOpacity : (object.fillOpacity ?? 100) / 100} fillRule={object.fillRule ?? "evenodd"} stroke={powerClipForegroundOutline ? "none" : object.strokeEnabled ? object.strokeColor ?? "#17352c" : "none"} strokeOpacity={object.svgImported ? object.strokeOpacity : (object.strokeOpacity ?? 100) / 100} strokeWidth={object.strokeWidth ?? 1} strokeLinecap={object.strokeLineCap} strokeLinejoin={object.strokeLineJoin} vectorEffect="none" />
           </svg>}
           {powerClipOverlay}
           {powerClipForegroundOutline}
           {object.type === "shape" && !vectorShape && <span className={`canvas-shape shape-${object.shape ?? "line"}`} style={{ width: `${object.width ?? 140}px`, height: `${object.height ?? 16}px`, backgroundColor: object.shape === "circle-outline" ? "transparent" : object.color, borderColor: object.color }} />}
-          {object.type === "image" && (imageCrop ? <div className="canvas-image-viewport" style={{ aspectRatio: imageAspectRatio }}>
+          {object.type === "image" && (imageCrop ? <div className="canvas-image-viewport" style={{ aspectRatio: imageAspectRatio, clipPath: editingImageNode ? clipPath : undefined, WebkitClipPath: editingImageNode ? clipPath : undefined, width: `${estimatedWidth * canvasZoom}px`, height: `${estimatedHeight * canvasZoom}px`, transform: `scale(${1 / canvasZoom})`, transformOrigin: '0 0' }}>
             <img className="canvas-image canvas-image--cropped" src={resolveDisplayImageSource(object.src, estimatedWidth * canvasZoom * (window.devicePixelRatio || 1))} alt="Cropped poster element" decoding="async" style={{ left: `${-imageCrop.x / imageCrop.width * 100}%`, top: `${-imageCrop.y / imageCrop.height * 100}%`, width: `${100 / imageCrop.width}%`, height: `${100 / imageCrop.height}%`, filter: imageFiltersToCss(object.imageFilters) }} />
-          </div> : <img className="canvas-image" src={resolveDisplayImageSource(object.src, estimatedWidth * canvasZoom * (window.devicePixelRatio || 1))} alt="Uploaded poster element" decoding="async" style={{ filter: imageFiltersToCss(object.imageFilters) }} />)}
+          </div> : <img className="canvas-image" src={resolveDisplayImageSource(object.src, estimatedWidth * canvasZoom * (window.devicePixelRatio || 1))} alt="Uploaded poster element" decoding="async" style={{ width: `${estimatedWidth * canvasZoom}px`, height: `${estimatedHeight * canvasZoom}px`, transform: `scale(${1 / canvasZoom})`, transformOrigin: '0 0', filter: imageFiltersToCss(object.imageFilters), clipPath: editingImageNode ? clipPath : undefined, WebkitClipPath: editingImageNode ? clipPath : undefined }} />)}
           {object.type === "image" && activeTool === "node" && object.id === imageNodeEditId && imagePolygonDraft && <>
             <svg className="image-node-boundary" viewBox="0 0 100 100" preserveAspectRatio="none" style={{ pointerEvents: "none" }}>
               <path d={imageBoundaryPath} fill="none" stroke="#176b4d" strokeWidth="1.5" strokeDasharray="6 4" opacity={0.8} />
@@ -8768,6 +9929,7 @@ function renderPageTabs(compact = false) {
                   className={"image-node image-node--" + index + " " + (active || isSelected ? "image-node--active" : "") + " " + (isSelected ? "image-node--selected" : "")}
                   aria-label={"Image corner node " + (index + 1)}
                   title={active ? "Active corner node" : isSelected ? "Selected node (drag to move with others)" : "Drag to reshape image boundary"}
+                  data-node-index={index}
                   style={{
                     left: point.x + "%",
                     top: point.y + "%",
@@ -8788,8 +9950,19 @@ function renderPageTabs(compact = false) {
               const canvas = canvasRef.current;
               const bounds = canvas?.getBoundingClientRect();
               if (!bounds) return;
-              const cx = (event.clientX - bounds.left) / bounds.width * 100;
-              const cy = (event.clientY - bounds.top) / bounds.height * 100;
+              const objectElement = event.currentTarget.closest(".canvas-control-object");
+              if (!objectElement) return;
+              const centerX = bounds.left + (object.x / 100) * bounds.width;
+              const centerY = bounds.top + (object.y / 100) * bounds.height;
+              const dx = event.clientX - centerX;
+              const dy = event.clientY - centerY;
+              const radians = -((object.rotation ?? 0) * Math.PI) / 180;
+              const rotatedX = dx * Math.cos(radians) - dy * Math.sin(radians);
+              const rotatedY = dx * Math.sin(radians) + dy * Math.cos(radians);
+              const width = objectElement.offsetWidth * canvasZoom;
+              const height = objectElement.offsetHeight * canvasZoom;
+              const cx = (rotatedX * (object.flipHorizontal ? -1 : 1) / width + 0.5) * 100;
+              const cy = (rotatedY * (object.flipVertical ? -1 : 1) / height + 0.5) * 100;
               if (imagePolygonDraft.length >= 2) {
                 let best = null;
                 for (let i = 0; i < imagePolygonDraft.length; i++) {
@@ -8810,7 +9983,7 @@ function renderPageTabs(compact = false) {
             }} />
           </>}
         </div>
-        {selected && !object.locked && !rotationMode && resizeCorners.map((corner) => (
+        {selected && !object.locked && !rotationMode && activeTool !== "node" && activeTool !== "interactiveFill" && resizeCorners.map((corner) => (
           <button
             key={corner.id}
             type="button"
@@ -8835,30 +10008,7 @@ function renderPageTabs(compact = false) {
           <rect className="vector-node-boundary-hit" x="0" y="0" width="100" height="100" fill="transparent" onDoubleClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
-            if (!nodeEditPaths || nodeEditPaths.length === 0) return;
-            const rect = event.target.getBoundingClientRect();
-            const cx = event.clientX - rect.left;
-            const cy = event.clientY - rect.top;
-            let best = null;
-            nodeEditPaths.forEach((path, pIdx) => {
-              const nodes = path.nodes;
-              if (nodes.length < 2) return;
-              const segmentCount = path.closed ? nodes.length : nodes.length - 1;
-              for (let s = 0; s < segmentCount; s++) {
-                const first = nodes[s];
-                const second = nodes[(s + 1) % nodes.length];
-                const dx = second.x - first.x;
-                const dy = second.y - first.y;
-                const t = Math.max(0, Math.min(1, ((cx - first.x) * dx + (cy - first.y) * dy) / (dx * dx + dy * dy)));
-                const px = first.x + dx * t;
-                const py = first.y + dy * t;
-                const dist = Math.hypot(cx - px, cy - py);
-                if (!best || dist < best.distance) best = { pathIndex: pIdx, segmentIndex: s, t: t, distance: dist };
-              }
-            });
-            if (best && best.distance < 10) {
-              addVectorNodeAtSegment(best.pathIndex, best.segmentIndex, best.t);
-            }
+            insertNodeAtPoint(object, event);
           }} />
           {(object.paths ?? []).map((path, pathIndex) => {
             const pathNodes = path.nodes;
@@ -8872,7 +10022,7 @@ function renderPageTabs(compact = false) {
                 return <g key={nodeIndex}>
                   {node.out && (node.out.x || node.out.y) && <><line x1={node.x} y1={node.y} x2={node.x + node.out.x} y2={node.y + node.out.y} /><circle className="vector-node-handle" cx={node.x + node.out.x} cy={node.y + node.out.y} r="2" onPointerDown={(event) => beginNodeDrag(event, object, pathIndex, nodeIndex, "out")} /></>}
                   {node.in && (node.in.x || node.in.y) && <><line x1={node.x} y1={node.y} x2={node.x + node.in.x} y2={node.y + node.in.y} /><circle className="vector-node-handle" cx={node.x + node.in.x} cy={node.y + node.in.y} r="2" onPointerDown={(event) => beginNodeDrag(event, object, pathIndex, nodeIndex, "in")} /></>}
-                  <circle className={"vector-node" + (isSelected || selectedNodeIndex === nodeIndex ? " is-active" : "") + " " + (isSelected ? "vector-node--selected" : "")} cx={node.x} cy={node.y} r="2.5" onPointerDown={(event) => { event.stopPropagation(); toggleVectorNodeSelection(pathIndex, nodeIndex); }} onDoubleClick={(event) => { event.preventDefault(); event.stopPropagation(); deleteVectorNodeAt(pathIndex, nodeIndex); }} />
+                  <circle className={"vector-node" + (isSelected || selectedNodeIndex === nodeIndex ? " is-active" : "") + " " + (isSelected ? "vector-node--selected" : "")} data-path-index={pathIndex} data-node-index={nodeIndex} cx={node.x} cy={node.y} r="2.5" onPointerDown={(event) => beginNodeDrag(event, object, pathIndex, nodeIndex)} onDoubleClick={(event) => { event.preventDefault(); event.stopPropagation(); deleteVectorNodeAt(pathIndex, nodeIndex); }} />
                 </g>;
               })}
             </g>;
@@ -8881,6 +10031,51 @@ function renderPageTabs(compact = false) {
         {interactive && selected && object.shape === "custom" && activeTool === "envelope" && envelopePoints && <svg className="envelope-node-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" style={{ transform: `scale(${object.flipHorizontal ? -1 : 1}, ${object.flipVertical ? -1 : 1})` }}>
           <polygon points={envelopePoints.map((point) => `${point.x},${point.y}`).join(" ")} />
           {envelopePoints.map((point, index) => <circle key={index} className="envelope-node" cx={point.x} cy={point.y} r="3" aria-label={`Envelope corner ${index + 1}`} onPointerDown={(event) => beginEnvelopeHandle(event, object, index)} />)}
+        </svg>}
+{interactive && selected && activeTool === "interactiveFill" && interactiveFillObjectId === object.id && interactiveFillHandles && <svg className="interactive-fill-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" style={{ transform: `scale(${object.flipHorizontal ? -1 : 1}, ${object.flipVertical ? -1 : 1})` }}>
+          <line className="interactive-fill-axis" x1={interactiveFillHandles.start.x} y1={interactiveFillHandles.start.y} x2={interactiveFillHandles.end.x} y2={interactiveFillHandles.end.y} />
+          {(() => {
+            const endpoints = interactiveFillAxisEndpoints(interactiveFillHandles);
+            if (!endpoints) return null;
+            return <line className="interactive-fill-axis-hit" x1={endpoints.x1} y1={endpoints.y1} x2={endpoints.x2} y2={endpoints.y2} stroke="transparent" strokeWidth="16" style={{ pointerEvents: "stroke" }} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { if (event.detail !== 2) return; event.preventDefault(); event.stopPropagation(); const offset = interactiveFillOffsetFromPoint(event, object, interactiveFillHandles); if (offset != null) insertInteractiveFillStopAt(offset); }} />;
+          })()}
+          {(interactiveFillHandles.type === "radial" || interactiveFillHandles.type === "ellipse") && <circle className="interactive-fill-center" cx={interactiveFillHandles.cx} cy={interactiveFillHandles.cy} r={interactiveFillHandles.r} />}
+          <circle className="interactive-fill-handle interactive-fill-start" cx={interactiveFillHandles.start.x} cy={interactiveFillHandles.start.y} r="3.2" aria-label="Gradient start point" onPointerDown={(event) => beginInteractiveFillHandleDrag(event, object, "start")} />
+          <circle className="interactive-fill-handle interactive-fill-end" cx={interactiveFillHandles.end.x} cy={interactiveFillHandles.end.y} r="3.2" aria-label="Gradient end point" onPointerDown={(event) => beginInteractiveFillHandleDrag(event, object, "end")} />
+          {(interactiveFillHandles.type === "radial" || interactiveFillHandles.type === "ellipse") && <circle className="interactive-fill-handle interactive-fill-center-handle" cx={interactiveFillHandles.cx} cy={interactiveFillHandles.cy} r="2.6" aria-label="Gradient center" onPointerDown={(event) => beginInteractiveFillHandleDrag(event, object, "center")} />}
+          {interactiveFillMidpoints(interactiveFillHandles).map((midpoint) => (
+            <circle key={`midpoint-${midpoint.index}`} className="interactive-fill-handle interactive-fill-midpoint" cx={midpoint.x} cy={midpoint.y} r="2.2" aria-label={`Gradient midpoint ${midpoint.index + 1}`} data-midpoint-gap={midpoint.index} onPointerDown={(event) => beginInteractiveFillMidpointDrag(event, object, midpoint.index)} onClick={(event) => { if (event.detail !== 2) return; event.preventDefault(); event.stopPropagation(); insertInteractiveFillStopAt(midpoint.offset); }} />
+          ))}
+          {interactiveFillHandles.stops.map((stop, index) => (
+            <rect
+              key={`stop-${index}`}
+              className={"interactive-fill-handle interactive-fill-stop" + (index === 0 ? " interactive-fill-stop--first" : "") + (index === interactiveFillHandles.stops.length - 1 ? " interactive-fill-stop--last" : "") + (index === interactiveFillSelectedStop ? " interactive-fill-stop--selected" : "")}
+              x={(interactiveFillHandles.stopsPositioned?.[index]?.x ?? 50) - 3}
+              y={(interactiveFillHandles.stopsPositioned?.[index]?.y ?? 0) - 3}
+              width="6"
+              height="6"
+              rx="0.8"
+              style={{ fill: stop.color, strokeWidth: 1.2 }}
+              stroke="#ffffff"
+              role="button"
+              tabIndex="0"
+              aria-label={`Gradient stop ${index + 1}`}
+              title={`Stop ${index + 1} · ${stop.color}`}
+              data-stop-index={index}
+              data-stop-offset={stop.offset}
+              onPointerDown={(event) => beginInteractiveFillStopDrag(event, object, index)}
+              onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setInteractiveFillSelectedStop(index); } }}
+              onClick={(event) => {
+                if (event.detail === 2) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  removeInteractiveFillStopAt(index);
+                } else if (event.detail === 1) {
+                  setInteractiveFillSelectedStop(index);
+                }
+              }}
+            />
+          ))}
         </svg>}
       </div>
     );
@@ -8901,7 +10096,7 @@ function renderPageTabs(compact = false) {
       <div className="editor-page" style={{ "--mobile-properties-width": `${mobilePropertiesWidth(viewportWidth)}px` }}>
         <header className="editor-topbar">
           <button className="back-btn" onClick={() => setEditor(false)}><ToolIcon name="back" />Back</button>
-          <div className="editor-brand"><span className="logo"><img src="/logo.png" alt="" /></span><div><strong>Qadri Poster Maker</strong><small>{activeProjectName || templateName}</small></div></div>
+          <div className="editor-brand"><span className="logo"><img src="/qadri-master-icon.png" alt="" /></span><div><strong>Qadri Poster Maker</strong><small>{activeProjectName || templateName}</small></div></div>
           <nav className="editor-menu-bar" aria-label="Editor actions">
             <details id="editor-menu-add" className="editor-menu" open={openEditorMenuId === "editor-menu-add"} onClick={closeEditorMenuAfterAction}>
               <summary title="Add text, images and shapes" onClick={toggleEditorMenu}><ToolIcon name="add" />Object</summary>
@@ -8985,7 +10180,58 @@ function renderPageTabs(compact = false) {
                   <button type="button" disabled={selectedIds.length !== 2} onClick={() => createBlend()}>Create Blend</button>
                 </>}
                 {activeTool === "knife" && <p className="vector-draft-status">Select closed vector shapes, then drag a line across them to split.</p>}
-                {activeTool === "envelope" && <p className="vector-draft-status">Drag any of the four envelope corner handles to deform the selected custom vector.</p>}
+                {activeTool === "smartFill" && <div className="smart-fill-property-bar">
+                  <span className="vector-draft-status">Click an enclosed region to create a new editable vector.</span>
+                  <label className="vector-stroke-control">Fill<input type="color" aria-label="Smart Fill default fill color" value={smartFillOptions.fillColor} onChange={(event) => setSmartFillOptions((current) => ({ ...current, fillColor: event.target.value }))} /></label>
+                  <label className="vector-stroke-control"><input type="checkbox" aria-label="Smart Fill enable fill" checked={smartFillOptions.fillEnabled} onChange={(event) => setSmartFillOptions((current) => ({ ...current, fillEnabled: event.target.checked }))} /> Fill</label>
+                  <label className="vector-stroke-control">Outline<input type="color" aria-label="Smart Fill default outline color" value={smartFillOptions.outlineColor} onChange={(event) => setSmartFillOptions((current) => ({ ...current, outlineColor: event.target.value }))} /></label>
+                  <label className="vector-stroke-control"><input type="checkbox" aria-label="Smart Fill enable outline" checked={smartFillOptions.outlineEnabled} onChange={(event) => setSmartFillOptions((current) => ({ ...current, outlineEnabled: event.target.checked }))} /> Outline</label>
+                  <label className="vector-stroke-control">Width<input aria-label="Smart Fill outline width" type="number" min="0" max="50" step="0.5" value={smartFillOptions.outlineWidth} onChange={(event) => setSmartFillOptions((current) => ({ ...current, outlineWidth: Math.max(0, Number(event.target.value) || 0) }))} /></label>
+                  <label className="vector-stroke-control">Gap tolerance<input aria-label="Smart Fill gap tolerance" type="number" min="0" max="5" step="0.1" value={smartFillOptions.gapTolerance} onChange={(event) => setSmartFillOptions((current) => ({ ...current, gapTolerance: Math.max(0, Number(event.target.value) || 0) }))} /></label>
+                </div>}
+                {activeTool === "interactiveFill" && <div className="smart-fill-property-bar interactive-fill-property-bar">
+                  <span className="vector-draft-status">Interactive Fill: drag handles on canvas, or edit below. Double-click the gradient line to add a stop.</span>
+                  <div className="interactive-fill-row">
+                    <label className="vector-stroke-control">Type<select aria-label="Interactive Fill gradient type" value={interactiveFillTypeValue()} onChange={(event) => changeInteractiveFillType(event.target.value)}>
+                      <option value="none">No Fill</option>
+                      <option value="linear">Linear</option>
+                      <option value="ellipse">Elliptical</option>
+                      <option value="radial">Radial</option>
+                      <option value="conic">Conical</option>
+                      <option value="rectangular">Rectangular</option>
+                    </select></label>
+                    <label className="vector-stroke-control">Angle<input aria-label="Interactive Fill angle" type="number" min="0" max="360" step="1" value={Math.round(interactiveFillHandles?.angle ?? 0)} onChange={(event) => setInteractiveFillAngle(event.target.value)} /></label>
+                    {interactiveFillHandles?.type === "linear" && <label className="vector-stroke-control">Length<input aria-label="Interactive Fill length" type="number" min="1" max="300" step="1" value={Math.round(Math.hypot(interactiveFillHandles.end.x - interactiveFillHandles.start.x, interactiveFillHandles.end.y - interactiveFillHandles.start.y))} onChange={(event) => setInteractiveFillLength(event.target.value)} /></label>}
+                    <label className="vector-stroke-control">Reverse<input type="checkbox" aria-label="Interactive Fill reverse gradient" checked={Boolean(interactiveFillObject()?.gradientReversed)} onChange={reverseInteractiveFill} /></label>
+                  </div>
+                  {(interactiveFillHandles?.type === "radial" || interactiveFillHandles?.type === "ellipse") && <div className="interactive-fill-row">
+                    <label className="vector-stroke-control">Center X<input aria-label="Interactive Fill center X" type="number" min="0" max="100" step="1" value={Math.round(interactiveFillHandles?.cx ?? 50)} onChange={(event) => updateInteractiveFillObject({ gradientCx: Number(event.target.value) || 0 })} /></label>
+                    <label className="vector-stroke-control">Center Y<input aria-label="Interactive Fill center Y" type="number" min="0" max="100" step="1" value={Math.round(interactiveFillHandles?.cy ?? 50)} onChange={(event) => updateInteractiveFillObject({ gradientCy: Number(event.target.value) || 0 })} /></label>
+                    <label className="vector-stroke-control">Radius X<input aria-label="Interactive Fill radius X" type="number" min="0" max="200" step="1" value={Math.round(interactiveFillHandles?.r ?? 70)} onChange={(event) => updateInteractiveFillObject({ gradientRadius: Number(event.target.value) || 0 })} /></label>
+                    {interactiveFillHandles?.type === "ellipse" && <label className="vector-stroke-control">Radius Y<input aria-label="Interactive Fill radius Y" type="number" min="0" max="200" step="1" value={Math.round(interactiveFillHandles?.radiusY ?? interactiveFillHandles?.r ?? 70)} onChange={(event) => updateInteractiveFillObject({ gradientRadiusY: Number(event.target.value) || 0 })} /></label>}
+                  </div>}
+                  <div className="interactive-fill-stops">
+                    <div className="interactive-fill-stops-header"><span className="interactive-fill-section-title">Color stops</span><button type="button" onClick={addInteractiveFillStop}>Add stop</button></div>
+                    {(interactiveFillHandles?.stops ?? []).map((stop, index) => (
+                      <div key={index} className={"interactive-fill-stop-row" + (index === interactiveFillSelectedStop ? " is-selected" : "")}>
+                        <input type="color" aria-label={`Interactive Fill stop ${index + 1} color`} value={stop.color} onChange={(event) => patchInteractiveFillStop(index, { color: event.target.value })} />
+                        <input aria-label={`Interactive Fill stop ${index + 1} opacity`} type="number" min="0" max="100" value={Math.round(stop.opacity ?? 100)} onChange={(event) => patchInteractiveFillStop(index, { opacity: Math.max(0, Math.min(100, Number(event.target.value) || 0)) })} />
+                        <input aria-label={`Interactive Fill stop ${index + 1} position`} type="number" min="0" max="100" value={Math.round(stop.offset)} onChange={(event) => patchInteractiveFillStop(index, { offset: Math.max(0, Math.min(100, Number(event.target.value) || 0)) })} />
+                        <button type="button" aria-label={`Remove Interactive Fill stop ${index + 1}`} disabled={index === 0 || index === (interactiveFillHandles?.stops?.length ?? 0) - 1} onClick={() => removeInteractiveFillStopAt(index)}>×</button>
+                      </div>
+                    ))}
+                  </div>
+                  {(interactiveFillHandles?.stops?.length ?? 0) > 2 && <div className="interactive-fill-midpoints">
+                    <span className="interactive-fill-section-title">Midpoints</span>
+                    {interactiveFillMidpoints(interactiveFillHandles).map((midpoint) => (
+                      <label key={midpoint.index} className="interactive-fill-midpoint-row">Mid {midpoint.index + 1}
+                        <input type="range" min="0" max="100" value={Math.round(midpoint.offset)} onChange={(event) => setInteractiveFillMidpoint(midpoint.index, Number(event.target.value))} aria-label={`Interactive Fill midpoint ${midpoint.index + 1}`} />
+                      </label>
+                    ))}
+                  </div>}
+                  <span className="vector-draft-status">Tip: double-click the gradient line to insert a stop; drag midpoint handles to rebalance. G/Esc exit · Ctrl+Z undo.</span>
+                </div>}
+                {activeTool === "interactiveFill" && <p className="vector-draft-status">Tip: press G or Esc to leave Interactive Fill. Ctrl+Z undoes the last gesture.</p>}
                 {selectedObject && primitiveVectorShapes.includes(selectedObject.shape) && <button type="button" onClick={convertSelectedToCurves}>Convert to Curves</button>}
                 {pathDraft && <>
                   <span className="vector-draft-status">{pathDraft.length} nodes · {activeTool === "freehand" ? "Release pointer to finish" : activeTool === "bezier" ? "Click adds smooth segments; Enter finishes; Esc cancels" : "Click-drag curves; Enter finishes; Esc cancels"}</span>
@@ -9234,6 +10480,14 @@ function renderPageTabs(compact = false) {
         </div>
         <div className="editor-property-bar">
           <div className="editor-context-toolbar" role="group" aria-label="Contextual properties">
+            {(activeTool === "eyedropper" || activeTool === "gradientEyedropper") && <>
+              <span className="context-object-label">Eyedropper</span>
+              <div className="eyedropper-mode-toggle" role="group" aria-label="Eyedropper mode">
+                <button type="button" className={eyedropperMode === "sample" ? "is-current" : ""} aria-pressed={eyedropperMode === "sample"} title="Color Picker — click any rendered color to sample it" onClick={() => setEyedropperMode("sample")}><ToolIcon name="eyedropper" size={14} /><span className="mode-label">Color Picker</span></button>
+                <button type="button" className={eyedropperMode === "apply" ? "is-current" : ""} aria-pressed={eyedropperMode === "apply"} title="Apply Fill — click objects to apply the sampled color" onClick={() => setEyedropperMode("apply")}><ToolIcon name="fill" size={14} /><span className="mode-label">Apply Fill</span></button>
+              </div>
+            </>
+            }
             {selectedIds.length > 1 && <>
               <span className="context-object-label">Vector operations</span>
               <button className="boolean-operation-button" type="button" aria-label="Weld" title="Weld: merge selected shapes into one editable outline" data-tooltip="Weld" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("union")}><ToolIcon name="booleanWeld" /></button>
@@ -9396,9 +10650,9 @@ function renderPageTabs(compact = false) {
             <span className="toolbox-divider" />
             <span className="toolbox-section-label">ADVANCED</span>
             <div className="toolbox-flyout-anchor">
-              <button type="button" className={["contour", "blend", "envelope", "knife"].includes(activeTool) ? "is-current" : ""} title="Advanced vector tools — contour, blend, envelope, knife" aria-label="Open advanced vector tools" aria-expanded={advancedFlyoutOpen} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setAdvancedFlyoutPosition({ top: Math.max(8, Math.min(rect.top, window.innerHeight - 180)), left: rect.right + 6 }); setAdvancedFlyoutOpen((open) => !open); }}><ToolIcon name="layers" /><ToolIcon name="chevronRight" size={11} /></button>
-              {advancedFlyoutOpen && <div className="toolbox-flyout advanced-toolbox-flyout" style={advancedFlyoutPosition} role="group" aria-label="Advanced vector tools">
-                {[{ id: "contour", label: "Contour", icon: "outline", tip: "Create editable inward or outward offset bands" }, { id: "blend", label: "Blend", icon: "blend", tip: "Interpolate editable shapes with matching paths" }, { id: "envelope", label: "Envelope", icon: "envelope", tip: "Drag the four envelope corners to deform a custom vector" }, { id: "knife", label: "Knife", icon: "knife", tip: "Drag a cut line through selected closed vectors" }].map((tool) => <div className="toolbox-flyout-item" key={tool.id}><button id={`toolbox-${tool.id}-action`} type="button" className={activeTool === tool.id ? "is-current" : ""} title={tool.tip} aria-label={tool.label} aria-pressed={activeTool === tool.id} disabled={tool.id === "envelope" && selectedObject?.shape !== "custom"} onClick={() => { if (tool.id === "envelope") activateEnvelopeTool(); else setActiveTool(tool.id); setAdvancedFlyoutOpen(false); }}><ToolIcon name={tool.icon} /></button><label htmlFor={`toolbox-${tool.id}-action`}>{tool.label}</label></div>)}
+              <button type="button" className={["contour", "blend", "envelope", "knife", "smartFill", "interactiveFill", "eyedropper", "gradientEyedropper"].includes(activeTool) ? "is-current" : ""} title="Advanced and color tools" aria-label="Open advanced and color tools" aria-expanded={advancedFlyoutOpen} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setAdvancedFlyoutPosition({ top: Math.max(8, Math.min(rect.top, window.innerHeight - 250)), left: rect.right + 6 }); setAdvancedFlyoutOpen((open) => !open); }}><ToolIcon name="layers" /><ToolIcon name="chevronRight" size={11} /></button>
+              {advancedFlyoutOpen && <div className="toolbox-flyout advanced-toolbox-flyout" style={advancedFlyoutPosition} role="group" aria-label="Advanced and color tools">
+                {[{ id: "contour", label: "Contour", icon: "outline", tip: "Create editable inward or outward offset bands" }, { id: "blend", label: "Blend", icon: "blend", tip: "Interpolate editable shapes with matching paths" }, { id: "envelope", label: "Envelope", icon: "envelope", tip: "Drag the four envelope corners to deform a custom vector" }, { id: "knife", label: "Knife", icon: "knife", tip: "Drag a cut line through selected closed vectors" }, { id: "smartFill", label: "Smart Fill", icon: "smartFill", tip: "Click an enclosed region to create a new editable vector filled with the current Smart Fill settings" }, { id: "interactiveFill", label: "Interactive Fill", icon: "gradient", tip: "Directly edit the selected object's gradient by dragging its start, end, stop, and center handles on the canvas" }, { id: "eyedropper", label: "Eyedropper", icon: "eyedropper", tip: "Sample the rendered color under the pointer and apply it to the current Fill or Outline target" }, { id: "gradientEyedropper", label: "Gradient eyedropper", icon: "gradientEyedropper", tip: "Copy editable linear or radial gradients to selected text or vector fill" }].map((tool) => <div className="toolbox-flyout-item" key={tool.id}><button id={`toolbox-${tool.id}-action`} type="button" className={activeTool === tool.id ? "is-current" : ""} title={tool.tip} aria-label={tool.label} aria-pressed={activeTool === tool.id} disabled={tool.id === "envelope" && selectedObject?.shape !== "custom"} onClick={() => { if (tool.id === "envelope") activateEnvelopeTool(); else if (tool.id === "interactiveFill") activateInteractiveFillTool(); else setActiveTool(tool.id); setAdvancedFlyoutOpen(false); }}><ToolIcon name={tool.icon} /></button><label htmlFor={`toolbox-${tool.id}-action`}>{tool.label}</label></div>)}
               </div>}
             </div>
             <span className="toolbox-divider" />
@@ -9458,7 +10712,7 @@ function renderPageTabs(compact = false) {
                 {powerClipPlacementImageId && <div className="guideline-placement-status" role="status">PowerClip: click a vector shape container on this page. Press Esc to cancel.</div>}
                 {powerClipEditContainerId && <div className="guideline-placement-status" role="status">Editing PowerClip contents. Drag the image inside the container. Press Esc or click outside to finish.</div>}
               <div className="workspace-plane" role="group" aria-label="Pasteboard workspace" data-workspace-extent={WORKSPACE_EXTENT} style={{ width: `${workspaceCanvas.width}px`, height: `${workspaceCanvas.height}px`, transform: "translate(-50%, -50%)" }}>
-          <div ref={canvasRef} className={`poster-canvas tool-${activeTool}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: displayBackground, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) dragRef.current = null; blendPreviewRef.current = null; setSelectionMarquee(null); setShapeDraftState(null); setSnapFeedback(null); envelopeDragRef.current = null; }}>
+          <div ref={canvasRef} className={`poster-canvas tool-${activeTool}${eyedropperMode === "apply" && (activeTool === "eyedropper" || activeTool === "gradientEyedropper") ? " eyedropper-apply" : ""}`} style={{ aspectRatio: `${dimensions.width} / ${dimensions.height}`, left: `${workspacePageOffset.x}px`, top: `${workspacePageOffset.y}px`, width: `${fittedCanvas.width}px`, height: `${fittedCanvas.height}px`, maxWidth: "none", maxHeight: "none", backgroundColor: displayBackground, backgroundImage: backgroundMode === "gradient" ? backgroundGradientCss : "none", transform: `translate(${canvasViewOffset.x}px, ${canvasViewOffset.y}px) scale(${canvasZoom})`, transformOrigin: "center center", "--inverse-canvas-zoom": 1 / canvasZoom }} onPointerDown={beginCanvasPointer} onPointerMove={updateCanvasInteraction} onPointerUp={endCanvasInteraction} onPointerCancel={(event) => { canvasPointersRef.current.delete(event.pointerId); pinchRef.current = null; if (dragRef.current?.pointerId == null || dragRef.current.pointerId === event.pointerId) { if (dragRef.current?.type === "image-node" && dragRef.current.startPolygon) setImagePolygonDraft(dragRef.current.startPolygon); dragRef.current = null; } blendPreviewRef.current = null; setSelectionMarquee(null); setNodeMarquee(null); setShapeDraftState(null); setSnapFeedback(null); envelopeDragRef.current = null; }}>
                 <div className="poster-artwork">
                   {displayBackgroundImage && <img className="poster-background-image" src={displayBackgroundImage} alt="" draggable="false" decoding="async" />}
                   {backgroundOverlayEnabled && <div className="poster-background-overlay" style={{ opacity: backgroundOverlayOpacity / 100 }} />}
@@ -9486,6 +10740,10 @@ function renderPageTabs(compact = false) {
                     {shapeDraft.tool === "ellipse" && <ellipse cx={shapeDraftBounds.x + shapeDraftBounds.width / 2} cy={shapeDraftBounds.y + shapeDraftBounds.height / 2} rx={shapeDraftBounds.width / 2} ry={shapeDraftBounds.height / 2} fill={fillEnabled ? `${vectorFill}66` : "none"} stroke={strokeEnabled ? vectorStroke : "none"} strokeWidth="0.4" vectorEffect="non-scaling-stroke" />}
                     {shapeDraft.tool === "polygon" && <polygon points={polygonDraftPoints} fill={fillEnabled ? `${vectorFill}66` : "none"} stroke={strokeEnabled ? vectorStroke : "none"} strokeWidth="0.4" vectorEffect="non-scaling-stroke" />}
                     {shapeDraft.tool === "knife" && <line x1={shapeDraft.start.x} y1={shapeDraft.start.y} x2={shapeDraft.point.x} y2={shapeDraft.point.y} stroke="#da4936" strokeWidth="0.45" vectorEffect="non-scaling-stroke" />}
+                    {shapeDraft.tool === "smartFill" && <line x1={shapeDraft.start.x} y1={shapeDraft.start.y} x2={shapeDraft.point.x} y2={shapeDraft.point.y} stroke="#da4936" strokeWidth="0.3" strokeDasharray="3 3" vectorEffect="non-scaling-stroke" />}
+                  </svg>}
+                  {smartFillPreview && <svg className="smart-fill-preview" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                    <polygon points={smartFillPreview.ring.map((point) => `${point.x},${point.y}`).join(" ")} fill={smartFillOptions.fillEnabled ? `${smartFillOptions.fillColor}99` : "none"} stroke={smartFillOptions.outlineEnabled ? smartFillOptions.outlineColor : "none"} strokeWidth="0.5" vectorEffect="non-scaling-stroke" />
                   </svg>}
                   {snapFeedback && <div className="snap-feedback-layer" aria-hidden="true">
                     <svg className="snap-feedback-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
@@ -9501,6 +10759,7 @@ function renderPageTabs(compact = false) {
                     <circle cx={blendPreviewRef.current.sourceX ?? 50} cy={blendPreviewRef.current.sourceY ?? 50} r="1.5" fill="#007acc" />
                   </svg>}
                   {selectionMarquee && <div className="selection-marquee" style={{ left: `${Math.min(selectionMarquee.startX, selectionMarquee.x)}%`, top: `${Math.min(selectionMarquee.startY, selectionMarquee.y)}%`, width: `${Math.abs(selectionMarquee.x - selectionMarquee.startX)}%`, height: `${Math.abs(selectionMarquee.y - selectionMarquee.startY)}%` }} />}
+                  {nodeMarquee?.active && <div className="node-marquee" style={{ left: `${Math.min(nodeMarquee.startX, nodeMarquee.currentX)}%`, top: `${Math.min(nodeMarquee.startY, nodeMarquee.currentY)}%`, width: `${Math.abs(nodeMarquee.currentX - nodeMarquee.startX)}%`, height: `${Math.abs(nodeMarquee.currentY - nodeMarquee.startY)}%` }} />}
                   {canvasTextEdit && activeCanvasTextObject && <div
                     className="canvas-text-editor-container"
                     style={{
@@ -9923,9 +11182,9 @@ function renderPageTabs(compact = false) {
                 {selectedObject.effectStrokeEnabled && <>
                   <label className="field-label color-label">Effects stroke color<input type="color" value={selectedObject.effectStrokeColor ?? "#17352c"} onPointerDown={saveHistory} onChange={(event) => updateSelected({ effectStrokeColor: event.target.value })} /></label>
                   <label className="field-label" htmlFor="effect-stroke-width">Effects stroke width <span>{selectedObject.effectStrokeWidth ?? 2}</span></label>
-                  <input id="effect-stroke-width" className="size-range" type="range" min="0.5" max="12" step="0.5" value={selectedObject.effectStrokeWidth ?? 2} onPointerDown={saveHistory} onChange={(event) => updateSelected({ effectStrokeWidth: Number(event.target.value) })} />
+                  <input id="effect-stroke-width" className="size-range" type="range" min="0.5" max="12" step="0.5" value={selectedObject.effectStrokeWidth ?? 2} onPointerDown={(event) => beginEffectRangeHistory("effectStrokeWidth", event)} onPointerUp={(event) => endEffectRangeHistory("effectStrokeWidth", event)} onKeyDown={(event) => beginEffectRangeHistory("effectStrokeWidth", event)} onBlur={() => endEffectRangeHistory("effectStrokeWidth")} onChange={(event) => updateSelected({ effectStrokeWidth: Number(event.target.value) })} />
                   <label className="field-label" htmlFor="effect-stroke-opacity">Effects stroke opacity <span>{selectedObject.effectStrokeOpacity ?? 100}%</span></label>
-                  <input id="effect-stroke-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.effectStrokeOpacity ?? 100} onPointerDown={saveHistory} onChange={(event) => updateSelected({ effectStrokeOpacity: Number(event.target.value) })} />
+                  <input id="effect-stroke-opacity" className="size-range" type="range" min="0" max="100" value={selectedObject.effectStrokeOpacity ?? 100} onPointerDown={(event) => beginEffectRangeHistory("effectStrokeOpacity", event)} onPointerUp={(event) => endEffectRangeHistory("effectStrokeOpacity", event)} onKeyDown={(event) => beginEffectRangeHistory("effectStrokeOpacity", event)} onBlur={() => endEffectRangeHistory("effectStrokeOpacity")} onChange={(event) => updateSelected({ effectStrokeOpacity: Number(event.target.value) })} />
                 </>}
                 {selectedObject.shape === "custom" && <>
                 <label className="effect-toggle"><input type="checkbox" checked={activeTool === "node"} onChange={(event) => { setActiveTool(event.target.checked ? "node" : "select"); setSelectedNodeIndex(null); }} />Edit vector nodes</label>
@@ -10219,7 +11478,7 @@ function renderPageTabs(compact = false) {
   <div className="app">
 <header className="header">
   <div className="home-brand">
-    <button type="button" className="home-logo-trigger" aria-label="Qadri Poster Maker home" onClick={handleLogoClick}><img className="logo" src="/logo.png" alt="Qadri Poster Maker logo" /></button>
+    <button type="button" className="home-logo-trigger" aria-label="Qadri Poster Maker home" onClick={handleLogoClick}><img className="logo" src="/qadri-master-icon.png" alt="Qadri Poster Maker logo" /></button>
     <div><strong>Qadri Poster Maker</strong><span>Design Studio</span></div>
   </div>
 

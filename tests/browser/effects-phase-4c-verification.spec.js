@@ -31,15 +31,44 @@ async function shapeSettings(page) {
   return section;
 }
 
+async function captureEffectUndoState(page, label) {
+  const state = await page.evaluate((checkpoint) => {
+    const width = document.querySelector('#effect-stroke-width');
+    const section = document.querySelector('[data-docker-section="shape"]');
+    const selected = document.querySelector('.canvas-control-object.is-selected, .canvas-control-object[aria-selected="true"]');
+    const id = selected?.getAttribute('data-object-id') ?? document.querySelector('.canvas-control-object[data-object-id]')?.getAttribute('data-object-id') ?? null;
+    const art = id ? document.querySelector(`.canvas-art-object[data-object-id="${CSS.escape(id)}"] .canvas-vector-shape`) : null;
+    return { checkpoint, selectedId: id, sectionPresent: Boolean(section), sectionOpen: section?.open ?? null, widthCount: document.querySelectorAll('#effect-stroke-width').length, widthConnected: width?.isConnected ?? false, widthVisible: Boolean(width && width.getClientRects().length), widthEnabled: width ? !width.disabled : null, widthValue: width?.value ?? null, widthAttribute: width?.getAttribute('value') ?? null, renderedStrokes: [...(art?.querySelectorAll('[stroke]') ?? [])].map((node) => ({ color: node.getAttribute('stroke'), width: node.getAttribute('stroke-width'), opacity: node.getAttribute('stroke-opacity') })) };
+  }, label);
+  console.log('[effect-width-state]', JSON.stringify(state));
+}
+
 async function setRange(page, locator, value) {
   const settings = await locator.evaluate((element) => ({ min: Number(element.min), max: Number(element.max), step: Number(element.step || 1) }));
-  const bounds = await locator.boundingBox();
-  const ratio = (value - settings.min) / (settings.max - settings.min);
-  await page.mouse.click(bounds.x + 8 + ratio * Math.max(1, bounds.width - 16), bounds.y + bounds.height / 2);
+  await locator.focus();
   const current = Number(await locator.inputValue());
   const delta = Math.round((value - current) / settings.step);
-  if (delta) await locator.press(delta > 0 ? "ArrowRight" : "ArrowLeft", { timeout: 3000 });
-  for (let index = 1; index < Math.abs(delta); index += 1) await locator.press(delta > 0 ? "ArrowRight" : "ArrowLeft", { timeout: 3000 });
+  for (let index = 0; index < Math.abs(delta); index += 1) await page.keyboard.press(delta > 0 ? "ArrowRight" : "ArrowLeft");
+}
+
+async function dragRangeFromMeasuredGeometry(page, locator, value) {
+  const geometry = await locator.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    return { tag: element.tagName, type: element.type, x: rect.x, y: rect.y, width: rect.width, height: rect.height, min: Number(element.min), max: Number(element.max), step: Number(element.step || 1), value: Number(element.value), visible: rect.width > 0 && rect.height > 0 && style.visibility !== "hidden", enabled: !element.disabled, orientation: style.writingMode, transform: style.transform, appearance: style.appearance };
+  });
+  expect(geometry).toMatchObject({ tag: "INPUT", type: "range", visible: true, enabled: true, orientation: "horizontal-tb", transform: "none" });
+  const inset = 7;
+  const usable = geometry.width - inset * 2;
+  expect(usable).toBeGreaterThan(0);
+  const xFor = (v) => geometry.x + inset + ((v - geometry.min) / (geometry.max - geometry.min)) * usable;
+  const y = geometry.y + geometry.height / 2;
+  console.log("MEASURED_RANGE_GEOMETRY", JSON.stringify({ ...geometry, start: { x: xFor(geometry.value), y }, target: { x: xFor(value), y }, inset }));
+  await page.mouse.move(xFor(geometry.value), y);
+  await page.mouse.down();
+  await page.mouse.move(xFor(value), y, { steps: 8 });
+  await page.mouse.up();
+  await expect(locator).toHaveValue(String(value));
 }
 
 function jpegDimensions(bytes) {
@@ -69,6 +98,206 @@ async function downloadFormat(page, format, outputPath) {
 }
 
 test.describe("Effects Phase 4C UI verification", () => {
+  test("Effect Stroke width keyboard-only history capture diagnostic", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop Effects history diagnostic.");
+    const traces = [];
+    page.on("console", (message) => { if (message.text().includes("[QPM_HISTORY_TRACE]")) traces.push(message.text()); });
+    await openEditor(page);
+    const shape = await drawShape(page, "Rectangle tool", 0.28, 0.28);
+    const id = await shape.getAttribute("data-object-id");
+    const section = await shapeSettings(page);
+    await section.getByLabel("Fill enabled", { exact: true }).check();
+    await section.getByLabel("Stroke enabled", { exact: true }).check();
+    await section.getByLabel("Stroke color", { exact: true }).fill("#ff0000");
+    await setRange(page, section.locator("#custom-stroke-width"), 3);
+    await section.getByLabel("Effects stroke enabled", { exact: true }).check();
+    await section.getByLabel("Effects stroke color", { exact: true }).fill("#0000ff");
+    const width = section.locator("#effect-stroke-width");
+    const inspect = async (step) => {
+      const state = await page.evaluate(() => window.__QPM_DEV_INSPECT__());
+      const input = await width.inputValue();
+      const object = state.objects.find((item) => item.id === id);
+      console.log("KEYBOARD_WIDTH_STATE", JSON.stringify({ step, selectedIds: state.selectedIds, object, history: state.history, redoStack: state.redoStack, input }));
+      return { state, object };
+    };
+    const before = await inspect("initial");
+    expect(before.object.effectStrokeWidth ?? 2).toBe(2);
+    const oldHistoryLength = before.state.history.length;
+    await width.focus();
+    for (let index = 0; index < 6; index += 1) {
+      await width.press("ArrowRight");
+      const current = await inspect(`arrow-${index + 1}`);
+      expect(current.object.effectStrokeWidth).toBe(2.5 + index * 0.5);
+      await expect(width).toHaveValue(String(2.5 + index * 0.5));
+    }
+    const after = await inspect("width-5");
+    console.log("WIDTH_HISTORY_DELTA", JSON.stringify({ oldHistoryLength, newHistoryLength: after.state.history.length, traces }));
+    await fs.writeFile(testInfo.outputPath("keyboard-only-width-state.json"), JSON.stringify({ traces, before: before.state, after: after.state }, null, 2));
+    const top = after.state.history.at(-1);
+    expect(top.kind).toBe("objects");
+    expect(top.snapshot[0]).toMatchObject({ effectStrokeEnabled: true, effectStrokeColor: "#0000ff", strokeWidth: 3 });
+    expect(top.snapshot[0].effectStrokeWidth ?? 2).toBe(2);
+    const undoButton = page.locator(".editor-command-bar").getByRole("button", { name: "Undo", exact: true });
+    await undoButton.focus();
+    await page.locator(".editor-command-bar").getByRole("button", { name: "Undo", exact: true }).click();
+    let restored = await inspect("toolbar-undo");
+    expect(restored.object.effectStrokeWidth ?? 2).toBe(2);
+    await expect(width).toHaveValue("2");
+    await page.locator(".editor-command-bar").getByRole("button", { name: "Redo", exact: true }).click();
+    restored = await inspect("toolbar-redo");
+    expect(restored.object.effectStrokeWidth).toBe(5);
+    await expect(width).toHaveValue("5");
+    await page.locator(".editor-command-bar").getByRole("button", { name: "Undo", exact: true }).focus();
+    await page.keyboard.press("Control+z");
+    restored = await inspect("keyboard-undo");
+    expect(restored.object.effectStrokeWidth ?? 2).toBe(2);
+    await page.keyboard.press("Control+Shift+z");
+    restored = await inspect("keyboard-redo");
+    expect(restored.object.effectStrokeWidth).toBe(5);
+  });
+
+  test("Effect Stroke opacity keyboard history and Undo Redo", async ({ page }) => {
+    test.skip(test.info().project.name !== "desktop-edge", "Desktop Effects history diagnostic.");
+    await openEditor(page);
+    const shape = await drawShape(page, "Rectangle tool", 0.28, 0.28);
+    const id = await shape.getAttribute("data-object-id");
+    const section = await shapeSettings(page);
+    await section.getByLabel("Effects stroke enabled", { exact: true }).check();
+    await section.getByLabel("Effects stroke color", { exact: true }).fill("#0000ff");
+    const opacity = section.locator("#effect-stroke-opacity");
+    const inspect = async () => {
+      const state = await page.evaluate(() => window.__QPM_DEV_INSPECT__());
+      return { state, object: state.objects.find((item) => item.id === id) };
+    };
+    let data = await inspect();
+    expect(data.object.effectStrokeOpacity ?? 100).toBe(100);
+    await opacity.focus();
+    for (let step = 0; step < 3; step += 1) await page.keyboard.press("PageDown");
+    for (let step = 0; step < 5; step += 1) await page.keyboard.press("ArrowLeft");
+    data = await inspect();
+    expect(data.object.effectStrokeOpacity).toBe(65);
+    await expect(opacity).toHaveValue("65");
+    console.log("OPACITY_PRE_UNDO", JSON.stringify({ object: data.object, selectedIds: data.state.selectedIds, history: data.state.history, redoStack: data.state.redoStack }));
+    expect(data.state.history.at(-1).snapshot[0]).toMatchObject({ effectStrokeEnabled: true, effectStrokeColor: "#0000ff" });
+    expect(data.state.history.at(-1).snapshot[0].effectStrokeOpacity ?? 100).toBe(100);
+    const undoButton = page.locator(".editor-command-bar").getByRole("button", { name: "Undo", exact: true });
+    await undoButton.focus();
+    console.log("OPACITY_UNDO_FOCUS", await page.evaluate(() => ({ tag: document.activeElement?.tagName, editable: Boolean(document.activeElement?.closest("input,textarea,select,[contenteditable='true']")) })));
+    await page.keyboard.press("Control+z");
+    data = await inspect();
+    console.log("OPACITY_POST_UNDO", JSON.stringify({ object: data.object, selectedIds: data.state.selectedIds, history: data.state.history, redoStack: data.state.redoStack }));
+    expect(data.object.effectStrokeOpacity ?? 100).toBe(100);
+    await expect(opacity).toHaveValue("100");
+    await page.keyboard.press("Control+Shift+z");
+    data = await inspect();
+    expect(data.object.effectStrokeOpacity).toBe(65);
+    await expect(opacity).toHaveValue("65");
+  });
+
+  async function prepareVerifiedWidthFive(page, mode) {
+    const pageErrors = [];
+    const consoleErrors = [];
+    const traceEvents = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    page.on("console", (message) => {
+      if (message.type() === "error") consoleErrors.push(message.text());
+      if (message.text().includes("[QPM_HISTORY_TRACE]")) {
+        const payload = message.text().slice(message.text().indexOf("{"));
+        try { traceEvents.push({ receivedAt: new Date().toISOString(), ...JSON.parse(payload) }); } catch {}
+      }
+      if (message.text().includes("[QPM_WIDTH_EVENT]")) {
+        const payload = message.text().slice(message.text().indexOf("{"));
+        try { traceEvents.push({ receivedAt: new Date().toISOString(), event: "width-control-event", ...JSON.parse(payload) }); } catch {}
+      }
+    });
+    await openEditor(page);
+    const shape = await drawShape(page, "Rectangle tool", 0.28, 0.28);
+    const objectId = await shape.getAttribute("data-object-id");
+    expect(objectId, "created shape must have an object ID").toBeTruthy();
+    const section = await shapeSettings(page);
+    await section.getByLabel("Fill enabled", { exact: true }).check();
+    await section.getByLabel("Stroke enabled", { exact: true }).check();
+    await section.getByLabel("Stroke color", { exact: true }).fill("#ff0000");
+    await setRange(page, section.locator("#custom-stroke-width"), 3);
+    await section.getByLabel("Effects stroke enabled", { exact: true }).check();
+    await section.getByLabel("Effects stroke color", { exact: true }).fill("#0000ff");
+    await page.evaluate(() => {
+      for (const type of ["pointerdown", "input", "change", "pointerup"]) document.addEventListener(type, (event) => {
+        if (event.target?.id === "effect-stroke-width") console.info("[QPM_WIDTH_EVENT]", JSON.stringify({ type, time: performance.now(), value: event.target.value }));
+      }, true);
+    });
+    await setRange(page, section.locator("#effect-stroke-width"), 5);
+    const inspect = async (checkpoint) => {
+      const state = await page.evaluate(() => window.__QPM_DEV_INSPECT__?.() ?? null);
+      expect(state, "development state inspector must be available").not.toBeNull();
+      const object = state.objects.find((item) => item.id === state.selectedId);
+      const entry = { checkpoint, selectedIds: state.selectedIds, selectedId: state.selectedId, effectStrokeWidth: object?.effectStrokeWidth, effectStrokeEnabled: object?.effectStrokeEnabled, strokeWidth: object?.strokeWidth, history: state.history.at(-1), redo: state.redoStack.at(-1) };
+      console.log("[QPM_DEV_INSPECT]", JSON.stringify(entry));
+      return { state, object };
+    };
+    const width = page.locator("#effect-stroke-width");
+    const art = page.locator(`.canvas-art-object[data-object-id="${objectId}"] .canvas-vector-shape`);
+    await expect(page.locator(`.canvas-control-object[data-object-id="${objectId}"]`)).toBeVisible();
+    await expect(section.getByLabel("Stroke enabled", { exact: true })).toBeChecked();
+    await expect(section.locator("#custom-stroke-width")).toHaveValue("3");
+    await expect(width).toBeVisible();
+    await expect(width).toBeEnabled();
+    await expect(width).toHaveValue("5");
+    await expect(art.locator('rect[stroke="#0000ff"]')).toHaveAttribute("stroke-width", "5");
+    await expect(art.locator('rect[stroke="#ff0000"]')).toHaveAttribute("stroke-width", "3");
+    const pre = await page.evaluate((id) => {
+      const widthInput = document.querySelector("#effect-stroke-width");
+      const effect = document.querySelector(`.canvas-art-object[data-object-id="${CSS.escape(id)}"] .canvas-vector-shape rect[stroke="#0000ff"]`);
+      const native = document.querySelector(`.canvas-art-object[data-object-id="${CSS.escape(id)}"] .canvas-vector-shape rect[stroke="#ff0000"]`);
+      return { id, widthConnected: widthInput?.isConnected, width: widthInput?.value, effectWidth: effect?.getAttribute("stroke-width"), nativeWidth: native?.getAttribute("stroke-width") };
+    }, objectId);
+    expect(pre).toEqual({ id: objectId, widthConnected: true, width: "5", effectWidth: "5", nativeWidth: "3" });
+    const actual = await inspect(`${mode}:pre-undo`);
+    expect(actual.state.selectedIds).toContain(objectId);
+    expect(actual.object).toMatchObject({ effectStrokeEnabled: true, effectStrokeWidth: 5, strokeWidth: 3 });
+    console.log("PRE-UNDO VERIFIED", JSON.stringify({ ...pre, objectWidth: actual.object.effectStrokeWidth }));
+    return { objectId, width, art, pageErrors, consoleErrors, inspect, traceEvents };
+  }
+
+  test("Effect Stroke toolbar Undo from verified width 5 state", async ({ page }, testInfo) => {
+    test.skip(test.info().project.name !== "desktop-edge", "Desktop Effects Undo diagnostic.");
+    let state;
+    try {
+      state = await prepareVerifiedWidthFive(page, "toolbar");
+      console.log("UNDO ACTION START toolbar", state.objectId);
+      await page.locator(".editor-command-bar").getByRole("button", { name: "Undo", exact: true }).click({ timeout: 5000 });
+      console.log("UNDO ACTION COMPLETE toolbar", JSON.stringify({ pageErrors: state.pageErrors, consoleErrors: state.consoleErrors }));
+      await expect.poll(async () => (await state.inspect("toolbar:post-undo")).object?.effectStrokeWidth ?? 2, { timeout: 3000 }).toBe(2);
+      await expect(state.width).toHaveValue("2", { timeout: 5000 });
+      await expect(state.art.locator('rect[stroke="#0000ff"]')).toHaveAttribute("stroke-width", "2", { timeout: 5000 });
+      await expect(page.locator(`.canvas-control-object[data-object-id="${state.objectId}"]`)).toBeVisible();
+      await state.inspect("toolbar:post-undo-render");
+      await page.locator(".editor-command-bar").getByRole("button", { name: "Redo", exact: true }).click({ timeout: 5000 });
+      await expect.poll(async () => (await state.inspect("toolbar:post-redo")).object?.effectStrokeWidth, { timeout: 3000 }).toBe(5);
+    } finally {
+      if (state) await fs.writeFile(testInfo.outputPath("toolbar-width-ordered-trace.json"), JSON.stringify({ events: state.traceEvents, pageErrors: state.pageErrors, consoleErrors: state.consoleErrors }, null, 2));
+    }
+  });
+
+  test("Effect Stroke keyboard Undo from verified width 5 state", async ({ page }) => {
+    test.skip(test.info().project.name !== "desktop-edge", "Desktop Effects Undo diagnostic.");
+    const state = await prepareVerifiedWidthFive(page, "keyboard");
+    await page.locator(".editor-command-bar").getByRole("button", { name: "Undo", exact: true }).focus();
+    const focusedState = await state.inspect("keyboard:after-non-editable-focus");
+    expect(focusedState.state.selectedIds).toContain(state.objectId);
+    expect(focusedState.object.effectStrokeWidth).toBe(5);
+    console.log("UNDO ACTION START keyboard", state.objectId);
+    await page.keyboard.press("Control+z", { timeout: 5000 });
+    console.log("UNDO ACTION COMPLETE keyboard", JSON.stringify({ pageErrors: state.pageErrors, consoleErrors: state.consoleErrors }));
+    await expect.poll(async () => (await state.inspect("keyboard:post-undo")).object?.effectStrokeWidth ?? 2, { timeout: 3000 }).toBe(2);
+    await expect(state.width).toHaveValue("2", { timeout: 5000 });
+    await expect(state.art.locator('rect[stroke="#0000ff"]')).toHaveAttribute("stroke-width", "2", { timeout: 5000 });
+    await expect(page.locator(`.canvas-control-object[data-object-id="${state.objectId}"]`)).toBeVisible();
+    await state.inspect("keyboard:post-undo-render");
+    await page.keyboard.press("Control+Shift+z", { timeout: 5000 });
+    await expect.poll(async () => (await state.inspect("keyboard:post-redo")).object?.effectStrokeWidth, { timeout: 3000 }).toBe(5);
+  });
+
   test("rectangle native outline and effect stroke coexist and remain independent", async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-edge", "Desktop Docker interaction test.");
     await openEditor(page);
@@ -88,16 +317,13 @@ test.describe("Effects Phase 4C UI verification", () => {
 
     const svg = page.locator(`.canvas-art-object[data-object-id="${await shape.getAttribute("data-object-id")}"] .canvas-vector-shape`);
     await expect(svg.locator("rect")).toHaveCount(2);
-    const strokes = await svg.locator("rect").evaluateAll((nodes) => nodes.map((node) => ({
-      fill: node.getAttribute("fill"),
-      stroke: node.getAttribute("stroke"),
-      width: node.getAttribute("stroke-width"),
-      opacity: node.getAttribute("stroke-opacity"),
-    })));
-    expect(strokes).toEqual([
-      { fill: expect.any(String), stroke: "#ff0000", width: "3", opacity: "0.4" },
-      { fill: "none", stroke: "#0000ff", width: "5", opacity: "0.75" },
-    ]);
+    const nativeStroke = svg.locator('rect[stroke="#ff0000"]');
+    const effectStroke = svg.locator('rect[stroke="#0000ff"]');
+    await expect(nativeStroke).toHaveAttribute("stroke-width", "3");
+    await expect(nativeStroke).toHaveAttribute("stroke-opacity", "0.4");
+    await expect(effectStroke).toHaveAttribute("stroke-width", "5");
+    await expect(effectStroke).toHaveAttribute("stroke-opacity", "0.75");
+    await expect(effectStroke).toHaveAttribute("fill", "none");
     await page.screenshot({ path: "test-evidence/effects-phase-4c/rectangle-both-strokes.png" });
 
     await native.uncheck();
@@ -416,17 +642,36 @@ test.describe("Effects Phase 4C UI verification", () => {
     await editBar.getByRole("button", { name: "Redo", exact: true }).click();
     await expect(effectColor).toHaveValue("#0000ff");
 
+    await captureEffectUndoState(page, "before width change");
     await setRange(page, section.locator("#effect-stroke-width"), 5);
-    await editBar.getByRole("button", { name: "Undo", exact: true }).click();
-    await expect(section.locator("#effect-stroke-width")).toHaveValue("2");
+    await captureEffectUndoState(page, "after width change");
+    await captureEffectUndoState(page, "before undo");
+    await editBar.getByRole("button", { name: "Undo", exact: true }).focus();
+    await page.keyboard.press("Control+z", { timeout: 3000 });
+    await captureEffectUndoState(page, "after undo");
+    await page.screenshot({ path: testInfo.outputPath("effect-width-after-undo.png") });
+    await captureEffectUndoState(page, "assertion checkpoint");
+    await expect(page.locator("#effect-stroke-width")).toHaveValue("2");
     await editBar.getByRole("button", { name: "Redo", exact: true }).click();
-    await expect(section.locator("#effect-stroke-width")).toHaveValue("5");
+    await expect(page.locator("#effect-stroke-width")).toHaveValue("5");
 
-    await setRange(page, section.locator("#effect-stroke-opacity"), 65);
-    await editBar.getByRole("button", { name: "Undo", exact: true }).click();
-    await expect(section.locator("#effect-stroke-opacity")).toHaveValue("100");
-    await editBar.getByRole("button", { name: "Redo", exact: true }).click();
-    await expect(section.locator("#effect-stroke-opacity")).toHaveValue("65");
+    const effectOpacity = page.locator("#effect-stroke-opacity");
+    await expect(effectOpacity).toHaveValue("100");
+    await effectOpacity.click();
+    const clickedOpacity = Number(await effectOpacity.inputValue());
+    expect(Number.isFinite(clickedOpacity), "opacity slider click should produce a numeric range value").toBe(true);
+    const opacitySteps = 65 - clickedOpacity;
+    for (let index = 0; index < Math.abs(opacitySteps); index += 1) {
+      await effectOpacity.press(opacitySteps > 0 ? "ArrowRight" : "ArrowLeft", { timeout: 3000 });
+    }
+    await expect(effectOpacity).toHaveValue("65");
+    const undoButton = page.getByRole("button", { name: "Undo", exact: true }).filter({ visible: true }).first();
+    await expect(undoButton).toBeEnabled();
+    await undoButton.focus();
+    await page.keyboard.press("Control+z");
+    await expect(page.locator("#effect-stroke-opacity")).toHaveValue("100");
+    await page.keyboard.press("Control+Shift+z");
+    await expect(page.locator("#effect-stroke-opacity")).toHaveValue("65");
     await expect(art.locator('rect[stroke="#ff0000"]')).toHaveCount(1);
     await expect(art.locator('rect[stroke="#0000ff"]')).toHaveCount(1);
 
