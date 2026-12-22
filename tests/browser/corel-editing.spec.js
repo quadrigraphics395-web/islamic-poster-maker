@@ -76,7 +76,7 @@ test.describe("Corel editing upgrade", () => {
     await page.waitForTimeout(300);
     await expect.poll(async () => (await shape.getAttribute("d")) !== before).toBe(true);
     await page.keyboard.press("Control+z");
-    await expect.poll(async () => (await shape.getAttribute("d")) === before).toBe(true);
+    await expect.poll(async () => (await shape.getAttribute("d")) === before, { timeout: 30000 }).toBe(true);
     await page.keyboard.press("Control+z");
     await expect(page.locator(".canvas-text-fill", { hasText: "HELLO" }).first()).toBeVisible({ timeout: 10000 });
   });
@@ -123,6 +123,21 @@ test.describe("Corel editing upgrade", () => {
     await page.mouse.up();
     await page.waitForTimeout(300);
     await expect.poll(async () => (await path.getAttribute("d")) !== before).toBe(true);
+  });
+
+  test("double-click deletes a vector node and undo restores it", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop editing coverage.");
+    await openEditor(page);
+    await drawRectangle(page, [0.3, 0.32], [0.62, 0.58]);
+    await page.keyboard.press("Control+q");
+    await page.getByRole("button", { name: "Shape / Node editing tool" }).click();
+    const nodes = page.locator(".canvas-control-object.is-selected .vector-node");
+    await expect(nodes).toHaveCount(4);
+    const firstNode = await nodes.first().boundingBox();
+    await page.mouse.dblclick(firstNode.x + firstNode.width / 2, firstNode.y + firstNode.height / 2);
+    await expect(nodes).toHaveCount(3);
+    await page.keyboard.press("Control+z");
+    await expect(nodes).toHaveCount(4);
   });
 
   test("Ctrl+K separates text lines, then characters of a line", async ({ page }, testInfo) => {

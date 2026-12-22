@@ -6800,7 +6800,7 @@ if (object?.gradientType === "ellipse") {
     } else if (event.currentTarget === canvasWrapRef.current && !fromPasteboard) {
       return;
     }
-    if (event.button !== 0 || event.target.closest(".resize-handle, .vector-node-overlay, .group-selection-outline")) return;
+    if (event.button !== 0 || (activeTool !== "smartFill" && event.target.closest(".resize-handle, .vector-node-overlay, .group-selection-outline"))) return;
     if (activeTool === "zoom") return;
     event.preventDefault();
     if (activeTool === "pan") {
@@ -6812,7 +6812,7 @@ if (object?.gradientType === "ellipse") {
     if (!point) return;
     // Track empty-space pointerdown for Smart Pick behavior.
     // If the user clicks empty space without starting a gesture, switch to Pick tool on release.
-    if (!event.target.closest(".canvas-object") && activeTool !== "select" && activeTool !== "pan" && activeTool !== "zoom") {
+    if (!event.target.closest(".canvas-object") && activeTool !== "select" && activeTool !== "pan" && activeTool !== "zoom" && activeTool !== "smartFill") {
       emptyClickRef.current = { clientX: event.clientX, clientY: event.clientY, pointerId: event.pointerId };
     } else {
       emptyClickRef.current = null;
@@ -8021,6 +8021,7 @@ if (object?.gradientType === "ellipse") {
 
 
   function resizeObject(event, object, corner) {
+    if (activeTool === "smartFill") return;
     event.preventDefault();
     event.stopPropagation();
     if (object.locked || event.button !== 0) return;

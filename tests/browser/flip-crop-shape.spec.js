@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import fs from "node:fs";
 
 async function openEditor(page) {
   await page.goto("/");
@@ -197,7 +198,7 @@ test.describe("Shape Tool - image corner nodes", () => {
       pointerType: "mouse",
     });
     await page.waitForTimeout(300);
-    const content = page.locator('.canvas-art-object[data-object-id^="image-"] .canvas-object-content').first();
-    await expect.poll(() => content.evaluate((el) => el.style.clipPath || el.style.webkitClipPath)).toMatch(/polygon/);
+    const imageContent = page.locator('.canvas-art-object[data-object-id^="image-"] img.canvas-image').first();
+    await expect.poll(() => imageContent.evaluate((el) => el.style.clipPath || el.style.webkitClipPath)).toMatch(/polygon/);
   });
 });

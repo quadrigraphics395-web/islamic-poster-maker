@@ -34,6 +34,10 @@ async function selectSmartFillTool(page) {
   }
   const item = page.locator(".toolbox-flyout-item", { hasText: "Smart Fill" }).first();
   await item.locator("button").click();
+  // The flyout closes immediately on activation. Wait for the editor's canvas
+  // class to reflect the React state transition before sending a canvas event,
+  // especially on touch emulation where the commit can trail the click.
+  await expect(page.locator(".poster-canvas")).toHaveClass(/\btool-smartFill\b/);
 }
 
 async function openVectorMenu(page) {
@@ -79,6 +83,7 @@ async function sourceShapes(page) {
     const r = el.getBoundingClientRect();
     const cx = (r.left + r.width / 2 - cr.left) / cr.width;
     const cy = (r.top + r.height / 2 - cr.top) / cr.height;
+    const pageWidthPerHeight = cr.width / cr.height;
     const pct = (value) => (String(value).trim().endsWith("%") ? parseFloat(value) / 100 : parseFloat(value));
     const hw = pct(style.width) / 2;
     const hh = pct(style.height) / 2;
@@ -90,7 +95,13 @@ async function sourceShapes(page) {
     }
     if (tag === "rect") {
       const cos = Math.cos(angle), sin = Math.sin(angle);
-      const c = (x, y) => ({ x: cx + x * cos - y * sin, y: cy + x * sin + y * cos });
+      // The editor rotates in document-space pixels. Page percentages have
+      // different x/y scales on a portrait page, so convert across that aspect
+      // ratio before applying the rotation and normalize back afterward.
+      const c = (x, y) => ({
+        x: cx + x * cos - y / pageWidthPerHeight * sin,
+        y: cy + x * pageWidthPerHeight * sin + y * cos,
+      });
       return { type: "rect", points: [c(-hw, -hh), c(hw, -hh), c(hw, hh), c(-hw, hh)] };
     }
     if (tag === "ellipse") return { type: "ellipse", cx, cy, rx: hw, ry: hh };
@@ -466,9 +477,27 @@ test.describe("Smart Fill Ã¢â‚¬â€ curved and rotated boundaries", () 
     await page.getByRole("button", { name: "Pick / Selection tool", exact: true }).click();
     const before = await page.locator('.canvas-art-object[data-object-id^="shape-"]').count();
     await selectSmartFillTool(page);
-    await page.mouse.click(bounds.x + bounds.width * 0.45, bounds.y + bounds.height * 0.45);
+    const smartFillBounds = await canvas.boundingBox();
+    await page.mouse.click(smartFillBounds.x + smartFillBounds.width * 0.45, smartFillBounds.y + smartFillBounds.height * 0.45);
     await expect(page.locator(".vector-message")).toContainText("Smart Fill created");
     expect(await page.locator('.canvas-art-object[data-object-id^="shape-"]').count()).toBe(before + 1);
+  });
+
+  test("touching inside an ellipse creates a Smart Fill vector", async ({ page }) => {
+    await openEditor(page);
+    await drawEllipse(page, 0.3, 0.3, 0.6, 0.6);
+    const canvas = page.locator(".poster-canvas");
+    const before = await page.locator('.canvas-art-object[data-object-id^="shape-"]').count();
+    await selectSmartFillTool(page);
+    const bounds = await canvas.boundingBox();
+    await page.evaluate(() => {
+      window.__smartFillTouchTrace = [];
+      for (const type of ["pointerdown", "pointerup"]) document.addEventListener(type, (event) => window.__smartFillTouchTrace.push(`${type}:${event.pointerType}`), true);
+    });
+    await page.touchscreen.tap(bounds.x + bounds.width * 0.45, bounds.y + bounds.height * 0.45);
+    await expect(page.locator(".vector-message")).toContainText("Smart Fill created");
+    await expect(page.locator('.canvas-art-object[data-object-id^="shape-"]')).toHaveCount(before + 1);
+    expect(await page.evaluate(() => window.__smartFillTouchTrace)).toEqual(["pointerdown:touch", "pointerup:touch"]);
   });
 
   test("clicking inside a rotated rectangle creates a filled vector", async ({ page }) => {
@@ -641,30 +670,19 @@ test.describe("Smart Fill Ã¢â‚¬â€ exact position and size", () => {
     await openEditor(page);
     await drawRectangle(page, 0.18, 0.28, 0.52, 0.62);
     await drawRectangle(page, 0.4, 0.36, 0.74, 0.7);
-    const rect = page.locator('.canvas-art-object[data-object-id^="shape-"]').nth(0);
-    await rect.click({ force: true });
-    const rotate1 = page.locator('.rotation-handle[aria-label="Rotate selected object from bottom-right"]').first();
-    if (await rotate1.count()) {
-      const box = await rotate1.boundingBox();
-      const center = await rect.boundingBox();
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      await page.mouse.down();
-      await page.mouse.move(center.x + center.width * 0.62, center.y + center.height * 0.34, { steps: 10 });
-      await page.mouse.up();
-      await page.waitForTimeout(250);
+    async function setSelectedRotation(degrees, arrow) {
+      const transform = page.locator(".properties-panel details").filter({ hasText: "Transform" }).first();
+      if (!(await transform.evaluate((element) => element.open))) await transform.locator("summary").click();
+      const rotation = transform.locator("#object-rotation");
+      await expect(rotation).toBeVisible();
+      await rotation.focus();
+      for (let index = 0; index < Math.abs(degrees); index += 1) await rotation.press(arrow);
+      await expect.poll(async () => page.evaluate((id) => window.__QPM_DEV_INSPECT__?.().objects.find((object) => object.id === id)?.rotation ?? 0, await page.locator('.canvas-art-object[data-object-id^="shape-"]').nth(degrees > 0 ? 0 : 1).getAttribute("data-object-id"))).toBe(degrees);
     }
-    const rect2 = page.locator('.canvas-art-object[data-object-id^="shape-"]').nth(1);
-    await rect2.click({ force: true });
-    const rotate2 = page.locator('.rotation-handle[aria-label="Rotate selected object from bottom-right"]').first();
-    if (await rotate2.count()) {
-      const box = await rotate2.boundingBox();
-      const center = await rect2.boundingBox();
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      await page.mouse.down();
-      await page.mouse.move(center.x + center.width * 0.6, center.y + center.height * 0.4, { steps: 10 });
-      await page.mouse.up();
-      await page.waitForTimeout(250);
-    }
+    await page.locator('.canvas-art-object[data-object-id^="shape-"]').nth(0).click({ force: true });
+    await setSelectedRotation(30, "ArrowRight");
+    await page.locator('.canvas-art-object[data-object-id^="shape-"]').nth(1).click({ force: true });
+    await setSelectedRotation(-20, "ArrowLeft");
     const expected = await intersectionBBox(page, 2);
     await selectSmartFillTool(page);
     const canvas = page.locator(".poster-canvas");
