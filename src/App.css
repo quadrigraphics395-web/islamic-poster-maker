@@ -3416,6 +3416,26 @@ footer {
 }
 
 @media (max-width: 600px) {
+  .editor-workspace { grid-template-rows: minmax(170px, 1fr) auto !important; }
+  .editor-stage > .canvas-view-controls > button[aria-label="Fit Page"],
+  .editor-stage > .canvas-view-controls > button[aria-label="Fit Workspace"],
+  .editor-stage > .canvas-view-controls > button[aria-label="Fit Selection"],
+  .editor-stage > .canvas-view-controls > button[aria-label="Fit Drawing"] { display: none !important; }
+  .editor-stage > .canvas-view-controls { justify-content: center; }
+  .editor-workspace > .properties-docker { grid-row: 2; max-height: min(28dvh, 210px); }
+  .editor-workspace > .properties-docker .docker-tab-rail { display: none !important; }
+  .editor-workspace > .properties-docker .properties-panel { display: block !important; }
+  .editor-property-bar { min-height: 34px; }
+  .editor-context-toolbar { min-height: 34px; }
+  .editor-workspace-footer { margin-bottom: calc(70px + env(safe-area-inset-bottom)); }
+  .editor-workspace.mobile-props-closed { grid-template-rows: minmax(170px, 1fr) 0 !important; }
+  .editor-workspace.mobile-props-closed > .properties-docker { display: none !important; }
+  .editor-workspace > .editor-stage { grid-row: 1; }
+  #command-fit-selection, #command-fit-page, #command-fit-all, #command-fit-workspace { display: none !important; }
+  .editor-property-bar .properties-collapse-toggle { display: none; }
+}
+
+@media (max-width: 600px) {
   .vector-menu-panel {
     max-height: min(72dvh, 620px);
   }
@@ -5847,7 +5867,12 @@ body {
 }
 .snap-settings-popover{position:relative;display:inline-flex;align-items:center;z-index:30}.snap-settings-popover>summary{display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:4px 7px;border:1px solid #d5ded5;border-radius:5px;background:#fff;color:#294437;font-size:12px;list-style:none;cursor:pointer}.snap-settings-popover>summary::-webkit-details-marker{display:none}.snap-settings-popover[open]>summary{background:#e8f2e9;border-color:#8daf95}.snap-settings-panel{position:absolute;top:calc(100% + 6px);left:0;display:grid;gap:8px;min-width:210px;padding:10px;border:1px solid #d5ded5;border-radius:7px;background:#fff;box-shadow:0 8px 24px #17352c24;color:#294437;font-size:12px}.snap-settings-panel label{display:flex;align-items:center;gap:7px;white-space:nowrap}.snap-settings-panel input[type=checkbox]{accent-color:#2e7d5b}.snap-settings-panel select{margin-left:auto;padding:3px;border:1px solid #d5ded5;border-radius:4px;background:#fff}
 
+.export-actions { display: none; }
+
 @media (max-width: 600px) {
+  .export-actions { display: flex; gap: 4px; align-items: center; flex: 0 0 auto; }
+  .export-actions button { min-width: 42px; min-height: 42px; padding: 0 7px; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
+  .export-actions button:disabled { opacity: .42; cursor: default; }
   .editor-workspace { grid-template-columns: minmax(0, 1fr) !important; grid-template-rows: minmax(170px, 1fr) auto !important; }
   .editor-workspace > .editor-toolbox { display: flex !important; position: fixed; z-index: 40; right: 0; bottom: 0; left: 0; width: 100%; min-height: 64px; flex-direction: row; align-items: center; justify-content: flex-start; gap: 7px; overflow-x: auto; overflow-y: hidden; padding: 6px 10px max(6px, env(safe-area-inset-bottom)); border: 1px solid #dce3dc; border-radius: 16px 16px 0 0; background: #fff; box-shadow: 0 -4px 14px #20352b12; }
   .editor-toolbox > .toolbox-section-label, .editor-toolbox > .toolbox-divider { display: none !important; }
@@ -5861,6 +5886,20 @@ body {
   .properties-docker .docker-tab { width: auto; min-width: 48px; min-height: 42px; flex: 0 0 auto; }
   .properties-docker .docker-tab small { writing-mode: initial; }
   .properties-docker .properties-panel { order: 1; min-height: 0; width: 100%; flex: 1 1 auto; overflow: auto; padding: 8px 10px; border: 0; background: #fff; }
+
+  .editor-workspace.mobile-props-closed {
+    grid-template-rows: minmax(170px, 1fr) 0px !important;
+  }
+  .editor-workspace.mobile-props-closed > .properties-docker,
+  .editor-workspace.mobile-props-closed .properties-panel {
+    display: none !important;
+    height: 0 !important;
+    min-height: 0 !important;
+    max-height: 0 !important;
+    overflow: hidden !important;
+    border: 0 !important;
+    padding: 0 !important;
+  }
 }
 
 /* Small mobile Smart Fill regions must render from their document geometry. */
@@ -5868,5 +5907,24 @@ body {
   .poster-canvas .canvas-art-object {
     min-width: 0;
     min-height: 0;
+  }
+}
+
+/* Mobile: pin only the View (more) menu panel so its items (Page Setup,
+   Arrange & Layers, ...) are always reachable and scrollable. Other menus keep
+   their original dropdown behaviour so they never block canvas interaction
+   when left open. */
+@media (max-width: 600px) {
+  #editor-menu-more .editor-menu-panel {
+    position: fixed;
+    top: 8px;
+    right: 8px;
+    left: auto;
+    width: min(340px, 88vw);
+    max-height: min(70dvh, calc(100dvh - 150px - env(safe-area-inset-bottom)));
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    z-index: 45;
   }
 }

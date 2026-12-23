@@ -2617,6 +2617,11 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
       setDocumentSizeOpen(true);
       return;
     }
+    if (section === "arrange" && viewportWidth <= 600) {
+      setBackgroundPanelOpen(true);
+      setDocumentSizeOpen(true);
+      return;
+    }
     const targetSelector = section === "arrange"
       ? ".properties-panel > .text-section:nth-of-type(1)"
       : null;
@@ -10434,6 +10439,12 @@ if (object?.gradientType === "ellipse") {
             <button type="button" aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /><span className="history-action-label">Redo</span></button>
             <button type="button" className="delete-selected-action" aria-label={selectedGuidelineId ? "Delete selected guideline" : "Delete selected object"} title={selectedGuidelineId ? "Delete selected guideline" : "Delete selected object"} disabled={!selectedIds.length && !selectedGuidelineId} onClick={selectedGuidelineId ? deleteSelectedGuideline : deleteSelectedObjects}><svg aria-hidden="true" viewBox="0 0 24 24" focusable="false"><path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 3v7m4-7v7" /></svg><span className="history-action-label">Delete</span></button>
           </div>
+          <div className="export-actions" aria-label="Save, export and zoom">
+            <button type="button" aria-label="Save project" title="Save project" onClick={saveProjectFile}><ToolIcon name="save" /><span className="history-action-label">Save</span></button>
+            <button type="button" aria-label="Export" title="Export poster" onClick={() => openExport("png")}><ToolIcon name="export" /><span className="history-action-label">Export</span></button>
+            <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /><span className="history-action-label">Zoom out</span></button>
+            <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /><span className="history-action-label">Zoom in</span></button>
+          </div>
           <input ref={uploadRef} className="file-input" type="file" accept="image/*" onChange={uploadImage} />
           <input ref={artworkImportRef} className="file-input" type="file" accept=".svg,.png,.jpg,.jpeg,.eps,image/svg+xml,image/png,image/jpeg" multiple onChange={importArtworkFiles} />
           <input ref={svgUploadRef} className="file-input" type="file" accept=".svg,image/svg+xml" onChange={uploadSvg} />
@@ -10615,24 +10626,28 @@ if (object?.gradientType === "ellipse") {
                   <button type="button" className="property-icon-action" title="Flip Vertical" data-tooltip="Flip Vertical" aria-label="Flip Vertical" onClick={() => flipSelected("vertical")}><ToolIcon name="flipVertical" size={14} /></button>
                 </div>
               </>}
-            </> : <>
-              <span className="context-object-label">Page properties</span>
-              <button type="button" title="Page size, orientation, resolution, and background" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}>Page Size · {pageSizeSummary}</button>
-              <select aria-label="Page size preset" value={canvasSize === "Custom" ? "Custom dimensions" : canvasSize} onFocus={saveHistory} onChange={(event) => { changeCanvasSize(event.target.value === "Custom dimensions" ? "Custom" : event.target.value); setDimensionError(""); }}><option value="Custom dimensions">Custom dimensions</option>{Object.entries(canvasSizes).map(([key, size]) => { const labelBase = key.replace(/Portrait|Landscape/, "").trim(); const dimText = size.widthIn && size.heightIn ? `· ${Math.round(size.widthIn * 25.4)} × ${Math.round(size.heightIn * 25.4)} mm` : `· ${size.width} × ${size.height} px`; return <option key={key} value={key}>{labelBase} {dimText}</option>; })}</select>
-              <label title="Page width">W<input aria-label="Page width" type="number" min="0.01" step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit] ?? 0.01} value={formatUnitValue(dimensions.width, sizeUnit)} onFocus={saveHistory} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next && next > 0 && next < 50000) { saveHistory(); updateCanvasDimensions(next, dimensions.height); } }} /><small>{sizeUnit}</small></label>
-              <label title="Page height">H<input aria-label="Page height" type="number" min="0.01" step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit] ?? 0.01} value={formatUnitValue(dimensions.height, sizeUnit)} onFocus={saveHistory} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next && next > 0 && next < 50000) { saveHistory(); updateCanvasDimensions(dimensions.width, next); } }} /><small>{sizeUnit}</small></label>
-              <span className="context-object-label">{pageOrientation}</span>
-              <button type="button" title="Portrait orientation" aria-pressed={pageOrientation === "portrait"} onClick={() => { if (pageOrientation !== "portrait") { saveHistory(); updatePageOrientation("portrait"); } }} className={pageOrientation === "portrait" ? "is-current" : ""}>Portrait</button>
-              <button type="button" title="Landscape orientation" aria-pressed={pageOrientation === "landscape"} onClick={() => { if (pageOrientation !== "landscape") { saveHistory(); updatePageOrientation("landscape"); } }} className={pageOrientation === "landscape" ? "is-current" : ""}>Landscape</button>
-              <label title="Document measurement units">Units<select aria-label="Document measurement units" value={sizeUnit} onChange={(event) => setSizeUnit(event.target.value)}>{["px", "mm", "cm", "in", "pt"].map((unit) => <option key={unit} value={unit}>{unit}</option>)}</select></label>
-              <label className="context-color" title="Page background"><ToolIcon name="fill" /><input type="color" aria-label="Page background color" value={background} onChange={(event) => setBackground(event.target.value)} /></label>
-              <span className="context-empty">{activeTool === "select" ? "No object selected" : `Active tool: ${activeTool}`}</span>
-            </>}
+            </> : viewportWidth <= 600 ? (
+              <span className="context-empty">{activeTool === "select" ? "Select an object on the canvas" : `Active tool: ${activeTool}`}</span>
+            ) : (
+              <>
+                <span className="context-object-label">Page properties</span>
+                <button type="button" title="Page size, orientation, resolution, and background" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}>Page Size · {pageSizeSummary}</button>
+                <select aria-label="Page size preset" value={canvasSize === "Custom" ? "Custom dimensions" : canvasSize} onFocus={saveHistory} onChange={(event) => { changeCanvasSize(event.target.value === "Custom dimensions" ? "Custom" : event.target.value); setDimensionError(""); }}><option value="Custom dimensions">Custom dimensions</option>{Object.entries(canvasSizes).map(([key, size]) => { const labelBase = key.replace(/Portrait|Landscape/, "").trim(); const dimText = size.widthIn && size.heightIn ? `· ${Math.round(size.widthIn * 25.4)} × ${Math.round(size.heightIn * 25.4)} mm` : `· ${size.width} × ${size.height} px`; return <option key={key} value={key}>{labelBase} {dimText}</option>; })}</select>
+                <label title="Page width">W<input aria-label="Page width" type="number" min="0.01" step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit] ?? 0.01} value={formatUnitValue(dimensions.width, sizeUnit)} onFocus={saveHistory} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next && next > 0 && next < 50000) { saveHistory(); updateCanvasDimensions(next, dimensions.height); } }} /><small>{sizeUnit}</small></label>
+                <label title="Page height">H<input aria-label="Page height" type="number" min="0.01" step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit] ?? 0.01} value={formatUnitValue(dimensions.height, sizeUnit)} onFocus={saveHistory} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next && next > 0 && next < 50000) { saveHistory(); updateCanvasDimensions(dimensions.width, next); } }} /><small>{sizeUnit}</small></label>
+                <span className="context-object-label">{pageOrientation}</span>
+                <button type="button" title="Portrait orientation" aria-pressed={pageOrientation === "portrait"} onClick={() => { if (pageOrientation !== "portrait") { saveHistory(); updatePageOrientation("portrait"); } }} className={pageOrientation === "portrait" ? "is-current" : ""}>Portrait</button>
+                <button type="button" title="Landscape orientation" aria-pressed={pageOrientation === "landscape"} onClick={() => { if (pageOrientation !== "landscape") { saveHistory(); updatePageOrientation("landscape"); } }} className={pageOrientation === "landscape" ? "is-current" : ""}>Landscape</button>
+                <label title="Document measurement units">Units<select aria-label="Document measurement units" value={sizeUnit} onChange={(event) => setSizeUnit(event.target.value)}>{["px", "mm", "cm", "in", "pt"].map((unit) => <option key={unit} value={unit}>{unit}</option>)}</select></label>
+                <label className="context-color" title="Page background"><ToolIcon name="fill" /><input type="color" aria-label="Page background color" value={background} onChange={(event) => setBackground(event.target.value)} /></label>
+                <span className="context-empty">{activeTool === "select" ? "No object selected" : `Active tool: ${activeTool}`}</span>
+              </>
+            )}
             <button type="button" className="properties-collapse-toggle" title={desktopDockerVisible ? "Close Docker" : "Show Docker"} aria-label={desktopDockerVisible ? "Close Docker" : "Show Docker"} aria-pressed={desktopDockerVisible} onClick={() => { if (desktopDockerVisible) setDesktopDockerVisible(false); else setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}>{desktopDockerVisible ? "×" : "▥"}</button>
           </div>
         </div>
 
-        <div className={`editor-workspace${desktopPropertiesCollapsed ? " is-properties-collapsed" : ""}${desktopDockerVisible ? "" : " is-docker-hidden"}`}>
+        <div className={`editor-workspace${desktopPropertiesCollapsed ? " is-properties-collapsed" : ""}${desktopDockerVisible ? "" : " is-docker-hidden"}${viewportWidth <= 600 && !mobilePropertiesOpen ? " mobile-props-closed" : ""}`}>
           <aside className="editor-toolbox" aria-label="Drawing and editing tools">
             <span className="toolbox-section-label">EDIT</span>
             <button type="button" className={activeTool === "select" ? "is-current" : ""} title="Pick / Selection — select and transform objects" aria-label="Pick / Selection tool" aria-pressed={activeTool === "select"} onClick={() => { setActiveTool("select"); changePathDraft(null); }}><ToolIcon name="select" /></button>
