@@ -9,7 +9,7 @@ async function openEditor(page) {
 }
 
 async function readZoom(page) {
-  return Number((await page.locator(".zoom-readout").textContent()).replace("%", ""));
+  return Number((await page.locator(".editor-command-bar .command-zoom-value").textContent()).replace("%", ""));
 }
 
 async function wheelToZoom(page, target) {
@@ -56,16 +56,16 @@ test.describe("desktop zoom and ruler regressions", () => {
       await page.mouse.wheel(0, -100000);
       await expect.poll(() => readZoom(page)).toBeGreaterThan(beforeWheel);
     }
-    await expect(page.locator(".zoom-readout")).toHaveText("2000%");
+    await expect(page.locator(".editor-command-bar .command-zoom-value")).toHaveText("2000%");
     await page.locator(".editor-command-bar button[aria-label='Zoom out']").click();
     await zoomIn.click();
-    await expect(page.locator(".zoom-readout")).toHaveText("2000%");
+    await expect(page.locator(".editor-command-bar .command-zoom-value")).toHaveText("2000%");
     await zoomIn.click();
-    await expect(page.locator(".zoom-readout")).toHaveText("2000%");
+    await expect(page.locator(".editor-command-bar .command-zoom-value")).toHaveText("2000%");
 
     await page.mouse.wheel(0, 1);
     await page.mouse.wheel(0, -1000);
-    await expect(page.locator(".zoom-readout")).toHaveText("2000%");
+    await expect(page.locator(".editor-command-bar .command-zoom-value")).toHaveText("2000%");
     const zoomedWrap = await page.locator(".canvas-wrap").boundingBox();
     await page.mouse.move(zoomedWrap.x + zoomedWrap.width * 0.8, zoomedWrap.y + zoomedWrap.height * 0.8);
     await page.mouse.wheel(0, 500);
@@ -73,7 +73,7 @@ test.describe("desktop zoom and ruler regressions", () => {
 
     await page.mouse.wheel(0, -100000);
     await page.keyboard.press("Control++");
-    await expect(page.locator(".zoom-readout")).toHaveText("2000%");
+    await expect(page.locator(".editor-command-bar .command-zoom-value")).toHaveText("2000%");
     await page.keyboard.press("Control+Minus");
     await expect.poll(() => readZoom(page)).toBeLessThan(2000);
     await page.keyboard.press("Control+0");

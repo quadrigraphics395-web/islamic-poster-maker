@@ -87,8 +87,8 @@ test("contour creates editable bands and undo/redo restores the generated object
   await drawRectangle(page);
   const source = page.locator('.canvas-control-object[data-object-id^="shape-"]').last();
   const tools = page.getByRole("complementary", { name: "Drawing and editing tools" });
-  await tools.getByRole("button", { name: "Open advanced vector tools" }).click();
-  await page.getByRole("group", { name: "Advanced vector tools" }).getByRole("button", { name: "Contour", exact: true }).click();
+  await tools.getByRole("button", { name: "Open advanced and color tools" }).click();
+  await page.getByRole("group", { name: "Advanced and color tools" }).getByRole("button", { name: "Contour", exact: true }).click();
   await page.locator(".editor-context-toolbar").getByRole("button", { name: "Create Contour", exact: true }).click();
   const contour = page.locator('.canvas-control-object[data-object-id^="contour-"]').first();
   await expect(contour).toBeVisible();
@@ -117,8 +117,8 @@ test("blend creates editable intermediate vectors and step changes regenerate wi
   await page.locator("#toolbar-canvas-layers").selectOption(ids);
   await expect.poll(() => page.locator("#toolbar-canvas-layers").evaluate((element) => element.selectedOptions.length)).toBe(2);
   const tools = page.getByRole("complementary", { name: "Drawing and editing tools" });
-  await tools.getByRole("button", { name: "Open advanced vector tools" }).click();
-  await page.getByRole("group", { name: "Advanced vector tools" }).getByRole("button", { name: "Blend", exact: true }).click();
+  await tools.getByRole("button", { name: "Open advanced and color tools" }).click();
+  await page.getByRole("group", { name: "Advanced and color tools" }).getByRole("button", { name: "Blend", exact: true }).click();
   await page.locator(".editor-context-toolbar").getByRole("button", { name: "Create Blend", exact: true }).click();
   const blends = page.locator('.canvas-control-object[data-object-id^="blend-"]');
   await expect(blends).toHaveCount(4);
@@ -142,16 +142,17 @@ test("zoom exceeds 300 percent, wheel zoom stays anchored, and Fit Selection cen
   const wrapBox = await wrap.boundingBox();
   const objectBox = await rectangle.boundingBox();
   const pointer = { x: objectBox.x + objectBox.width / 2, y: objectBox.y + objectBox.height / 2 };
-  const beforeWheel = Number((await page.locator(".zoom-readout").textContent()).replace("%", ""));
+  const zoomReadout = page.locator(".editor-command-bar .command-zoom-value");
+  const beforeWheel = Number((await zoomReadout.textContent()).replace("%", ""));
   await page.mouse.move(pointer.x, pointer.y);
   await page.mouse.wheel(0, -180);
-  await expect.poll(async () => Number((await page.locator(".zoom-readout").textContent()).replace("%", ""))).toBeGreaterThan(beforeWheel);
+  await expect.poll(async () => Number((await zoomReadout.textContent()).replace("%", ""))).toBeGreaterThan(beforeWheel);
   const afterWheel = await rectangle.boundingBox();
   expect(Math.abs(afterWheel.x + afterWheel.width / 2 - pointer.x)).toBeLessThan(4);
   expect(Math.abs(afterWheel.y + afterWheel.height / 2 - pointer.y)).toBeLessThan(4);
 
   for (let index = 0; index < 10; index += 1) await page.getByRole("button", { name: "Zoom in", exact: true }).last().click();
-  await expect.poll(async () => Number((await page.locator(".zoom-readout").textContent()).replace("%", ""))).toBeGreaterThan(300);
+  await expect.poll(async () => Number((await zoomReadout.textContent()).replace("%", ""))).toBeGreaterThan(300);
   await page.getByRole("button", { name: "Fit Selection", exact: true }).click();
   const fittedObject = await rectangle.boundingBox();
   const fittedWrap = await wrap.boundingBox();

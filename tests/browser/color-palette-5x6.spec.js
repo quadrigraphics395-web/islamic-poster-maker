@@ -67,7 +67,7 @@ test.describe('Color Palette - 5x6 Color Family Flyout', () => {
     await rectangleTool.click();
     await expect(rectangleTool).toHaveAttribute('aria-pressed', 'true');
 
-    const advancedToggle = page.getByRole('button', { name: 'Open advanced vector tools' });
+    const advancedToggle = page.getByRole('button', { name: 'Open advanced and color tools' });
     await advancedToggle.click();
     const advancedButtons = page.locator('.advanced-toolbox-flyout .toolbox-flyout-item > button');
     await expect(advancedButtons.first()).toBeVisible();
@@ -75,7 +75,7 @@ test.describe('Color Palette - 5x6 Color Family Flyout', () => {
       const rect = button.getBoundingClientRect();
       return { width: rect.width, height: rect.height };
     }));
-    expect(advancedBoxes).toHaveLength(4);
+    expect(advancedBoxes).toHaveLength(8);
     for (const box of advancedBoxes) {
       expect(box.width).toBe(19);
       expect(box.height).toBe(19);

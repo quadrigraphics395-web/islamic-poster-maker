@@ -1050,7 +1050,13 @@ const personalFontInputRef = useRef(null);
   const wheelZoomAnimationRef = useRef(null);
   const wheelZoomTargetRef = useRef(null);
   const wheelZoomAnchorRef = useRef(null);
+  const buttonZoomAnimationRef = useRef(null);
+  const buttonZoomTargetRef = useRef(null);
+  const buttonZoomAnchorRef = useRef(null);
   const applyCanvasZoom = (nextZoom) => { canvasZoomRef.current = nextZoom; setCanvasZoom(nextZoom); };
+  useEffect(() => () => {
+    if (buttonZoomAnimationRef.current != null) cancelAnimationFrame(buttonZoomAnimationRef.current);
+  }, []);
   const [clipboardReady, setClipboardReady] = useState(false);
   const [imageDerivativeVersion, setImageDerivativeVersion] = useState(0);
   useEffect(() => subscribeImageDerivatives(() => setImageDerivativeVersion((version) => version + 1)), []);
@@ -2048,6 +2054,16 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
       if (event.target.closest("input, textarea, select, [contenteditable='true'], .editor-menu, .properties-panel, [data-wheel-scroll]")) return;
       if (!event.deltaY) return;
       event.preventDefault();
+      let currentViewOffset = canvasViewOffset;
+      if (buttonZoomAnimationRef.current != null) {
+        cancelAnimationFrame(buttonZoomAnimationRef.current);
+        buttonZoomAnimationRef.current = null;
+        currentViewOffset = buttonZoomAnchorRef.current?.offset ?? currentViewOffset;
+        buttonZoomAnchorRef.current = null;
+        buttonZoomTargetRef.current = null;
+        setCanvasViewOffset(currentViewOffset);
+        applyCanvasZoom(canvasZoomRef.current);
+      }
       const bounds = workspace.getBoundingClientRect();
       const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? bounds.height : 1);
       const start = wheelZoomTargetRef.current ?? canvasZoomRef.current;
@@ -2061,7 +2077,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
         if (!pageBounds?.width || !pageBounds?.height) return;
         wheelZoomAnchorRef.current = {
           pointer,
-          offset: canvasViewOffset,
+          offset: currentViewOffset,
           document: {
             x: (event.clientX - pageBounds.left) / pageBounds.width * fittedCanvas.width,
             y: (event.clientY - pageBounds.top) / pageBounds.height * fittedCanvas.height,
@@ -2264,6 +2280,7 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     if (window.matchMedia(COMPACT_EDITOR_QUERY).matches) {
       setMobilePropertiesOpen(true);
       const type = findObject(objects, id)?.type ?? (String(id).startsWith("text-") ? "text" : String(id).startsWith("image-") ? "image" : "shape");
+      setDockerTab(type === "image" ? "image" : type === "text" ? "text" : "properties");
       window.setTimeout(() => {
         const targetName = type === "text" ? "Text" : type === "image" ? "Image" : "Shape";
         const groups = [...document.querySelectorAll(".properties-panel > .text-section")];
@@ -2538,6 +2555,80 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
   }
 
   function changeCanvasZoom(multiplier, anchorPoint = null) {
+    if (viewportWidth <= 600) {
+      const wrap = canvasWrapRef.current;
+      const canvas = canvasRef.current;
+      const bounds = wrap?.getBoundingClientRect();
+      if (wrap && canvas && bounds?.width && bounds?.height) {
+        let currentViewOffset = canvasViewOffset;
+        if (wheelZoomAnimationRef.current != null) {
+          cancelAnimationFrame(wheelZoomAnimationRef.current);
+          wheelZoomAnimationRef.current = null;
+          currentViewOffset = wheelZoomAnchorRef.current?.offset ?? currentViewOffset;
+          wheelZoomTargetRef.current = null;
+          wheelZoomAnchorRef.current = null;
+          setCanvasViewOffset(currentViewOffset);
+          applyCanvasZoom(canvasZoomRef.current);
+        }
+
+        const goal = clampCanvasZoom(
+          (buttonZoomTargetRef.current ?? canvasZoomRef.current) * multiplier,
+          fittedCanvas.scale,
+        );
+        buttonZoomTargetRef.current = goal;
+        if (buttonZoomAnimationRef.current == null) {
+          const current = canvasZoomRef.current;
+          buttonZoomAnchorRef.current = {
+            zoom: current,
+            offset: currentViewOffset,
+            point: anchorPoint ?? { x: bounds.width / 2, y: bounds.height / 2 },
+            bounds,
+            previousTime: performance.now(),
+          };
+          const animateButtonZoom = (now) => {
+            const anchor = buttonZoomAnchorRef.current;
+            const target = buttonZoomTargetRef.current;
+            if (!anchor || target == null) {
+              buttonZoomAnimationRef.current = null;
+              return;
+            }
+            const elapsed = Math.min(48, Math.max(0, now - anchor.previousTime));
+            anchor.previousTime = now;
+            const from = canvasZoomRef.current;
+            const fraction = 1 - Math.exp(-elapsed / 52);
+            const next = Math.abs(target - from) < 0.0005 ? target : from + (target - from) * fraction;
+            if (next !== from) {
+              const offset = zoomOffsetAtPoint(
+                anchor.offset, anchor.zoom, next, anchor.point.x, anchor.point.y,
+                anchor.bounds.width, anchor.bounds.height, fittedCanvas.width, fittedCanvas.height,
+                true, workspaceCanvas.width, workspaceCanvas.height,
+              );
+              canvasZoomRef.current = next;
+              canvas.style.transform = `translate(${offset.x}px, ${offset.y}px) scale(${next})`;
+              canvas.style.setProperty("--inverse-canvas-zoom", String(1 / next));
+              wrap.querySelectorAll("[style*='--inverse-canvas-zoom']").forEach((element) => {
+                if (element !== canvas) element.style.setProperty("--inverse-canvas-zoom", String(1 / next));
+              });
+              document.querySelectorAll(".zoom-readout, .command-zoom-value").forEach((element) => {
+                element.textContent = `${Math.round(next * fittedCanvas.scale * 100)}%`;
+              });
+              anchor.offset = offset;
+            }
+            if (next === target) {
+              buttonZoomAnimationRef.current = null;
+              buttonZoomTargetRef.current = null;
+              buttonZoomAnchorRef.current = null;
+              setCanvasViewOffset(anchor.offset);
+              applyCanvasZoom(target);
+              return;
+            }
+            buttonZoomAnimationRef.current = requestAnimationFrame(animateButtonZoom);
+          };
+          buttonZoomAnimationRef.current = requestAnimationFrame(animateButtonZoom);
+        }
+        return;
+      }
+    }
     const nextZoom = clampCanvasZoom(canvasZoom * multiplier, fittedCanvas.scale);
     applyCanvasZoom(nextZoom);
     const wrap = canvasWrapRef.current;
@@ -2613,11 +2704,6 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
 
   function openMobileProperty(section) {
     if (section === "background") {
-      setBackgroundPanelOpen(true);
-      setDocumentSizeOpen(true);
-      return;
-    }
-    if (section === "arrange" && viewportWidth <= 600) {
       setBackgroundPanelOpen(true);
       setDocumentSizeOpen(true);
       return;
@@ -3295,6 +3381,10 @@ function renderPageTabs(compact = false) {
           onPointerCancel={cancelHold}
         />)}
       </div>
+      {compact && <label className="palette-custom-button" title="Choose a custom color">
+        <span>Custom</span>
+        <input type="color" aria-label={`Custom palette ${paletteTarget} color`} value={/^#[\da-f]{6}$/i.test(currentColor ?? "") ? currentColor : "#000000"} disabled={!canApply} onChange={(event) => applyPaletteColor(event.target.value)} />
+      </label>}
       <small>{selectedIds.length ? `${selectedIds.length} selected · click applies ${paletteTarget}` : `Click to set drawing ${paletteTarget}`}</small>
     </section>;
   }
@@ -4500,6 +4590,7 @@ function renderPageTabs(compact = false) {
       ...object,
       id: nextObjectId("blend"),
       shape: "custom",
+      isBlendSource: false,
       blendGroupId,
       blendSourceId: source.id,
       blendTargetId: target.id,
@@ -4617,6 +4708,7 @@ function renderPageTabs(compact = false) {
       ...object,
       id: nextObjectId("blend"),
       shape: "custom",
+      isBlendSource: false,
       blendGroupId,
       blendSourceId: root.id,
       blendTargetId: target.id,
@@ -6282,7 +6374,7 @@ if (object?.gradientType === "ellipse") {
     setObjects(next);
     const resolvedNextSelection = resolveSelectableIds(nextSelection, next);
     setSelectedIds(resolvedNextSelection);
-    setSelectedId(resolvedNextSelection.at(-1) ?? null);
+    setSelectedId(resolvedNextSelection.at(-1) ?? null); if (window.matchMedia(COMPACT_EDITOR_QUERY).matches) { if (resolvedNextSelection.length) { setMobilePropertiesOpen(true); const last = findObject(next, resolvedNextSelection.at(-1)); const lastType = last?.type === "image" ? "image" : last?.type === "text" ? "text" : "properties"; setDockerTab(lastType); window.setTimeout(() => { const targetName = lastType === "text" ? "Text" : lastType === "image" ? "Image" : "Shape"; const groups = [...document.querySelectorAll(".properties-panel > .text-section")]; const target = groups.find((group) => group.querySelector("summary")?.textContent.trim() === targetName); groups.forEach((group) => { group.open = group === target; }); }, 0); } else { setMobilePropertiesOpen(false); } }
   }
 
   function breakApartSelectedVector() {
@@ -8708,6 +8800,7 @@ if (object?.gradientType === "ellipse") {
         if (existing.size > 0 && !window.confirm(`Replace the existing file "${existing.name}"?`)) return;
         await writeProjectFileWithAssetsToHandle(handle, project);
         setProjectFileHandle(handle);
+        setActiveProjectName(handle.name.replace(/\.[^.]+$/, ""));
         setProjectFileBaseline(snapshot);
         const recovery = await writeRecoveryForCurrentProject("current");
         setProjectRecoveryStatus(recovery.saved ? "Recovery saved locally" : recovery.error);
@@ -8718,6 +8811,7 @@ if (object?.gradientType === "ellipse") {
       }
       const blob = await collectProjectFileBlob(project);
       const name = downloadProjectBlob(blob, suggestedProjectFileName(activeProjectName || templateName), window);
+      setActiveProjectName(name.replace(/\.[^.]+$/, ""));
       setProjectFileHandle(null);
       setProjectFileBaseline(snapshot);
       const recovery = await writeRecoveryForCurrentProject(null);
@@ -10102,7 +10196,14 @@ if (object?.gradientType === "ellipse") {
       <div className="editor-page" style={{ "--mobile-properties-width": `${mobilePropertiesWidth(viewportWidth)}px` }}>
         <header className="editor-topbar">
           <button className="back-btn" onClick={() => setEditor(false)}><ToolIcon name="back" />Back</button>
-          <div className="editor-brand"><span className="logo"><img src="/qadri-master-icon.png" alt="" /></span><div><strong>Qadri Poster Maker</strong><small>{activeProjectName || templateName}</small></div></div>
+          <div className="editor-brand"><span className="logo"><img src="/qadri-master-icon.png" alt="" /></span><div><strong>Qadri Poster Maker</strong><small>{activeProjectName || "Untitled"}</small></div></div>
+{viewportWidth <= 600 && (
+          <div className="mobile-header-zoom" role="group" aria-label="Canvas zoom controls">
+            <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /></button>
+            <span className="zoom-readout">{Math.round(canvasZoom * fittedCanvas.scale * 100)}%</span>
+            <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /></button>
+          </div>
+)}
           <nav className="editor-menu-bar" aria-label="Editor actions">
             <details id="editor-menu-add" className="editor-menu" open={openEditorMenuId === "editor-menu-add"} onClick={closeEditorMenuAfterAction}>
               <summary title="Add text, images and shapes" onClick={toggleEditorMenu}><ToolIcon name="add" />Object</summary>
@@ -10430,20 +10531,11 @@ if (object?.gradientType === "ellipse") {
                 <p className="editor-menu-help">Use the left toolbox for drawing and selection. Choose an object to edit its properties on the right.</p>
               </div>
             </details>
-            <button type="button" className="mobile-tools-close" aria-label="Close tool panel" onClick={() => {
-              setOpenEditorMenuId(null);
-            }}>×</button>
           </nav>
           <div className="history-actions" aria-label="Edit history">
             <button type="button" aria-label="Undo" title="Undo (Ctrl/Cmd+Z)" disabled={!history.length && !pathDraft?.length} onClick={undo}><ToolIcon name="undo" /><span className="history-action-label">Undo</span></button>
             <button type="button" aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /><span className="history-action-label">Redo</span></button>
             <button type="button" className="delete-selected-action" aria-label={selectedGuidelineId ? "Delete selected guideline" : "Delete selected object"} title={selectedGuidelineId ? "Delete selected guideline" : "Delete selected object"} disabled={!selectedIds.length && !selectedGuidelineId} onClick={selectedGuidelineId ? deleteSelectedGuideline : deleteSelectedObjects}><svg aria-hidden="true" viewBox="0 0 24 24" focusable="false"><path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 3v7m4-7v7" /></svg><span className="history-action-label">Delete</span></button>
-          </div>
-          <div className="export-actions" aria-label="Save, export and zoom">
-            <button type="button" aria-label="Save project" title="Save project" onClick={saveProjectFile}><ToolIcon name="save" /><span className="history-action-label">Save</span></button>
-            <button type="button" aria-label="Export" title="Export poster" onClick={() => openExport("png")}><ToolIcon name="export" /><span className="history-action-label">Export</span></button>
-            <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => changeCanvasZoom(1 / 1.2)}><ToolIcon name="zoomOut" /><span className="history-action-label">Zoom out</span></button>
-            <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => changeCanvasZoom(1.2)}><ToolIcon name="zoomIn" /><span className="history-action-label">Zoom in</span></button>
           </div>
           <input ref={uploadRef} className="file-input" type="file" accept="image/*" onChange={uploadImage} />
           <input ref={artworkImportRef} className="file-input" type="file" accept=".svg,.png,.jpg,.jpeg,.eps,image/svg+xml,image/png,image/jpeg" multiple onChange={importArtworkFiles} />
@@ -10452,6 +10544,17 @@ if (object?.gradientType === "ellipse") {
           <input ref={projectFileInputRef} className="file-input" type="file" accept=".qpm,.json,application/json" onChange={handleProjectFileInput} />
           {svgImportNotice && <div className="svg-import-notice" role="status">{svgImportNotice}<button type="button" aria-label="Dismiss SVG import message" onClick={() => setSvgImportNotice("")}>×</button></div>}
         </header>
+
+        <div className="mobile-action-bar" role="toolbar" aria-label="Quick actions">
+          <button type="button" onClick={createNewProject}><ToolIcon name="new" /><span>New</span></button>
+          <button type="button" onClick={openProjectFile}><ToolIcon name="open" /><span>Open</span></button>
+          <button type="button" onClick={saveProjectFile}><ToolIcon name="save" /><span>Save</span></button>
+          <button type="button" disabled={!history.length && !pathDraft?.length} onClick={undo}><ToolIcon name="undo" /><span>Undo</span></button>
+          <button type="button" disabled={!redoStack.length} onClick={redo}><ToolIcon name="redo" /><span>Redo</span></button>
+          <button type="button" disabled={!selectedIds.length && !selectedGuidelineId} onClick={selectedGuidelineId ? deleteSelectedGuideline : deleteSelectedObjects}><ToolIcon name="delete" /><span>Delete</span></button>
+          <button type="button" onClick={() => artworkImportRef.current?.click()}><ToolIcon name="import" /><span>Import</span></button>
+          <button type="button" onClick={() => openExport("png")}><ToolIcon name="export" /><span>Export</span></button>
+        </div>
 
         <div className="editor-command-bar" aria-label="Main toolbar">
           <div className="editor-command-actions" role="group" aria-label="Project and view commands">
@@ -10555,8 +10658,8 @@ if (object?.gradientType === "ellipse") {
               <label title="Rotate target node correspondence for closed matching paths">Node map<input aria-label="Blend node mapping offset" type="number" min="-128" max="128" value={blendNodeOffset} onChange={(event) => setBlendNodeOffset(Number(event.target.value) || 0)} /></label>
               {selectedIds.some((id) => Boolean(findBlendRoot(objects, id))) && <>
                 <button type="button" onClick={breakApartBlend}>Break Apart</button>
-                <button type="button" onClick={() => { const root = objects.find((o) => o.isBlendSource && selectedIds.some((id) => id === o.id || id === o.blendTargetId)); if (root) selectObject(root.id); }}>Show Start</button>
-                <button type="button" onClick={() => { const root = objects.find((o) => o.isBlendSource && selectedIds.some((id) => id === o.id || id === o.blendTargetId)); if (root?.blendTargetId) selectObject(root.blendTargetId); }}>Show End</button>
+                <button type="button" onClick={() => { const root = selectedIds.map((id) => findBlendRoot(objects, id)).find(Boolean); if (root) selectObject(root.id); }}>Show Start</button>
+                <button type="button" onClick={() => { const root = selectedIds.map((id) => findBlendRoot(objects, id)).find(Boolean); if (root?.blendTargetId) selectObject(root.blendTargetId); }}>Show End</button>
                 <select aria-label="Replacement blend endpoint" value={blendEndpointPickId} onChange={(event) => setBlendEndpointPickId(event.target.value)}><option value="">Choose replacement shape…</option>{objects.filter((object) => object.type === "shape" && !object.blendGroupId && ["custom", ...primitiveVectorShapes].includes(object.shape)).map((object) => <option key={object.id} value={object.id}>{object.shape} · {object.id}</option>)}</select>
                 <button type="button" disabled={!blendEndpointPickId} onClick={() => replaceBlendEndpoint("start")}>New Start</button>
                 <button type="button" disabled={!blendEndpointPickId} onClick={() => replaceBlendEndpoint("end")}>New End</button>
@@ -10626,28 +10729,24 @@ if (object?.gradientType === "ellipse") {
                   <button type="button" className="property-icon-action" title="Flip Vertical" data-tooltip="Flip Vertical" aria-label="Flip Vertical" onClick={() => flipSelected("vertical")}><ToolIcon name="flipVertical" size={14} /></button>
                 </div>
               </>}
-            </> : viewportWidth <= 600 ? (
-              <span className="context-empty">{activeTool === "select" ? "Select an object on the canvas" : `Active tool: ${activeTool}`}</span>
-            ) : (
-              <>
-                <span className="context-object-label">Page properties</span>
-                <button type="button" title="Page size, orientation, resolution, and background" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}>Page Size · {pageSizeSummary}</button>
-                <select aria-label="Page size preset" value={canvasSize === "Custom" ? "Custom dimensions" : canvasSize} onFocus={saveHistory} onChange={(event) => { changeCanvasSize(event.target.value === "Custom dimensions" ? "Custom" : event.target.value); setDimensionError(""); }}><option value="Custom dimensions">Custom dimensions</option>{Object.entries(canvasSizes).map(([key, size]) => { const labelBase = key.replace(/Portrait|Landscape/, "").trim(); const dimText = size.widthIn && size.heightIn ? `· ${Math.round(size.widthIn * 25.4)} × ${Math.round(size.heightIn * 25.4)} mm` : `· ${size.width} × ${size.height} px`; return <option key={key} value={key}>{labelBase} {dimText}</option>; })}</select>
-                <label title="Page width">W<input aria-label="Page width" type="number" min="0.01" step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit] ?? 0.01} value={formatUnitValue(dimensions.width, sizeUnit)} onFocus={saveHistory} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next && next > 0 && next < 50000) { saveHistory(); updateCanvasDimensions(next, dimensions.height); } }} /><small>{sizeUnit}</small></label>
-                <label title="Page height">H<input aria-label="Page height" type="number" min="0.01" step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit] ?? 0.01} value={formatUnitValue(dimensions.height, sizeUnit)} onFocus={saveHistory} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next && next > 0 && next < 50000) { saveHistory(); updateCanvasDimensions(dimensions.width, next); } }} /><small>{sizeUnit}</small></label>
-                <span className="context-object-label">{pageOrientation}</span>
-                <button type="button" title="Portrait orientation" aria-pressed={pageOrientation === "portrait"} onClick={() => { if (pageOrientation !== "portrait") { saveHistory(); updatePageOrientation("portrait"); } }} className={pageOrientation === "portrait" ? "is-current" : ""}>Portrait</button>
-                <button type="button" title="Landscape orientation" aria-pressed={pageOrientation === "landscape"} onClick={() => { if (pageOrientation !== "landscape") { saveHistory(); updatePageOrientation("landscape"); } }} className={pageOrientation === "landscape" ? "is-current" : ""}>Landscape</button>
-                <label title="Document measurement units">Units<select aria-label="Document measurement units" value={sizeUnit} onChange={(event) => setSizeUnit(event.target.value)}>{["px", "mm", "cm", "in", "pt"].map((unit) => <option key={unit} value={unit}>{unit}</option>)}</select></label>
-                <label className="context-color" title="Page background"><ToolIcon name="fill" /><input type="color" aria-label="Page background color" value={background} onChange={(event) => setBackground(event.target.value)} /></label>
-                <span className="context-empty">{activeTool === "select" ? "No object selected" : `Active tool: ${activeTool}`}</span>
-              </>
-            )}
+            </> : <>
+              <span className="context-object-label">Page properties</span>
+              <button type="button" title="Page size, orientation, resolution, and background" onClick={() => { setBackgroundPanelOpen(true); setDocumentSizeOpen(true); }}>Page Size · {pageSizeSummary}</button>
+              <select aria-label="Page size preset" value={canvasSize === "Custom" ? "Custom dimensions" : canvasSize} onFocus={saveHistory} onChange={(event) => { changeCanvasSize(event.target.value === "Custom dimensions" ? "Custom" : event.target.value); setDimensionError(""); }}><option value="Custom dimensions">Custom dimensions</option>{Object.entries(canvasSizes).map(([key, size]) => { const labelBase = key.replace(/Portrait|Landscape/, "").trim(); const dimText = size.widthIn && size.heightIn ? `· ${Math.round(size.widthIn * 25.4)} × ${Math.round(size.heightIn * 25.4)} mm` : `· ${size.width} × ${size.height} px`; return <option key={key} value={key}>{labelBase} {dimText}</option>; })}</select>
+              <label title="Page width">W<input aria-label="Page width" type="number" min="0.01" step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit] ?? 0.01} value={formatUnitValue(dimensions.width, sizeUnit)} onFocus={saveHistory} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next && next > 0 && next < 50000) { saveHistory(); updateCanvasDimensions(next, dimensions.height); } }} /><small>{sizeUnit}</small></label>
+              <label title="Page height">H<input aria-label="Page height" type="number" min="0.01" step={({ px: 1, mm: 0.01, cm: 0.001, in: 0.0001, ft: 0.00001 })[sizeUnit] ?? 0.01} value={formatUnitValue(dimensions.height, sizeUnit)} onFocus={saveHistory} onChange={(event) => { const next = toCssPixels(event.target.value, sizeUnit); if (next && next > 0 && next < 50000) { saveHistory(); updateCanvasDimensions(dimensions.width, next); } }} /><small>{sizeUnit}</small></label>
+              <span className="context-object-label">{pageOrientation}</span>
+              <button type="button" title="Portrait orientation" aria-pressed={pageOrientation === "portrait"} onClick={() => { if (pageOrientation !== "portrait") { saveHistory(); updatePageOrientation("portrait"); } }} className={pageOrientation === "portrait" ? "is-current" : ""}>Portrait</button>
+              <button type="button" title="Landscape orientation" aria-pressed={pageOrientation === "landscape"} onClick={() => { if (pageOrientation !== "landscape") { saveHistory(); updatePageOrientation("landscape"); } }} className={pageOrientation === "landscape" ? "is-current" : ""}>Landscape</button>
+              <label title="Document measurement units">Units<select aria-label="Document measurement units" value={sizeUnit} onChange={(event) => setSizeUnit(event.target.value)}>{["px", "mm", "cm", "in", "pt"].map((unit) => <option key={unit} value={unit}>{unit}</option>)}</select></label>
+              <label className="context-color" title="Page background"><ToolIcon name="fill" /><input type="color" aria-label="Page background color" value={background} onChange={(event) => setBackground(event.target.value)} /></label>
+              <span className="context-empty">{activeTool === "select" ? "No object selected" : `Active tool: ${activeTool}`}</span>
+            </>}
             <button type="button" className="properties-collapse-toggle" title={desktopDockerVisible ? "Close Docker" : "Show Docker"} aria-label={desktopDockerVisible ? "Close Docker" : "Show Docker"} aria-pressed={desktopDockerVisible} onClick={() => { if (desktopDockerVisible) setDesktopDockerVisible(false); else setDesktopDockerVisible(true); setDesktopPropertiesCollapsed(false); }}>{desktopDockerVisible ? "×" : "▥"}</button>
           </div>
         </div>
 
-        <div className={`editor-workspace${desktopPropertiesCollapsed ? " is-properties-collapsed" : ""}${desktopDockerVisible ? "" : " is-docker-hidden"}${viewportWidth <= 600 && !mobilePropertiesOpen ? " mobile-props-closed" : ""}`}>
+        <div className={`editor-workspace${desktopPropertiesCollapsed ? " is-properties-collapsed" : ""}${desktopDockerVisible ? "" : " is-docker-hidden"}`}>
           <aside className="editor-toolbox" aria-label="Drawing and editing tools">
             <span className="toolbox-section-label">EDIT</span>
             <button type="button" className={activeTool === "select" ? "is-current" : ""} title="Pick / Selection — select and transform objects" aria-label="Pick / Selection tool" aria-pressed={activeTool === "select"} onClick={() => { setActiveTool("select"); changePathDraft(null); }}><ToolIcon name="select" /></button>
@@ -10872,7 +10971,7 @@ if (object?.gradientType === "ellipse") {
               </div>
             );
           })()}
-          <aside className={`properties-docker${desktopPropertiesCollapsed ? " is-collapsed" : ""}${desktopDockerVisible ? "" : " is-hidden"}`} aria-label="Properties Docker">
+          <aside className={`properties-docker${desktopPropertiesCollapsed ? " is-collapsed" : ""}${desktopDockerVisible ? "" : " is-hidden"}${mobilePropertiesOpen && selectedIds.length ? " is-mobile-context-properties" : ""}${rotationMode ? " is-rotation-mode" : ""}`} aria-label="Properties Docker">
           <nav className="docker-tab-rail" aria-label="Docker tabs">
             {desktopPropertiesCollapsed && <button type="button" className="docker-expand-tab" aria-label="Expand Docker" title="Expand Docker" onClick={() => setDesktopPropertiesCollapsed(false)}>›</button>}
             {["properties", "text", "contour", "envelope", "blend", "effects", "fill", "outline", "image", "layers"].map((tab) => (
@@ -10883,7 +10982,7 @@ if (object?.gradientType === "ellipse") {
             <header className="docker-panel-header"><h2>{dockerTab[0].toUpperCase() + dockerTab.slice(1)}</h2><button type="button" title="Collapse Docker" aria-label="Collapse Docker content" onClick={() => setDesktopPropertiesCollapsed(true)}>›</button><button type="button" title="Close Docker" aria-label="Close Docker" onClick={() => setDesktopDockerVisible(false)}>×</button></header>
             <button type="button" className="mobile-properties-close" aria-label="Close properties" onClick={closeMobileProperties}>×</button>
             <h2>{selectedObject ? `${selectedObject.type === "text" ? "Text" : selectedObject.type === "image" ? "Image" : selectedObject.type === "group" ? "Group" : "Shape"} Properties` : "Properties & Layers"}</h2>
-            <p className="panel-hint">{selectedIds.length > 1 ? `${selectedIds.length} objects selected.` : "Select an element on your canvas to edit it."}</p>
+            <p className="panel-hint">{selectedIds.length > 1 ? `${selectedIds.length} objects selected.` : "Select an element on your canvas to edit it."}</p>{viewportWidth <= 600 && selectedIds.length > 1 && <div className="mobile-boolean-bar" role="group" aria-label="Boolean operations"><button type="button" aria-label="Weld" title="Weld: merge selected shapes into one editable outline" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("union")}>Weld</button><button type="button" aria-label="Trim" title="Trim: subtract the cutter from the target" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("difference", keepTrimCutter)}>Trim</button><button type="button" aria-label="Intersect" title="Intersect: keep only overlapping areas" disabled={!selectedBooleanOperationEnabled} onClick={() => performBoolean("intersection")}>Intersect</button><button type="button" aria-label="Combine" title="Combine: keep selected vector contours separate" disabled={!selectedVectorOperationEnabled} onClick={() => performBoolean("combine")}>Combine</button><button type="button" aria-label="Break Apart" title="Break Apart: separate a compound vector into components" disabled={!canBreakApart} onClick={breakApartSelectedOrBlend}>Break Apart</button></div>}
             {selectedObject && dockerTab === "properties" && <details className="text-section" data-docker-section="properties" open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches}><summary>Position &amp; Size</summary><label className="field-label">X ({sizeUnit})<input aria-label="Docker object X position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.x ?? 0) / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ x: (px / dimensions.width) * 100 }); }} /></label><label className="field-label">Y ({sizeUnit})<input aria-label="Docker object Y position" className="number-input" type="number" step="0.1" value={Number((fromCssPixels(((selectedObject.y ?? 0) / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ y: (px / dimensions.height) * 100 }); }} /></label>{selectedObject.width != null && <label className="field-label">Width<input aria-label="Docker object width" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.width / 100) * dimensions.width, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ width: Math.max(0.1, (px / dimensions.width) * 100) }); }} /></label>}{selectedObject.height != null && <label className="field-label">Height<input aria-label="Docker object height" className="number-input" type="number" step="0.1" value={Number((fromCssPixels((selectedObject.height / 100) * dimensions.height, sizeUnit) ?? 0).toFixed(2))} onFocus={saveHistory} onChange={(event) => { const px = toCssPixels(event.target.value, sizeUnit); if (px != null) updateSelected({ height: Math.max(0.1, (px / dimensions.height) * 100) }); }} /></label>}<label className="field-label">Rotation<input aria-label="Docker object rotation" className="number-input" type="number" value={selectedObject.rotation ?? 0} onFocus={saveHistory} onChange={(event) => updateSelected({ rotation: Number(event.target.value) || 0 })} /></label></details>}<button type="button" aria-label="Reset rotation pivot to center" onClick={() => updateSelected({ pivotX: 50, pivotY: 50 })}>Reset rotation pivot to center</button>
             {objects.length > 0 && <details open={!window.matchMedia(COMPACT_EDITOR_QUERY).matches} className="text-section" data-docker-section="layers">
               <summary>Arrange & Layers</summary>
@@ -11313,6 +11412,7 @@ if (object?.gradientType === "ellipse") {
         </div>
         <div className="editor-workspace-footer">
           <div className="workspace-page-tabs">{renderPageTabs()}</div>
+          <div className="mobile-persistent-color-palette" aria-label="Color palette">{renderColorPalette(true)}</div>
           <section className="document-used-colors" aria-label="Document used colors"><span>Used colors</span><div className="document-used-colors-list">{collectArtworkColors(pages.flatMap((page) => String(page.id) === String(currentPageId) ? objects : page.objects ?? []), [background, ...backgroundGradientColors]).map((color) => <button key={color} type="button" aria-label={`Apply ${color} to ${paletteTarget}`} title={`${color} · Apply ${paletteTarget}`} style={{ "--swatch-color": getDisplayColor(color) }} onClick={() => applyPaletteColor(color)} />)}</div></section>
         </div>
         {documentSizeOpen && <div className="document-size-backdrop" role="presentation">

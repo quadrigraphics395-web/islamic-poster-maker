@@ -307,3 +307,10 @@
     padding: 10px 14px;
   }
 }
+
+/* Keep the project library modal above the fixed mobile toolbox (z-index 40) so
+   its buttons (e.g. "Done") are tappable. Scoped to mobile to leave desktop untouched. */
+@media (max-width: 600px) {
+  .project-dialog-backdrop { z-index: 60; }
+  .project-dialog { z-index: 61; }
+}

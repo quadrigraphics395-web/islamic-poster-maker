@@ -23,9 +23,9 @@ async function drawRectangle(page, xFraction = 0.22, yFraction = 0.2) {
 async function activateBlendTool(page) {
   const tools = page.getByRole("complementary", { name: "Drawing and editing tools" });
   if (await tools.isVisible()) {
-    await tools.getByRole("button", { name: "Open advanced vector tools" }).click();
+    await tools.getByRole("button", { name: "Open advanced and color tools" }).click();
   }
-  await page.getByRole("group", { name: "Advanced vector tools" }).getByRole("button", { name: "Blend", exact: true }).click();
+  await page.getByRole("group", { name: "Advanced and color tools" }).getByRole("button", { name: "Blend", exact: true }).click();
 }
 
 async function createBlend(page) {

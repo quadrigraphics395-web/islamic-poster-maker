@@ -32,9 +32,9 @@ async function drawRectangle(page, xFraction = 0.22, yFraction = 0.2, widthFract
 async function activateBlendTool(page) {
   const tools = page.getByRole("complementary", { name: "Drawing and editing tools" });
   if (await tools.isVisible()) {
-    await tools.getByRole("button", { name: "Open advanced vector tools" }).click();
+    await tools.getByRole("button", { name: "Open advanced and color tools" }).click();
   }
-  await page.getByRole("group", { name: "Advanced vector tools" }).getByRole("button", { name: "Blend", exact: true }).click();
+  await page.getByRole("group", { name: "Advanced and color tools" }).getByRole("button", { name: "Blend", exact: true }).click();
 }
 
 async function createBlend(page) {
@@ -87,13 +87,13 @@ test.describe("Live Blend (CorelDRAW-style)", () => {
     test.skip(info.project.name !== "desktop-edge", "Desktop toolbar layout.");
     await openEditor(page);
     const global = page.locator('[aria-label="Main toolbar"]');
-    for (const title of ["New project", "Open project file", "Save project file", "Undo", "Redo", "Import image", "Export poster"]) {
+    for (const title of ["New document", "Open project", "Save project file", "Undo", "Redo", "Import SVG, PNG, JPG or EPS", "Export poster"]) {
       await expect(global.getByTitle(title)).toBeVisible();
     }
     await expect(page.locator('[aria-label="Contextual properties"]')).toBeVisible();
-    await expect(global.getByTitle("Save project as a new QPM file")).toBeVisible();
+    await expect(global.getByTitle("Save as a new QPM file")).toBeVisible();
     await drawRectangle(page);
-    for (const title of ["New project", "Open project file", "Save project file", "Undo", "Redo", "Import image", "Export poster"]) {
+    for (const title of ["New document", "Open project", "Save project file", "Undo", "Redo", "Import SVG, PNG, JPG or EPS", "Export poster"]) {
       await expect(global.getByTitle(title)).toBeVisible();
     }
     await page.screenshot({ path: ".backups/blend-desktop-finalize-20261205-194500/desktop-toolbar-layout.png", fullPage: true });
@@ -707,6 +707,8 @@ test.describe("Live Blend (CorelDRAW-style)", () => {
     await activateBlendTool(page);
     await createBlend(page);
     await expect(blendLocator(page)).toHaveCount(4);
+    await activateBlendTool(page);
+    await page.locator(".editor-context-toolbar").getByRole("button", { name: "Show Start", exact: true }).click();
     await switchToSelectTool(page);
 
     const source = shapeLocator(page).first();
@@ -721,8 +723,6 @@ test.describe("Live Blend (CorelDRAW-style)", () => {
     });
 
     const doResize = async (dx, dy) => {
-      await source.click({ force: true });
-      await page.waitForTimeout(150);
       const corner = page.locator('[data-resize-corner="bottom-right"]').first();
       const cornerBox = await corner.boundingBox();
       const startX = cornerBox.x + cornerBox.width / 2;
@@ -1193,6 +1193,10 @@ test.describe("Live Blend (CorelDRAW-style)", () => {
     await page.locator('.canvas-control-object[data-object-id^="shape-"]').first().click({ force: true });
     await page.waitForTimeout(200);
     const widthInput = page.locator("input[aria-label='Selected object outline width']");
+    const initialStrokeWidth = await page.evaluate(() => {
+      const shape = document.querySelector('.canvas-control-object[data-object-id^="shape-"]');
+      return shape?.querySelector("rect")?.getAttribute("stroke-width") ?? null;
+    });
     await widthInput.fill("5");
     await widthInput.press("Enter");
     await page.waitForTimeout(300);
@@ -1203,7 +1207,7 @@ test.describe("Live Blend (CorelDRAW-style)", () => {
       return rect ? rect.getAttribute("stroke-width") : null;
     });
     expect(strokeWidth).toBe("5");
-    // Undo restores default width (2)
+    // Undo restores the width that was present before editing.
     await page.keyboard.down("Control");
     await page.keyboard.press("z");
     await page.keyboard.up("Control");
@@ -1214,7 +1218,16 @@ test.describe("Live Blend (CorelDRAW-style)", () => {
       const rect = lastShape.querySelector("rect");
       return rect ? rect.getAttribute("stroke-width") : null;
     });
-    expect(strokeWidth).toBe("2");
+    expect(strokeWidth).toBe(initialStrokeWidth);
+    await page.keyboard.down("Control");
+    await page.keyboard.press("y");
+    await page.keyboard.up("Control");
+    await page.waitForTimeout(300);
+    strokeWidth = await page.evaluate(() => {
+      const shape = document.querySelector('.canvas-control-object[data-object-id^="shape-"]');
+      return shape?.querySelector("rect")?.getAttribute("stroke-width") ?? null;
+    });
+    expect(strokeWidth).toBe("5");
   });
 
   test("no fill object remains selectable via hit testing", async ({ page }, info) => {

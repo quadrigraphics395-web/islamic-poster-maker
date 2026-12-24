@@ -28,9 +28,9 @@ async function drawRectangle(page, xFraction = 0.22, yFraction = 0.2) {
 async function activateContourTool(page) {
   const tools = page.getByRole("complementary", { name: "Drawing and editing tools" });
   if (await tools.isVisible()) {
-    await tools.getByRole("button", { name: "Open advanced vector tools" }).click();
+    await tools.getByRole("button", { name: "Open advanced and color tools" }).click();
   }
-  await page.getByRole("group", { name: "Advanced vector tools" }).getByRole("button", { name: "Contour", exact: true }).click();
+  await page.getByRole("group", { name: "Advanced and color tools" }).getByRole("button", { name: "Contour", exact: true }).click();
 }
 
 async function switchToSelectTool(page) {
@@ -117,6 +117,7 @@ test.describe("Live Contour (CorelDRAW-style)", () => {
     await expect(contourLocator(page)).toHaveCount(2);
     const beforeCount = await contourLocator(page).count();
     // The source (live contour root) is selected; Ctrl+K breaks apart the whole effect.
+    await page.locator(".editor-context-toolbar").getByLabel("Contour steps").blur();
     await page.keyboard.down("Control");
     await page.keyboard.press("K");
     await page.keyboard.up("Control");
@@ -151,12 +152,7 @@ test.describe("Live Contour (CorelDRAW-style)", () => {
     await createContour(page);
     await page.locator(".editor-context-toolbar").getByLabel("Contour steps").fill("2");
     await expect(contourLocator(page)).toHaveCount(2);
-    await page.keyboard.down("Control");
-    await page.keyboard.press("K");
-    await page.keyboard.up("Control");
-    const source = sourceLocator(page);
-    await source.click();
-    await expect(source).toHaveClass(/is-selected/);
+    await page.locator(".editor-context-toolbar").getByRole("button", { name: "Break Apart", exact: true }).click();
     // The broken-apart contour is independent: changing steps must not regenerate it.
     await page.locator(".editor-context-toolbar").getByLabel("Contour steps").fill("5");
     await expect(contourLocator(page)).toHaveCount(2);

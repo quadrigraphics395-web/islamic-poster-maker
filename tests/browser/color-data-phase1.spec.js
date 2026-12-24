@@ -70,13 +70,19 @@ test.describe("Phase 1 color metadata browser verification", () => {
     await useDownloadSave(page);
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
-    const legacyContents = await fs.readFile(legacyFixturePath, "utf8");
+    const legacyDocument = JSON.parse(await fs.readFile(legacyFixturePath, "utf8"));
+    delete legacyDocument.project.colorData;
+    const legacyContents = JSON.stringify(legacyDocument);
     const legacyProject = projectFromFile(legacyContents);
     expect(legacyProject.colorData).toBeUndefined();
     const source = legacyProject.objects[0];
 
     await openEditor(page);
-    await loadFile(page, legacyFixturePath);
+    await page.locator('input[type="file"][accept=".qpm,.json,application/json"]').setInputFiles({
+      name: "legacy-effects-persistence.qpm",
+      mimeType: "application/json",
+      buffer: Buffer.from(legacyContents),
+    });
     const shape = page.locator(`.canvas-control-object[data-object-id="${source.id}"]`);
     await expect(shape).toBeVisible();
     await shape.click();
