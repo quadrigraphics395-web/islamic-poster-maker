@@ -1242,6 +1242,27 @@ footer {
   display: none;
 }
 
+.editor-menu-panel .arrange-arrow-grid {
+  display: none;
+}
+
+.editor-menu-panel .arrange-arrow-grid button {
+  min-width: 0;
+  min-height: 40px;
+  padding: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (max-width: 600px) {
+  .editor-menu-panel .arrange-arrow-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+}
+
 .editor-menu-panel .editor-menu-danger {
   color: #a3483d;
 }
@@ -4637,9 +4658,8 @@ body {
   }
 
   .editor-menu-bar { z-index: 30; }
-  /* Other menus keep their original dropdown behaviour (never fixed) so an
-     open menu cannot intercept canvas/toolbox interaction. Only #editor-menu-more
-     (View) is pinned fixed, via its own rule below. */
+  /* All top menus share the fixed popover behavior defined below, so every
+     menu opens visibly and none clips. */
   .editor-menu-panel button,
   .editor-menu-panel button,
   .editor-menu-panel select { width: 100%; min-width: 0; min-height: 40px; padding: 7px 5px; font-size: 9px; line-height: 1.2; white-space: normal; overflow-wrap: anywhere; }
@@ -4687,6 +4707,13 @@ body {
 .canvas-object-content--image { width: 100%; height: 100%; min-width: 0; overflow: hidden; }
 .canvas-image-viewport { position: relative; width: 100%; height: 100%; overflow: hidden; }
 .canvas-image--cropped { position: absolute; display: block; max-width: none; object-fit: fill; }
+
+.help-dialog-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
+.help-dialog-tabs button { min-height: 36px; padding: 0 14px; border: 1px solid #dce4dc; border-radius: 9px; background: #f7f9f6; color: #294437; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
+.help-dialog-tabs button.is-current { background: #176b4d; border-color: #176b4d; color: #fff; }
+.help-dialog-body { display: flex; flex-direction: column; gap: 10px; }
+.help-dialog-body p { margin: 0; color: #30463a; font-size: 12.5px; line-height: 1.5; }
+.help-dialog-body strong { color: #176b4d; }
 
 @media (max-width: 900px) {
   .size-picker { max-width: min(70vw, 620px); grid-template-columns: minmax(130px, 1.5fr) repeat(2, minmax(76px, 1fr)); }
@@ -5885,18 +5912,36 @@ body {
   }
 }
 
-/* Mobile: pin only the View (more) menu panel so its items (Page Setup,
-   Arrange & Layers, ...) are always reachable and scrollable. Other menus keep
-   their original dropdown behaviour so they never block canvas interaction
-   when left open. */
+/* Mobile: pin every top-menu panel (File, Edit, View, Object, Arrange, Vector,
+   Text, Effects, Help) to the same fixed, scrollable popover so all of them
+   open visibly like View and are never clipped by the scrolling menu bar. */
 @media (max-width: 600px) {
-  #editor-menu-more .editor-menu-panel {
+  .editor-menu-bar .editor-menu-panel {
     position: fixed;
     top: 8px;
     right: 8px;
     left: auto;
     width: min(340px, 88vw);
     max-height: min(70dvh, calc(100dvh - 150px - env(safe-area-inset-bottom)));
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    z-index: 45;
+  }
+}
+
+/* Narrow desktop (601–1023px): the same fixed popover, anchored below the menu
+   bar so it never overlaps the summaries or runs past the viewport edge. */
+@media (min-width: 601px) and (max-width: 1023px) {
+  .editor-menu-bar { z-index: auto; }
+  .editor-menu > summary { position: relative; z-index: 46; }
+  .editor-menu-bar .editor-menu-panel {
+    position: fixed;
+    top: 64px;
+    right: 8px;
+    left: auto;
+    width: min(340px, 90vw);
+    max-height: min(70vh, calc(100vh - 160px));
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
@@ -5928,7 +5973,7 @@ body {
     position: fixed;
     z-index: 38;
     right: 0;
-    bottom: calc(68px + env(safe-area-inset-bottom));
+    bottom: calc(116px + env(safe-area-inset-bottom));
     left: 0;
     width: 100%;
     max-height: min(112px, 18dvh);
@@ -6050,16 +6095,8 @@ body {
   .mobile-header-zoom { display: flex; }
 }
 
-/* Non-View menus are dropdowns: cap their height so an open panel cannot extend
-   over the canvas center and swallow canvas clicks. Only #editor-menu-more (View)
-   stays a tall fixed scrollable panel above. */
-@media (max-width: 600px) {
-  #editor-menu-vector .editor-menu-panel {
-    max-height: min(50dvh, 240px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-}
+/* All top menus share the fixed scrollable panel above; they close on outside
+   click or Escape, so an open menu does not trap canvas interaction. */
 
 /* Modals (project library) render above the fixed toolbox so their buttons are tappable. */
 @media (max-width: 600px) {
@@ -6067,7 +6104,7 @@ body {
   .project-dialog { z-index: 61; }
 }
 
-/* Keep the top navigation clickable even while the View (more) panel is open:
+/* Keep the top navigation clickable even while any menu panel is open:
    do not make the bar a stacking context (that would trap the panel above the
    summaries); instead lift the summaries above the panel's z-index. */
 @media (max-width: 600px) {

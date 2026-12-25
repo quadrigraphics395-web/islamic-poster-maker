@@ -900,6 +900,8 @@ function App() {
   ));
   const [mobilePropertiesOpen, setMobilePropertiesOpen] = useState(false);
   const [documentSizeOpen, setDocumentSizeOpen] = useState(false);
+  const [helpDialogOpen, setHelpDialogOpen] = useState(false);
+  const [helpDialogSection, setHelpDialogSection] = useState("shortcuts");
   const [flowerPickerOpen, setFlowerPickerOpen] = useState(false);
   const [desktopPropertiesCollapsed, setDesktopPropertiesCollapsed] = useState(() => { try { return localStorage.getItem("qpm-docker-collapsed") === "true"; } catch { return false; } });
   const [desktopDockerVisible, setDesktopDockerVisible] = useState(() => { try { return localStorage.getItem("qpm-docker-visible") !== "false"; } catch { return true; } });
@@ -2520,6 +2522,73 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     return true;
   }
 
+  function selectionLocked() {
+    return selectedIds.some((id) => Boolean(findObject(objects, id)?.locked));
+  }
+
+  function rotateSelectionBy(degrees) {
+    if (!selectedIds.length || selectionLocked()) return false;
+    saveHistory();
+    const step = ((degrees % 360) + 360) % 360;
+    setObjects((current) => {
+      let next = current;
+      for (const id of selectedIds) {
+        const object = findObject(current, id);
+        if (!object) continue;
+        const rotation = Math.round((((Number(object.rotation) || 0) + step) % 360 + 360) % 360);
+        next = updateObjectById(next, id, { rotation });
+      }
+      return next;
+    });
+    return true;
+  }
+
+  function applyAlignment(alignment) {
+    if (!selectedIds.length || pathDraft) return false;
+    if (alignment === "page-center") return centerSelectionOnPage();
+    if (alignment === "flip-horizontal") {
+      flipSelected("horizontal");
+      return true;
+    }
+    if (alignment === "flip-vertical") {
+      flipSelected("vertical");
+      return true;
+    }
+    if (alignment === "rotate-90") return rotateSelectionBy(90);
+    if (alignment === "rotate-neg-90") return rotateSelectionBy(-90);
+    if (selectionLocked()) return false;
+    if (selectedIds.length === 1) {
+      alignSelectedObject(alignment);
+      return true;
+    }
+    if (alignment === "center") {
+      const pairs = resolvedSelectionPairs();
+      if (pairs.length < 2) return false;
+      const aabbs = pairs.map(({ object }) => getObjectAabb(object, dimensions.width, dimensions.height));
+      if (aabbs.some((box) => !box)) return false;
+      const reference = aabbs.at(-1);
+      const deltas = new Map();
+      pairs.forEach(({ id }, index) => {
+        if (index === pairs.length - 1) return;
+        deltas.set(id, { dx: reference.centerX - aabbs[index].centerX, dy: reference.centerY - aabbs[index].centerY });
+      });
+      return moveObjectsByDeltas(deltas);
+    }
+    return alignSelectionOnShortcut(alignment);
+  }
+
+  function setSelectionLocked(locked) {
+    if (!selectedIds.length) return;
+    saveHistory();
+    setObjects((current) => {
+      let next = current;
+      for (const id of selectedIds) {
+        if (findObject(current, id)) next = updateObjectById(next, id, { locked });
+      }
+      return next;
+    });
+  }
+
   function locateSelectedObject() {
     if (!selectedObject || !canvasRef.current) return;
     canvasRef.current.scrollIntoView({ block: "center", inline: "center" });
@@ -2700,6 +2769,31 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
     setMobilePropertiesOpen(false);
     setBackgroundPanelOpen(false);
     document.querySelectorAll(".properties-panel > .text-section[open]").forEach((section) => { section.open = false; });
+  }
+
+  function deselectAll() {
+    selectObject(null);
+  }
+
+  function toggleFullscreen() {
+    const root = document.documentElement;
+    const request = root.requestFullscreen ?? root.webkitRequestFullscreen;
+    const exit = document.exitFullscreen ?? document.webkitExitFullscreen;
+    if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+      if (request) Promise.resolve(request.call(root)).catch(() => {});
+    } else if (exit) {
+      Promise.resolve(exit.call(document)).catch(() => {});
+    }
+  }
+
+  function openHelp(section = "shortcuts") {
+    setHelpDialogSection(section);
+    setHelpDialogOpen(true);
+  }
+
+  function closeDocument() {
+    if (!confirmProjectReplacement(hasUnsavedProjectChanges)) return;
+    setEditor(false);
   }
 
   function openMobileProperty(section) {
@@ -7471,6 +7565,16 @@ if (object?.gradientType === "ellipse") {
         event.preventDefault();
         return;
       }
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "o") {
+        event.preventDefault();
+        openProjectFile();
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "h") {
+        event.preventDefault();
+        openHelp("shortcuts");
+        return;
+      }
       if (event.key === "Escape" && objectContextMenu) {
         setObjectContextMenu(null);
         event.preventDefault();
@@ -10215,6 +10319,16 @@ if (object?.gradientType === "ellipse") {
                 <button type="button" onClick={() => setShapePickerOpen(true)}>Add Shape</button>
                 <button type="button" onClick={() => { setActiveTool("pen"); changePathDraft(null); }}>Custom Shape (Pen)</button>
                 <button type="button" onClick={() => backgroundUploadRef.current?.click()}>Background Image</button>
+                <div className="editor-menu-actions" role="group" aria-label="Object operations">
+                  <button type="button" disabled={!selectedIds.length} onClick={duplicateSelected}>Duplicate Selected</button>
+                  <button type="button" className="editor-menu-danger" disabled={!selectedIds.length} onClick={() => deleteSelectedObjects()}>Delete Selected</button>
+                  <button type="button" disabled={selectedIds.length < 2} onClick={groupSelected}>Group</button>
+                  <button type="button" disabled={selectedObject?.type !== "group"} onClick={ungroupSelected}>Ungroup</button>
+                  <button type="button" disabled={!selectedIds.length} onClick={() => setSelectionLocked(!selectedIds.every((id) => Boolean(findObject(objects, id)?.locked)))}>{selectedIds.length > 0 && selectedIds.every((id) => Boolean(findObject(objects, id)?.locked)) ? "Unlock Selected" : "Lock Selected"}</button>
+                  <button type="button" disabled={selectedIds.length !== 1 || !(selectedObject?.type === "text" || primitiveVectorShapes.includes(selectedObject?.shape))} onClick={convertSelectedToCurves}>Convert to Curves</button>
+                  <button type="button" disabled={!selectedIds.length} onClick={() => openMobileProperty("selected")}>Selected Object Properties</button>
+                  <button type="button" className="mobile-only-action" onClick={() => setFlowerPickerOpen(true)}>Flower Gallery</button>
+                </div>
               </div>
             </details>
             <details id="editor-menu-edit" className="editor-menu" open={openEditorMenuId === "editor-menu-edit"} onClick={closeEditorMenuAfterAction}>
@@ -10236,11 +10350,13 @@ if (object?.gradientType === "ellipse") {
                 <button type="button" className="editor-menu-danger" disabled={!selectedObject} onClick={() => {
                   deleteSelectedObjects();
                 }}>Delete Selected</button>
+                <button type="button" disabled={!selectedIds.length && !selectedGuidelineId} onClick={() => deselectAll()}>Deselect All</button>
               </div>
             </details>
             <details id="editor-menu-vector" className="editor-menu" open={openEditorMenuId === "editor-menu-vector"} onClick={closeEditorMenuAfterAction}>
               <summary title="Draw, edit nodes and combine vector shapes" onClick={toggleEditorMenu}><ToolIcon name="vector" />Vector</summary>
               <div className="editor-menu-panel editor-menu-panel-wide vector-menu-panel">
+                <button type="button" onClick={() => { setActiveTool("select"); changePathDraft(null); }}>Open Vector Drawing Tools</button>
                 {renderPageTabs(true)}
                 {renderColorPalette(true)}
                 <div className="vector-tool-row">
@@ -10411,8 +10527,21 @@ if (object?.gradientType === "ellipse") {
                 </div>
                 <div className="editor-menu-actions" role="group" aria-label="Arrange alignment">
                   {[["left", "Align Left"], ["center", "Center"], ["right", "Align Right"], ["top", "Align Top"], ["bottom", "Align Bottom"]].map(([alignment, label]) => (
-                    <button key={alignment} type="button" disabled={!selectedObject || selectedObject.locked || selectedIds.length !== 1} onClick={() => alignSelectedObject(alignment)}>{label}</button>
+                    <button key={alignment} type="button" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment(alignment)}>{label}</button>
                   ))}
+                  <button type="button" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("page-center")}>Center on Page</button>
+                  <button type="button" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("flip-horizontal")}>Flip H</button>
+                  <button type="button" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("flip-vertical")}>Flip V</button>
+                  <button type="button" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("rotate-90")}>Rotate 90°</button>
+                  <button type="button" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("rotate-neg-90")}>Rotate -90°</button>
+                </div>
+                <div className="editor-menu-actions arrange-arrow-grid" role="group" aria-label="Arrange alignment arrows">
+                  <button type="button" aria-label="Align left" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("left")}><ToolIcon name="arrowLeft" /></button>
+                  <button type="button" aria-label="Align right" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("right")}><ToolIcon name="arrowRight" /></button>
+                  <button type="button" aria-label="Align top" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("top")}><ToolIcon name="arrowUp" /></button>
+                  <button type="button" aria-label="Align bottom" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("bottom")}><ToolIcon name="arrowDown" /></button>
+                  <button type="button" aria-label="Align center" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("center")}><ToolIcon name="arrange" /></button>
+                  <button type="button" aria-label="Center selection on page" disabled={!selectedIds.length || selectionLocked()} onClick={() => applyAlignment("page-center")}><ToolIcon name="fit" /></button>
                 </div>
                 <div className="editor-menu-actions">
                   <button type="button" disabled={!selectedObject || selectedLayerIndex >= objects.length - 1} onClick={() => moveSelectedLayer(1)}>Bring Forward</button>
@@ -10444,9 +10573,20 @@ if (object?.gradientType === "ellipse") {
               <summary title="Create, open, save and export projects" onClick={toggleEditorMenu}><ToolIcon name="file" />File</summary>
               <div className="editor-menu-panel editor-menu-panel-wide">
                 <button type="button" onClick={createNewProject}>New Project</button>
+                <button type="button" onClick={createNewProject}>New Document</button>
                 <button type="button" onClick={saveProjectFile}>Save</button>
                 <button type="button" onClick={saveProjectAs}>Save As</button>
                 <button type="button" onClick={openProjectFile}>Open Project</button>
+                <button type="button" onClick={openProjectFile}>Open Document</button>
+                <button type="button" onClick={() => artworkImportRef.current?.click()}>Import Image / SVG</button>
+                <button type="button" onClick={() => openExport("png")}>Export PNG</button>
+                <button type="button" onClick={() => openExport("jpg")}>Export JPG</button>
+                <button type="button" onClick={() => openExport("svg")}>Export SVG</button>
+                <button type="button" onClick={() => openExport("pdf")}>Export PDF</button>
+                <button type="button" onClick={() => setDocumentSizeOpen(true)}>Document Properties / Page Setup</button>
+                <label className="editor-menu-color"><span>Background color</span><input aria-label="Background color" type="color" value={background} onChange={(event) => { setBackground(event.target.value); setBackgroundMode("solid"); }} /></label>
+                <button type="button" onClick={resetPoster}>Clear / Reset Poster</button>
+                <button type="button" onClick={closeDocument}>Close Document</button>
                 <button type="button" onClick={saveProject}>Save to Browser Library</button>
                 <button type="button" onClick={openProjectsDialog}>My Projects</button>
                 {!canEditTemplates && savedTemplates.some((template) => template.source !== "online") && <button type="button" onClick={() => setTemplateManagerOpen(true)}>Manage Browser Templates</button>}
@@ -10472,19 +10612,20 @@ if (object?.gradientType === "ellipse") {
             <details id="editor-menu-more" className="editor-menu" open={openEditorMenuId === "editor-menu-more"} onClick={closeEditorMenuAfterAction}>
               <summary title="Canvas view and editor options" onClick={toggleEditorMenu}><ToolIcon name="view" />View</summary>
               <div className="editor-menu-panel">
-                <button type="button" onClick={() => openMobileProperty("background")}>Page Setup</button>
+                <button type="button" onClick={() => changeCanvasZoom(1.2)}>Zoom In</button>
+                <button type="button" onClick={() => changeCanvasZoom(1 / 1.2)}>Zoom Out</button>
+                <button type="button" onClick={zoomCanvasToActualSize}>Zoom to 100%</button>
+                <button type="button" disabled={!selectedIds.length} onClick={fitSelectionInView}>Fit Selection</button>
+                <button type="button" onClick={fitDrawingInView}>Fit Drawing</button>
                 <button type="button" onClick={fitWorkspaceInView}>Fit Workspace</button>
+                <button type="button" onClick={toggleFullscreen}>Full Screen</button>
                 <button type="button" onClick={() => placeGuidelineFromViewMenu("horizontal")}>Place Horizontal Guideline…</button>
                 <button type="button" onClick={() => placeGuidelineFromViewMenu("vertical")}>Place Vertical Guideline…</button>
                 <button type="button" disabled={!selectedGuidelineId} onClick={deleteSelectedGuideline}>Delete Selected Guideline</button>
                 <button type="button" disabled={!guidelines.length} onClick={clearGuidelines}>Clear All Guidelines</button>
-                <button type="button" className="mobile-only-action" onClick={() => setFlowerPickerOpen(true)}>Flower Gallery</button>
-                <button type="button" className="mobile-only-action" onClick={() => { window.setTimeout(() => setOpenEditorMenuId("editor-menu-vector"), 0); }}>Open Vector Drawing Tools</button>
-                {objects.length > 0 && <button type="button" onClick={() => openMobileProperty("arrange")}>Arrange & Layers</button>}
-                {selectedObject && <button type="button" onClick={() => openMobileProperty("selected")}>Selected Object Properties</button>}
                 <button type="button" onClick={() => setSnapGridEnabled((enabled) => !enabled)}>{snapGridEnabled ? "Grid snapping: On" : "Grid snapping: Off"}</button>
-                <label className="editor-menu-color"><span>Background color</span><input aria-label="Background color" type="color" value={background} onChange={(event) => { setBackground(event.target.value); setBackgroundMode("solid"); }} /></label>
-                <button type="button" onClick={resetPoster}>Clear / Reset Poster</button>
+                <button type="button" onClick={() => setSnapSettings((prev) => ({ ...prev, objects: !prev.objects }))}>Snap to Objects: {snapSettings.objects ? "On" : "Off"}</button>
+                <button type="button" onClick={() => setSnapSettings((prev) => ({ ...prev, guidelines: !prev.guidelines }))}>Snap to Guidelines: {snapSettings.guidelines ? "On" : "Off"}</button>
               </div>
             </details>
             <details id="editor-menu-text" className="editor-menu editor-menu-desktop-only" open={openEditorMenuId === "editor-menu-text"} onClick={closeEditorMenuAfterAction}>
@@ -10493,6 +10634,16 @@ if (object?.gradientType === "ellipse") {
                 {!selectedObject || selectedObject.type !== "text"
                   ? <button type="button" onClick={addText}>Add Text Object</button>
                   : <>
+                    <label className="editor-menu-label">Font family</label>
+                    <select aria-label="Text font family" value={selectedObject.fontFamily ?? fontOptions[0].value} onChange={(event) => updateSelectedFromToolbar({ fontFamily: event.target.value })}>
+                      {fontOptions.map((font) => <option key={font.value} value={font.value}>{font.label}</option>)}
+                    </select>
+                    <label className="editor-menu-label">Font size</label>
+                    <input aria-label="Text font size" type="number" min="8" max="200" step="1" value={selectedObject.fontSize ?? 36} onChange={(event) => updateSelectedFromToolbar({ fontSize: Math.max(8, Math.min(200, Number(event.target.value) || 8)) })} />
+                    <div className="editor-menu-actions" role="group" aria-label="Text style">
+                      <button type="button" aria-label="Bold" aria-pressed={Boolean(selectedObject.bold)} className={selectedObject.bold ? "is-current" : ""} onClick={() => updateSelectedFromToolbar({ bold: !selectedObject.bold })}>Bold</button>
+                      <button type="button" aria-label="Italic" aria-pressed={Boolean(selectedObject.italic)} className={selectedObject.italic ? "is-current" : ""} onClick={() => updateSelectedFromToolbar({ italic: !selectedObject.italic })}>Italic</button>
+                    </div>
                     <label className="editor-menu-label">Text direction</label>
                     <div className="editor-menu-actions" role="group" aria-label="Text direction">
                       {["auto", "ltr", "rtl"].map((direction) => <button key={direction} type="button" className={(selectedObject.direction ?? "auto") === direction ? "is-current" : ""} aria-pressed={(selectedObject.direction ?? "auto") === direction} onClick={() => updateSelectedFromToolbar({ direction })}>{direction.toUpperCase()}</button>)}
@@ -10501,6 +10652,13 @@ if (object?.gradientType === "ellipse") {
                     <div className="editor-menu-actions" role="group" aria-label="Text alignment">
                       {["left", "center", "right"].map((align) => <button key={align} type="button" className={selectedObject.align === align ? "is-current" : ""} aria-pressed={selectedObject.align === align} onClick={() => updateSelectedFromToolbar({ align })}>{align}</button>)}
                     </div>
+                    <label className="editor-menu-label">Line spacing</label>
+                    <input aria-label="Text line spacing" type="number" min="0.5" max="3" step="0.05" value={selectedObject.lineHeight ?? 1.25} onChange={(event) => updateSelectedFromToolbar({ lineHeight: Math.max(0.5, Math.min(3, Number(event.target.value) || 0.5)) })} />
+                    <label className="editor-menu-label">Letter spacing</label>
+                    <input aria-label="Text letter spacing" type="number" min="-20" max="50" step="0.1" value={selectedObject.letterSpacing ?? 0} onChange={(event) => updateSelectedFromToolbar({ letterSpacing: Math.max(-20, Math.min(50, Number(event.target.value) || 0)) })} />
+                    <label className="editor-menu-label">Text color</label>
+                    <input aria-label="Text color" type="color" value={selectedObject.color ?? "#17352c"} onChange={(event) => updateSelectedFromToolbar({ color: event.target.value })} />
+                    <button type="button" onClick={convertSelectedToCurves}>Convert to Curves</button>
                   </>}
               </div>
             </details>
@@ -10527,8 +10685,11 @@ if (object?.gradientType === "ellipse") {
             <details id="editor-menu-help" className="editor-menu editor-menu-desktop-only" open={openEditorMenuId === "editor-menu-help"} onClick={closeEditorMenuAfterAction}>
               <summary title="Editor shortcuts and help" onClick={toggleEditorMenu}><ToolIcon name="help" />Help</summary>
               <div className="editor-menu-panel editor-menu-panel-wide">
-                <p className="editor-menu-help"><strong>Quick keys</strong><br />Ctrl/Cmd + Z: Undo<br />Ctrl/Cmd + Shift + Z: Redo<br />Delete: Remove selection<br />Esc: Cancel drawing or deselect</p>
-                <p className="editor-menu-help">Use the left toolbox for drawing and selection. Choose an object to edit its properties on the right.</p>
+                <button type="button" onClick={() => openHelp("guide")}>User Guide</button>
+                <button type="button" onClick={() => openHelp("shortcuts")}>Keyboard Shortcuts</button>
+                <button type="button" onClick={() => openHelp("tools")}>Tool Reference</button>
+                <button type="button" onClick={() => openHelp("guide")}>Feature Documentation</button>
+                <button type="button" onClick={() => openHelp("about")}>About Qadri Poster Maker</button>
               </div>
             </details>
           </nav>
@@ -11415,6 +11576,39 @@ if (object?.gradientType === "ellipse") {
           <div className="mobile-persistent-color-palette" aria-label="Color palette">{renderColorPalette(true)}</div>
           <section className="document-used-colors" aria-label="Document used colors"><span>Used colors</span><div className="document-used-colors-list">{collectArtworkColors(pages.flatMap((page) => String(page.id) === String(currentPageId) ? objects : page.objects ?? []), [background, ...backgroundGradientColors]).map((color) => <button key={color} type="button" aria-label={`Apply ${color} to ${paletteTarget}`} title={`${color} · Apply ${paletteTarget}`} style={{ "--swatch-color": getDisplayColor(color) }} onClick={() => applyPaletteColor(color)} />)}</div></section>
         </div>
+        {helpDialogOpen && <div className="document-size-backdrop" role="presentation" onClick={() => setHelpDialogOpen(false)}>
+          <section className="document-size-dialog help-dialog" role="dialog" aria-modal="true" aria-labelledby="help-dialog-title" onClick={(event) => event.stopPropagation()}>
+            <header className="document-size-header"><div><span>HELP</span><h2 id="help-dialog-title"><ToolIcon name="help" />Qadri Poster Maker Help</h2><p>Keyboard shortcuts, about, and tool reference</p></div><button type="button" aria-label="Close Help" title="Close Help" onClick={() => setHelpDialogOpen(false)}>×</button></header>
+            <div className="help-dialog-tabs" role="tablist" aria-label="Help sections">
+              <button type="button" role="tab" aria-selected={helpDialogSection === "shortcuts"} className={helpDialogSection === "shortcuts" ? "is-current" : ""} onClick={() => setHelpDialogSection("shortcuts")}>Keyboard Shortcuts</button>
+              <button type="button" role="tab" aria-selected={helpDialogSection === "tools"} className={helpDialogSection === "tools" ? "is-current" : ""} onClick={() => setHelpDialogSection("tools")}>Tool Reference</button>
+              <button type="button" role="tab" aria-selected={helpDialogSection === "guide"} className={helpDialogSection === "guide" ? "is-current" : ""} onClick={() => setHelpDialogSection("guide")}>User Guide</button>
+              <button type="button" role="tab" aria-selected={helpDialogSection === "about"} className={helpDialogSection === "about" ? "is-current" : ""} onClick={() => setHelpDialogSection("about")}>About</button>
+            </div>
+            <div className="help-dialog-body">
+              {helpDialogSection === "guide" && <>
+                <p className="editor-menu-help"><strong>Getting started</strong><br />Open or create a poster, draw with the left toolbox, select an object, and edit it in the right properties panel or the context bar. Use the top menus for file, edit, view, object, arrange, vector, text, and effects commands.</p>
+                <p className="editor-menu-help"><strong>Import and export</strong><br />Use File &rarr; Import for SVG / PNG / JPG / EPS, and File &rarr; Export or Export As&hellip; for PNG / SVG / PDF through the export dialog. Projects save and open as QPM, with automatic recovery.</p>
+                <p className="editor-menu-help"><strong>Reference documentation</strong><br />See docs/MOBILE_UI_REDESIGN.md, docs/MOBILE_UI_IMPLEMENTATION.md, and MANUAL_TEST_CHECKLIST.md in the project for detailed design and testing notes.</p>
+              </>}
+              {helpDialogSection === "shortcuts" && <>
+                <p className="editor-menu-help"><strong>Editing</strong><br />Ctrl/Cmd + Z: Undo<br />Ctrl/Cmd + Shift + Z: Redo<br />Delete / Backspace: Remove selection<br />Ctrl/Cmd + C / X / V: Copy / Cut / Paste<br />Ctrl/Cmd + A: Select all<br />Ctrl/Cmd + D: Duplicate</p>
+                <p className="editor-menu-help"><strong>View and navigation</strong><br />+ / =: Zoom in &nbsp;·&nbsp; -: Zoom out &nbsp;·&nbsp; 0: Fit page &nbsp;·&nbsp; 1: Actual size<br />Ctrl/Cmd + Shift + F: Fit selection &nbsp;·&nbsp; Ctrl/Cmd + Shift + A: Fit drawing<br />Ctrl/Cmd + Shift + D: Toggle properties docker</p>
+                <p className="editor-menu-help"><strong>Drawing and escaping</strong><br />Esc: Cancel drawing / deselect / close menu<br />Enter: Finish a Bézier or pen path</p>
+              </>}
+              {helpDialogSection === "tools" && <>
+                <p className="editor-menu-help"><strong>Selection and shapes</strong>: Pick / Selection, Multi-select, Rectangle, Ellipse, Polygon, Pen, Bézier, Freehand, and Shape / Node editing.</p>
+                <p className="editor-menu-help"><strong>Vector operations</strong>: Convert to Curves, Weld, Trim, Intersect, Combine, Break Apart, Contour, Blend, PowerClip, and Smart Fill / Interactive Fill.</p>
+                <p className="editor-menu-help"><strong>Arrangement</strong>: Group / Ungroup, Lock / Unlock, Bring Forward / Send Backward, Bring to Front / Send to Back, and alignment.</p>
+                <p className="editor-menu-help"><strong>Text</strong>: Font family and size, bold / italic / underline, alignment, direction (LTR / RTL), and text color. Urdu and Arabic use Noto Nastaliq and other existing fonts with right-to-left behavior preserved.</p>
+              </>}
+              {helpDialogSection === "about" && <>
+                <p className="editor-menu-help"><strong>Qadri Poster Maker</strong> is a desktop vector-design inspired poster editor for Islamic and general graphic design. It supports SVG / PNG / JPG / EPS import, QPM project save / open, PNG / JPG / SVG / PDF export, Smart Fill, Blend, Contour, PowerClip, Eyedropper, and full undo / redo.</p>
+                <p className="editor-menu-help">Text is stored and rendered as UTF-8, preserving Urdu, Arabic, and Nastaliq script and right-to-left behavior.</p>
+              </>}
+            </div>
+          </section>
+        </div>}
         {documentSizeOpen && <div className="document-size-backdrop" role="presentation">
           <section className="document-size-dialog" role="dialog" aria-modal="true" aria-labelledby="document-size-title">
             <header className="document-size-header"><div><span>DOCUMENT</span><h2 id="document-size-title"><ToolIcon name="settings" />Page Setup</h2><p>Page size, print resolution, units, color, and background</p></div><button type="button" aria-label="Close Page Setup" title="Close Page Setup" onClick={closePageSetup}>×</button></header>
