@@ -1,0 +1,86 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { addJpegIccProfile, addJpegResolutionMetadata, addPngResolutionMetadata, addPngSrgbMetadata, calculateRasterDimensions, convertPhysicalDimension, MAX_RASTER_EXPORT_DIMENSION, MAX_RASTER_EXPORT_PIXELS } from "./rasterExport.js";
+
+test("raster dimensions convert inches, millimeters, and centimeters using DPI", () => {
+  assert.deepEqual(calculateRasterDimensions({ width: 12, height: 18, unit: "in", dpi: 300, maxPixels: 20_000_000 }), { pixelWidth: 3600, pixelHeight: 5400, widthIn: 12, heightIn: 18, dpi: 300 });
+  assert.equal(calculateRasterDimensions({ width: 25.4, height: 50.8, unit: "mm", dpi: 300 }).pixelWidth, 300);
+  assert.equal(calculateRasterDimensions({ width: 2.54, height: 5.08, unit: "cm", dpi: 300 }).pixelHeight, 600);
+  assert.equal(calculateRasterDimensions({ width: 96, height: 192, unit: "px", dpi: 300 }).pixelWidth, 300);
+});
+
+test("arbitrary and print-resolution DPI values calculate physical pixel dimensions dynamically", () => {
+  assert.equal(calculateRasterDimensions({ width: 12, height: 18, unit: "in", dpi: 200 }).pixelWidth, 2400);
+  assert.deepEqual(
+    [300, 600, 900, 1200].map((dpi) => calculateRasterDimensions({ width: 12, height: 18, unit: "in", dpi, maxPixels: 320_000_000, maxDimension: 22_000 })),
+    [
+      { pixelWidth: 3600, pixelHeight: 5400, widthIn: 12, heightIn: 18, dpi: 300 },
+      { pixelWidth: 7200, pixelHeight: 10800, widthIn: 12, heightIn: 18, dpi: 600 },
+      { pixelWidth: 10800, pixelHeight: 16200, widthIn: 12, heightIn: 18, dpi: 900 },
+      { pixelWidth: 14400, pixelHeight: 21600, widthIn: 12, heightIn: 18, dpi: 1200 },
+    ],
+  );
+});
+
+test("physical unit changes preserve dimensions", () => {
+  assert.equal(convertPhysicalDimension(10, "in", "cm"), 25.4);
+  assert.equal(convertPhysicalDimension(25.4, "mm", "in"), 1);
+});
+
+test("raster dimensions reject invalid values and unsafe output instead of downscaling", () => {
+  assert.throws(() => calculateRasterDimensions({ width: 0, height: 10, unit: "in", dpi: 300 }), /positive/);
+  for (const dpi of ["", 0, -72, "not a number"]) assert.throws(() => calculateRasterDimensions({ width: 1, height: 1, unit: "in", dpi }), /positive whole-number DPI/);
+  assert.throws(() => calculateRasterDimensions({ width: 1, height: 1, unit: "in", dpi: 200.5 }), /whole-number DPI/);
+  assert.throws(() => calculateRasterDimensions({ width: 12, height: 18, unit: "in", dpi: 600 }), /full canvas and processing layers/);
+  assert.throws(() => calculateRasterDimensions({ width: 20, height: 1, unit: "in", dpi: 1000, maxDimension: 1000 }), /per-side canvas limit/);
+});
+
+test("raster safety guards accept their exact boundaries and reject the first oversized values", () => {
+  const pixelBoundary = calculateRasterDimensions({ width: 20, height: 10, unit: "in", dpi: 300 });
+  assert.equal(pixelBoundary.pixelWidth * pixelBoundary.pixelHeight, MAX_RASTER_EXPORT_PIXELS);
+  const sideBoundary = calculateRasterDimensions({ width: MAX_RASTER_EXPORT_DIMENSION, height: 1, unit: "px", dpi: 96 });
+  assert.equal(sideBoundary.pixelWidth, MAX_RASTER_EXPORT_DIMENSION);
+  assert.throws(() => calculateRasterDimensions({ width: 20, height: 10 + 1 / 300, unit: "in", dpi: 300 }), /18,006,000 pixels/);
+  assert.throws(() => calculateRasterDimensions({ width: MAX_RASTER_EXPORT_DIMENSION + 1, height: 1, unit: "px", dpi: 96 }), /16,384 px per-side canvas limit/);
+});
+
+test("PNG resolution metadata inserts a pHYs chunk after IHDR", () => {
+  const png = Uint8Array.from([137,80,78,71,13,10,26,10, 0,0,0,13, 73,72,68,82, 0,0,0,1, 0,0,0,1, 8,6,0,0,0, 31,21,196,137, 0,0,0,0, 73,69,78,68, 174,66,96,130]);
+  const output = addPngResolutionMetadata(png, 300);
+  assert.equal(new TextDecoder().decode(output.subarray(37, 41)), "pHYs");
+  const ppmX = new DataView(output.buffer, output.byteOffset + 41, 4).getUint32(0);
+  assert.equal(ppmX, Math.round(300 / 0.0254));
+  assert.equal(new TextDecoder().decode(output.subarray(8, 12)), "\u0000\u0000\u0000\r");
+});
+
+test("PNG sRGB metadata inserts a standard rendering-intent chunk and is idempotent", () => {
+  const png = Uint8Array.from([137,80,78,71,13,10,26,10, 0,0,0,13, 73,72,68,82, 0,0,0,1, 0,0,0,1, 8,6,0,0,0, 31,21,196,137, 0,0,0,0, 73,69,78,68, 174,66,96,130]);
+  const output = addPngSrgbMetadata(png);
+  assert.equal(new TextDecoder().decode(output.subarray(37, 41)), "sRGB");
+  assert.equal(output[41], 0);
+  assert.equal(new TextDecoder().decode(addPngSrgbMetadata(output)), new TextDecoder().decode(output));
+});
+
+test("JPEG ICC profile metadata uses ordered APP2 chunks and preserves profile bytes", () => {
+  const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]);
+  const profile = Uint8Array.from({ length: 70_000 }, (_, index) => index & 255);
+  const output = addJpegIccProfile(jpeg, profile);
+  const segments = [];
+  let offset = 2;
+  while (offset + 18 < output.length && output[offset] === 0xff && output[offset + 1] === 0xe2) {
+    const length = (output[offset + 2] << 8) | output[offset + 3];
+    assert.equal(new TextDecoder().decode(output.subarray(offset + 4, offset + 16)), "ICC_PROFILE\0");
+    segments.push(output.subarray(offset + 18, offset + 2 + length));
+    offset += length + 2;
+  }
+  assert.equal(segments.length, 2);
+  assert.deepEqual(Buffer.concat(segments.map((segment) => Buffer.from(segment))), Buffer.from(profile));
+});
+
+test("JPEG resolution metadata sets JFIF units to DPI and records the selected density", () => {
+  const jpeg = Uint8Array.from([0xff,0xd8,0xff,0xe0,0,16,0x4a,0x46,0x49,0x46,0,1,1,0,0,1,0,1,0,0,0xff,0xd9]);
+  const output = addJpegResolutionMetadata(jpeg, 600);
+  assert.deepEqual(Array.from(output.subarray(13, 18)), [1, 2, 88, 2, 88]);
+  assert.equal(output[0], 0xff);
+  assert.equal(output[1], 0xd8);
+});

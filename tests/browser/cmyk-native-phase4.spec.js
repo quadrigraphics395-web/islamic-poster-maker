@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import fs from "node:fs/promises";
 
 const CMYK_PROFILE = process.env.QPM_TEST_CMYK_PROFILE;
 
@@ -34,13 +35,13 @@ async function enableCmykWithProfile(page) {
   await dialog.getByRole("button", { name: "Close Page Setup" }).click();
 }
 
-async function addSelectedRectangle(page) {
+async function addSelectedRectangle(page, x = 0.24, y = 0.24) {
   await page.getByRole("button", { name: "Rectangle tool" }).click();
   const canvas = page.locator(".poster-canvas");
   const bounds = await canvas.boundingBox();
-  await page.mouse.move(bounds.x + bounds.width * 0.24, bounds.y + bounds.height * 0.24);
+  await page.mouse.move(bounds.x + bounds.width * x, bounds.y + bounds.height * y);
   await page.mouse.down();
-  await page.mouse.move(bounds.x + bounds.width * 0.42, bounds.y + bounds.height * 0.4, { steps: 4 });
+  await page.mouse.move(bounds.x + bounds.width * (x + 0.18), bounds.y + bounds.height * (y + 0.16), { steps: 4 });
   await page.mouse.up();
   const shape = page.locator('.canvas-control-object[data-object-id^="shape-"]').last();
   await expect(shape).toBeVisible();
@@ -83,6 +84,39 @@ async function nativeValues(page, field) {
   return values;
 }
 
+async function recoveryNativeValues(page, objectId) {
+  return page.evaluate(async (id) => {
+    const request = indexedDB.open("qadri-image-assets", 1);
+    const db = await new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const tx = db.transaction("recovery", "readonly");
+    const row = await new Promise((resolve, reject) => {
+      const get = tx.objectStore("recovery").get("current");
+      get.onsuccess = () => resolve(get.result);
+      get.onerror = () => reject(get.error);
+    });
+    db.close();
+    const object = row?.record?.project?.objects?.find((item) => item.id === id);
+    return object?.colorSpaces?.color?.cmyk ?? null;
+  }, objectId);
+}
+
+async function saveQpmProject(page, path) {
+  await page.evaluate(() => Object.defineProperty(window, "showSaveFilePicker", { configurable: true, value: undefined }));
+  const downloadPromise = page.waitForEvent("download");
+  await page.locator('.editor-command-bar button[title="Save project file"]').click();
+  const download = await downloadPromise;
+  await download.saveAs(path);
+  return JSON.parse(await fs.readFile(path, "utf8")).project;
+}
+
+async function openQpmProject(page, path) {
+  await page.locator('input[type="file"][accept=".qpm,.json,application/json"]').setInputFiles(path);
+  await expect(page.locator(".editor-page")).toBeVisible();
+}
+
 test("RGB documents do not show native CMYK fields", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop-edge", "Desktop docker workflow test.");
   await addSelectedRectangle(page);
@@ -91,7 +125,7 @@ test("RGB documents do not show native CMYK fields", async ({ page }, testInfo) 
 });
 
 test("shape fill native CMYK: assign, edit, ICC display, undo/redo, reload persistence", async ({ page }, testInfo) => {
-  test.setTimeout(90000);
+  test.setTimeout(180000);
   test.skip(testInfo.project.name !== "desktop-edge", "Desktop docker workflow test.");
   test.skip(!CMYK_PROFILE, "Set QPM_TEST_CMYK_PROFILE to a local CMYK .icc/.icm file to run this test.");
   await enableCmykWithProfile(page);
@@ -124,6 +158,8 @@ test("shape fill native CMYK: assign, edit, ICC display, undo/redo, reload persi
   }
   await expect.poll(() => nativeValues(page, "color")).toEqual({ C: "0", M: "100", Y: "0", K: "0" });
 
+  await expect.poll(() => recoveryNativeValues(page, "shape-1"), { timeout: 15000 }).toEqual({ c: 0, m: 100, y: 0, k: 0 });
+
   await page.reload();
   await expect(page.locator(".editor-page")).toBeVisible();
   const setup = page.getByRole("dialog", { name: "Page Setup" });
@@ -135,6 +171,67 @@ test("shape fill native CMYK: assign, edit, ICC display, undo/redo, reload persi
   await restoredShape.click();
   await openSection(page, "shape");
   await expect.poll(() => nativeValues(page, "color")).toEqual({ C: "0", M: "100", Y: "0", K: "0" });
+
+  const firstQpmPath = testInfo.outputPath("native-cmyk-first.qpm");
+  const firstProject = await saveQpmProject(page, firstQpmPath);
+  expect(firstProject.objects[0].colorSpaces.color.cmyk).toEqual({ c: 0, m: 100, y: 0, k: 0 });
+  await openQpmProject(page, firstQpmPath);
+  const firstReopenedShape = page.locator('.canvas-control-object[data-object-id^="shape-"]').last();
+  await firstReopenedShape.click();
+  await openSection(page, "shape");
+  await expect.poll(() => nativeValues(page, "color")).toEqual({ C: "0", M: "100", Y: "0", K: "0" });
+
+  const secondQpmPath = testInfo.outputPath("native-cmyk-second.qpm");
+  const secondProject = await saveQpmProject(page, secondQpmPath);
+  expect(secondProject.objects[0].colorSpaces.color.cmyk).toEqual({ c: 0, m: 100, y: 0, k: 0 });
+  await openQpmProject(page, secondQpmPath);
+  const secondReopenedShape = page.locator('.canvas-control-object[data-object-id^="shape-"]').last();
+  await secondReopenedShape.click();
+  await openSection(page, "shape");
+  await expect.poll(() => nativeValues(page, "color")).toEqual({ C: "0", M: "100", Y: "0", K: "0" });
+});
+
+test("native CMYK shape fills survive repeated QPM save/open for channel matrix and mixed RGB artwork", async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  test.skip(testInfo.project.name !== "desktop-edge", "QPM native CMYK round-trip runs on desktop Edge.");
+  test.skip(!CMYK_PROFILE, "Set QPM_TEST_CMYK_PROFILE to a local CMYK .icc/.icm file to run this test.");
+  await enableCmykWithProfile(page);
+  const rgbShape = await addSelectedRectangle(page, 0.70, 0.70);
+  const rgbShapeId = await rgbShape.getAttribute("data-object-id");
+  const values = [{ c: 0, m: 100, y: 0, k: 0 }, { c: 0, m: 0, y: 0, k: 100 }];
+  const nativeShapes = [];
+  const positions = [[0.07, 0.07], [0.36, 0.07]];
+  for (let index = 0; index < values.length; index += 1) {
+    const shape = await addSelectedRectangle(page, ...positions[index]);
+    const shapeId = await shape.getAttribute("data-object-id");
+    await openSection(page, "shape");
+    await page.getByRole("button", { name: "Assign CMYK values" }).first().click();
+    const expected = values[index];
+    await setNativeCmyk(page, "color", { C: expected.c, M: expected.m, Y: expected.y, K: expected.k });
+    nativeShapes.push({ id: shapeId, expected });
+  }
+
+  const path = testInfo.outputPath("native-cmyk-matrix.qpm");
+  const project = await saveQpmProject(page, path);
+  for (const { id, expected } of nativeShapes) {
+    const savedNative = project.objects.find((object) => object.id === id);
+    expect(savedNative.colorSpaces.color.cmyk).toEqual({ c: expected.c, m: expected.m, y: expected.y, k: expected.k });
+  }
+  const savedRgb = project.objects.find((object) => object.id === rgbShapeId);
+  expect(savedRgb.colorSpaces?.color).toBeUndefined();
+  await openQpmProject(page, path);
+
+  for (const { id, expected } of nativeShapes) {
+    await page.locator(`.canvas-control-object[data-object-id="${id}"]`).click();
+    await openSection(page, "shape");
+    await expect.poll(() => nativeValues(page, "color")).toEqual({ C: String(expected.c), M: String(expected.m), Y: String(expected.y), K: String(expected.k) });
+    const model = await page.evaluate((id) => window.__QPM_DEV_INSPECT__?.().objects.find((object) => object.id === id), id);
+    expect(model.colorSpaces.color.cmyk).toEqual({ c: expected.c, m: expected.m, y: expected.y, k: expected.k });
+  }
+  await page.locator(`.canvas-control-object[data-object-id="${rgbShapeId}"]`).click();
+  await expect(page.getByRole("button", { name: "Assign CMYK values" }).first()).toBeVisible();
+  const rgbModel = await page.evaluate((id) => window.__QPM_DEV_INSPECT__?.().objects.find((object) => object.id === id), rgbShapeId);
+  expect(rgbModel.colorSpaces?.color).toBeUndefined();
 });
 
 test("text fill and outline native CMYK assignment", async ({ page }, testInfo) => {

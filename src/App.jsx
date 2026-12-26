@@ -28,6 +28,8 @@ import { removeObjectsById, transformEffectOffset } from "./utils/objectOperatio
 import { adminSignIn, adminSignOut, checkAdminSession, cleanupOnlineAssets, deleteOnlineTemplate, getOnlineTemplate, listOnlineTemplates, onlineTemplatesConfigured, saveOnlineTemplate, updateOnlineTemplate } from "./utils/onlineTemplates.js";
 import { cropRectToSource, getCroppedImageAspectRatio, normalizeCropRect } from "./utils/imageCrop.js";
 import { CSS_PIXELS_PER_INCH, DEFAULT_PRINT_DPI, formatUnitValue, getExportBackgroundMode, getJpegQuality, getPrintExportDimensions, getPresetPhysicalSize, readProjectDocumentMeta, toCssPixels, fromCssPixels } from "./utils/documentUnits.js";
+import { addJpegIccProfile, addJpegResolutionMetadata, addPngResolutionMetadata, addPngSrgbMetadata, MAX_RASTER_EXPORT_DIMENSION, MAX_RASTER_EXPORT_PIXELS } from "./utils/rasterExport.js";
+import { createCmykRasterClient } from "./utils/cmykRasterClient.js";
 import { getWorkspaceExportDimensions } from "./utils/workspaceExport.js";
 import { createSinglePageJpegPdf } from "./utils/pdfExport.js";
 import { pushHistoryEntry, restoreObjectSnapshot, serializeObjectSnapshot } from "./utils/objectHistory.js";
@@ -885,12 +887,15 @@ function App() {
   const [proofColors, setProofColors] = useState({});
   const [cmykDisplayColors, setCmykDisplayColors] = useState({});
   const [proofStatus, setProofStatus] = useState("RGB preview");
+  const [profileImportError, setProfileImportError] = useState("");
   const [proofEnabled, setProofEnabled] = useState(false);
   const [proofMetrics, setProofMetrics] = useState(null);
   const proofClientRef = useRef(null);
   const proofRequestRef = useRef(0);
   const cmykProfileInputRef = useRef(null);
   const profileBytesRef = useRef(new Map());
+  const cmykRasterClientRef = useRef(null);
+  const cmykRasterInitRef = useRef(null);
   const [dimensionError, setDimensionError] = useState("");
   const [background, setBackground] = useState("#ffffff");
   const [backgroundMode, setBackgroundMode] = useState("solid");
@@ -1098,6 +1103,7 @@ useEffect(() => {
   document.querySelector(".workspace-page-tabs .page-tab[aria-selected='true']")?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }, [currentPageId]);
 useEffect(() => { listIccProfiles().then(setIccProfiles).catch(() => {}); }, []);
+  useEffect(() => () => cmykRasterClientRef.current?.terminate(), []);
 useEffect(() => {
   proofRequestRef.current += 1;
   setProofColors({});
@@ -3829,12 +3835,15 @@ function renderPageTabs(compact = false) {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
+    setProfileImportError("");
     try {
+      const bytes = await file.arrayBuffer();
+      await (await getCmykRasterClient()).request("validate-profile", { bytes }, [bytes]);
       const profile = await saveIccProfile(file);
       profileBytesRef.current.set(profile.id, profile.bytes);
       setIccProfiles(await listIccProfiles());
       setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), mode: "cmyk", profileId: profile.id }));
-    } catch (error) { setProofStatus(`ICC profile import failed · ${error.message}`); }
+    } catch (error) { setProfileImportError(`ICC profile import failed · ${error.message}`); }
   }
 
   function changeCanvasSize(nextSize) {
@@ -9346,18 +9355,64 @@ if (object?.gradientType === "ellipse") {
     return true;
   }
 
+  async function getCmykRasterClient() {
+    if (!cmykRasterClientRef.current) {
+      const client = createCmykRasterClient();
+      cmykRasterClientRef.current = client;
+      cmykRasterInitRef.current = client.request("init").catch((error) => {
+        client.terminate();
+        cmykRasterClientRef.current = null;
+        cmykRasterInitRef.current = null;
+        throw error;
+      });
+    }
+    await cmykRasterInitRef.current;
+    return cmykRasterClientRef.current;
+  }
+
+  async function createCmykSoftProof(canvas, profileId, renderingIntent, blackPointCompensation) {
+    const record = await readIccProfile(profileId);
+    if (!record?.bytes) throw new Error("The selected CMYK ICC profile is unavailable. Import it again in Page Setup.");
+    const image = canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height);
+    const pixels = image.data;
+    const result = await (await getCmykRasterClient()).request("soft-proof", {
+      bytes: record.bytes,
+      pixels,
+      width: canvas.width,
+      height: canvas.height,
+      renderingIntent,
+      blackPointCompensation,
+    }, [pixels.buffer]);
+    const proofCanvas = document.createElement("canvas");
+    proofCanvas.width = canvas.width;
+    proofCanvas.height = canvas.height;
+    proofCanvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(result.pixels), canvas.width, canvas.height), 0, 0);
+    return proofCanvas;
+  }
+
   function downloadPoster(format, exportBackground, onRendered = null, onError = null, returnRenderedCanvas = false) {
     const outputObjects = flattenGroups(objects);
     const printSize = getPrintExportDimensions(dimensions.width, dimensions.height, printDpi);
+    const requestedRasterWidth = Number(exportBackground.pixelWidth);
+    const requestedRasterHeight = Number(exportBackground.pixelHeight);
+    const hasRequestedRasterSize = Number.isFinite(requestedRasterWidth) && Number.isFinite(requestedRasterHeight);
+    if (hasRequestedRasterSize && (requestedRasterWidth < 1 || requestedRasterHeight < 1
+      || !Number.isInteger(requestedRasterWidth) || !Number.isInteger(requestedRasterHeight)
+      || requestedRasterWidth > MAX_RASTER_EXPORT_DIMENSION || requestedRasterHeight > MAX_RASTER_EXPORT_DIMENSION
+      || requestedRasterWidth * requestedRasterHeight > MAX_RASTER_EXPORT_PIXELS)) {
+      const error = new Error("Requested raster dimensions exceed this browser's supported export limits.");
+      if (onError) onError(error); else window.alert(error.message);
+      return;
+    }
     const workspaceExport = exportBackground.scope === "workspace" && ["png", "jpg"].includes(format);
     const workspaceSize = workspaceExport ? getWorkspaceExportDimensions(printSize.width, printSize.height) : null;
-    const pageOutputWidth = workspaceSize?.pageWidth ?? printSize.width;
-    const pageOutputHeight = workspaceSize?.pageHeight ?? printSize.height;
+    const pageOutputWidth = workspaceSize?.pageWidth ?? (hasRequestedRasterSize ? requestedRasterWidth : printSize.width);
+    const pageOutputHeight = workspaceSize?.pageHeight ?? (hasRequestedRasterSize ? requestedRasterHeight : printSize.height);
     const pageOffsetX = workspaceSize?.pageOffsetX ?? 0;
     const pageOffsetY = workspaceSize?.pageOffsetY ?? 0;
     const output = document.createElement("canvas");
-    output.width = workspaceSize?.width ?? printSize.width;
-    output.height = workspaceSize?.height ?? printSize.height;
+    output.width = workspaceSize?.width ?? (hasRequestedRasterSize ? requestedRasterWidth : printSize.width);
+    output.height = workspaceSize?.height ?? (hasRequestedRasterSize ? requestedRasterHeight : printSize.height);
     const context = output.getContext("2d");
     const exportBackgroundMode = getExportBackgroundMode(format, exportBackground.mode);
     if (workspaceExport) {
@@ -9821,7 +9876,59 @@ if (object?.gradientType === "ellipse") {
         return;
       }
       const mime = format === "jpg" || format === "pdf" ? "image/jpeg" : format === "webp" ? "image/webp" : "image/png";
-      const quality = format === "jpg" ? getJpegQuality(exportBackground.qualityKey) : format === "pdf" ? 0.95 : format === "png" ? undefined : exportBackground.quality;
+      const quality = format === "jpg" ? (Number.isFinite(Number(exportBackground.quality)) ? Number(exportBackground.quality) : getJpegQuality(exportBackground.qualityKey)) : format === "pdf" ? 0.95 : format === "png" ? undefined : exportBackground.quality;
+      const reportEncodingError = (encodingError) => {
+        const error = new Error(encodingError.message || "The requested export could not be prepared.");
+        if (onError) onError(error);
+        else window.alert(error.message);
+      };
+      const deliverBlob = async (blob, cmyk = false) => {
+        try {
+          let downloadBlob = blob;
+          if (cmyk) {
+            const profileRecord = await readIccProfile(exportBackground.profileId);
+            if (!profileRecord?.bytes) throw new Error("The selected CMYK ICC profile is unavailable. Import it again in Page Setup.");
+            const image = context.getImageData(0, 0, output.width, output.height);
+            const pixels = image.data;
+            const result = await (await getCmykRasterClient()).request("encode-cmyk-jpeg", {
+              bytes: profileRecord.bytes,
+              pixels,
+              width: output.width,
+              height: output.height,
+              renderingIntent: exportBackground.renderingIntent,
+              blackPointCompensation: exportBackground.blackPointCompensation !== false,
+              quality: Number(exportBackground.quality) * 100,
+            }, [pixels.buffer]);
+            let jpegBytes = addJpegResolutionMetadata(new Uint8Array(result.jpeg), Number(exportBackground.dpi) || printDpi);
+            jpegBytes = addJpegIccProfile(jpegBytes, profileRecord.bytes);
+            downloadBlob = new Blob([jpegBytes], { type: "image/jpeg" });
+          } else if (format === "pdf") {
+            const jpegBytes = new Uint8Array(await blob.arrayBuffer());
+            const pdfBytes = createSinglePageJpegPdf({ jpegBytes, pixelWidth: output.width, pixelHeight: output.height, pageWidthPoints: physicalSize.widthIn * 72, pageHeightPoints: physicalSize.heightIn * 72 });
+            downloadBlob = new Blob([pdfBytes], { type: "application/pdf" });
+          } else if (format === "jpg" || format === "png") {
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            const densityBytes = format === "jpg"
+              ? addJpegResolutionMetadata(bytes, Number(exportBackground.dpi) || printDpi)
+              : addPngSrgbMetadata(addPngResolutionMetadata(bytes, Number(exportBackground.dpi) || printDpi));
+            downloadBlob = new Blob([densityBytes], { type: format === "jpg" ? "image/jpeg" : "image/png" });
+          }
+          const safeName = (templateName || "qadri-poster").trim().replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "qadri-poster";
+          const link = document.createElement("a");
+          const url = URL.createObjectURL(downloadBlob);
+          link.download = `${safeName}.${format}`;
+          link.href = url;
+          document.body.append(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          if (typeof exportBackground.onComplete === "function") exportBackground.onComplete({ size: downloadBlob.size, format, colorMode: cmyk ? "cmyk" : "rgb" });
+        } catch (encodingError) { reportEncodingError(encodingError); }
+      };
+      if (format === "jpg" && exportBackground.colorMode === "cmyk") {
+        void deliverBlob(null, true);
+        return;
+      }
       output.toBlob(async (blob) => {
         if (!blob) {
           const error = new Error("The poster could not be encoded. Try a smaller canvas size.");
@@ -9835,34 +9942,7 @@ if (object?.gradientType === "ellipse") {
           else window.alert(error.message);
           return;
         }
-        try {
-          let downloadBlob = blob;
-          if (format === "pdf") {
-            const jpegBytes = new Uint8Array(await blob.arrayBuffer());
-            const pdfBytes = createSinglePageJpegPdf({
-              jpegBytes,
-              pixelWidth: output.width,
-              pixelHeight: output.height,
-              pageWidthPoints: physicalSize.widthIn * 72,
-              pageHeightPoints: physicalSize.heightIn * 72,
-            });
-            downloadBlob = new Blob([pdfBytes], { type: "application/pdf" });
-          }
-          const safeName = (templateName || "qadri-poster").trim().replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "qadri-poster";
-          const link = document.createElement("a");
-          const url = URL.createObjectURL(downloadBlob);
-          link.download = `${safeName}.${format}`;
-          link.href = url;
-          document.body.append(link);
-          link.click();
-          link.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-          if (typeof exportBackground.onComplete === "function") exportBackground.onComplete({ size: downloadBlob.size, format });
-        } catch (encodingError) {
-          const error = new Error(encodingError.message || "The requested export could not be prepared.");
-          if (onError) onError(error);
-          else window.alert(error.message);
-        }
+        await deliverBlob(blob);
       }, mime, quality);
     }).catch((renderError) => {
       const error = new Error(`Poster preview or export could not be rendered: ${renderError.message || "unknown rendering error"}`);
@@ -11634,7 +11714,7 @@ if (object?.gradientType === "ellipse") {
                   <input ref={cmykProfileInputRef} type="file" accept=".icc,.icm" hidden aria-label="Import CMYK ICC profile" onChange={importCmykProfile} />
                 </>}
               </div>
-              <small className="page-setup-color-status" role="status">{proofStatus}{colorSettings.mode === "cmyk" && proofMetrics ? ` · proof ${proofMetrics.elapsedMs.toFixed(1)} ms · cache ${proofMetrics.cacheSize}` : ""}</small>
+              <small className="page-setup-color-status" role="status">{profileImportError || proofStatus}{!profileImportError && colorSettings.mode === "cmyk" && proofMetrics ? ` · proof ${proofMetrics.elapsedMs.toFixed(1)} ms · cache ${proofMetrics.cacheSize}` : ""}</small>
               <small className="size-picker-help">CMYK soft proof changes the editor preview only. Original HEX artwork colors and PDF export are unchanged; switch back to RGB to restore the exact screen colors.</small>
             </section>
             <section className="page-setup-background">
@@ -11757,7 +11837,11 @@ if (object?.gradientType === "ellipse") {
           <ExportSettings
             initialFormat={exportInitialFormat}
             onExport={downloadPoster}
+            onSoftProof={createCmykSoftProof}
+            iccProfiles={iccProfiles}
             printResolution={Math.round(previewExportDimensions.effectiveDpi)}
+            documentWidthCss={dimensions.width}
+            documentHeightCss={dimensions.height}
             onClose={() => setExportDialogOpen(false)}
           />
         )}

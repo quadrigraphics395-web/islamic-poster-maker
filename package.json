@@ -62,7 +62,8 @@
     "polygon-clipping": "^0.15.7",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "svg-path-parser": "^1.1.0"
+    "svg-path-parser": "^1.1.0",
+    "wasm-mozjpeg": "git+https://github.com/3bl3gamer/wasm-mozjpeg.git#49130019f4cee2ad7c4e1ed566ff4fb2f8118a6e"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.0",
@@ -74,7 +75,7 @@
     "wrangler": "^4.158.0"
   },
   "allowScripts": {
-    "workerd@1.20261104.1": true,
+    "workerd@1.20261217.1": true,
     "esbuild@0.28.2": true
   }
 }

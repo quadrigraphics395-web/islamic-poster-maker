@@ -1,6 +1,6 @@
 .export-dialog-backdrop {
   position: fixed;
-  z-index: 35;
+  z-index: 100;
   inset: 0;
   display: grid;
   place-items: center;
@@ -302,4 +302,62 @@
   .export-dialog-footer button {
     min-height: 46px;
   }
+}
+
+.export-dialog-pro {
+  width: min(1120px, 100%);
+  height: min(780px, calc(100vh - 24px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.export-dialog-pro .export-dialog-header { flex: none; }
+.export-dialog-body { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(310px, .9fr); }
+.export-preview-column { min-width: 0; display: flex; flex-direction: column; padding: 16px; background: #edf0ed; border-right: 1px solid #dce3dc; }
+.export-preview-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 0 2px 11px; color: #30483a; font-size: 12px; }
+.export-preview-heading span { color: #77847a; font-size: 10px; text-align: right; }
+.export-preview-stage { min-height: 220px; flex: 1; display: grid; place-items: center; overflow: hidden; border: 1px solid #d2d9d3; border-radius: 10px; background-color: #fff; background-image: linear-gradient(45deg, #f0f2f0 25%, transparent 25%), linear-gradient(-45deg, #f0f2f0 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #f0f2f0 75%), linear-gradient(-45deg, transparent 75%, #f0f2f0 75%); background-position: 0 0, 0 8px, 8px -8px, -8px 0; background-size: 16px 16px; cursor: grab; touch-action: none; }
+.export-preview-stage:active { cursor: grabbing; }
+.export-preview-image { max-width: 82%; max-height: 82%; object-fit: contain; box-shadow: 0 5px 18px rgba(26, 38, 30, .2); transition: transform .08s linear; pointer-events: none; }
+.export-preview-loading { padding: 14px 18px; border-radius: 8px; background: rgba(255,255,255,.92); color: #53675a; font-size: 12px; }
+.export-preview-error { max-width: 85%; color: #a03730; }
+.export-preview-tools { display: flex; align-items: center; gap: 7px; padding-top: 10px; }
+.export-dialog .export-preview-tools button, .export-presets button { min-height: 30px; padding: 0 9px; font-size: 10px; }
+.export-preview-tools span { margin-left: auto; color: #78857b; font-size: 10px; }
+.export-summary { display: grid; gap: 4px; margin-top: 10px; padding: 11px; border: 1px solid #dce3dc; border-radius: 9px; background: #fff; }
+.export-summary strong { color: #176b4d; font-size: 11px; }
+.export-summary span { color: #68766c; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
+.export-settings-panel { min-height: 0; overflow: auto; padding: 14px 16px 20px; background: #f8faf8; }
+.export-setting-group { display: grid; gap: 9px; margin: 0 0 15px; padding: 0 0 14px; border: 0; border-bottom: 1px solid #e0e6e0; }
+.export-setting-group legend { margin-bottom: 9px; padding: 0; color: #30483a; font-size: 12px; font-weight: 800; }
+.export-setting-group .export-format-switch { margin: 0; grid-template-columns: repeat(2, 1fr); }
+.export-help { margin: 0; color: #77847a; font-size: 10px; line-height: 1.5; }
+.export-control { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #43564a; font-size: 11px; }
+.export-control > span { display: flex; justify-content: space-between; gap: 10px; flex: 1; }
+.export-control input:not([type="range"]):not([type="color"]), .export-control select { width: 104px; min-width: 0; height: 34px; padding: 0 8px; border: 1px solid #d5ded6; border-radius: 7px; background: #fff; color: #263e30; font: inherit; }
+.export-control input[type="color"] { width: 50px; height: 32px; padding: 2px; border: 1px solid #d5ded6; border-radius: 7px; background: #fff; }
+.export-control input[type="range"] { width: 100%; accent-color: #176b4d; }
+.export-check { display: flex; align-items: center; gap: 8px; color: #43564a; font-size: 11px; }
+.export-check input { accent-color: #176b4d; }
+.export-presets { display: flex; flex-wrap: wrap; gap: 5px; }
+.export-presets button[aria-pressed="true"] { border-color: #4a8d70; background: #edf7ef; color: #176b4d; }
+.export-size-row { display: grid; grid-template-columns: minmax(0, 1fr) 36px minmax(0, 1fr); align-items: end; gap: 5px; }
+.export-size-row .export-control { display: grid; gap: 5px; }
+.export-size-row .export-control input { width: 100%; }
+.export-scale-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 7px; }
+.export-scale-row .export-control { display: grid; gap: 5px; }
+.export-dialog .export-scale-row > button { min-height: 34px; padding: 0 9px; font-size: 10px; }
+.export-dialog .export-lock { min-height: 34px; padding: 0; font-size: 14px; }
+.export-validation { margin: 0; color: #a03730; font-size: 10px; line-height: 1.45; }
+.export-dialog-pro > .export-dialog-footer { flex: none; position: relative; margin: 0; padding: 12px 20px; border-top: 1px solid #e0e6df; background: #fff; }
+.export-dialog-pro .export-result, .export-dialog-pro .export-progress { margin: 0; padding: 0 20px 10px; }
+@media (max-width: 760px) {
+  .export-dialog-pro { width: 100%; height: calc(100dvh - 12px); max-height: calc(100dvh - 12px); border-radius: 12px; }
+  .export-dialog-pro .export-dialog-header { padding: 12px 15px; }
+  .export-dialog-body { display: flex; flex-direction: column; overflow: auto; }
+  .export-preview-column { min-height: 300px; flex: none; border-right: 0; border-bottom: 1px solid #dce3dc; padding: 11px; }
+  .export-preview-stage { min-height: 190px; max-height: 34vh; }
+  .export-preview-image { max-height: 86%; }
+  .export-settings-panel { overflow: visible; padding: 13px 15px 20px; }
+  .export-dialog-pro > .export-dialog-footer { padding: 10px 14px; }
 }

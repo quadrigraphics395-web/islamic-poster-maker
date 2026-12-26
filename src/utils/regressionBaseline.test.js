@@ -38,7 +38,7 @@ const sampleDocument = () => ({
   pages: [{ id: 1, name: "Page 1", objects: [] }],
 });
 
-test("poster document survives named save, QPM file round-trip, and local recovery", () => {
+test("poster document survives named save, QPM file round-trip, and local recovery", async () => {
   const storage = createStorage();
   const document = sampleDocument();
   const record = createProjectRecord("Regression poster", document, "project-regression", 1234);
@@ -52,9 +52,18 @@ test("poster document survives named save, QPM file round-trip, and local recove
   assert.equal(reopened.objects[1].text, "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ");
   assert.equal(reopened.objects[2].src, "data:image/png;base64,AA==");
 
-  assert.deepEqual(writeProjectRecovery(reopened, { storage, now: 5678 }), { saved: true });
-  assert.deepEqual(readProjectRecovery(storage), {
+  let recoveryRecord = null;
+  const recoveryOptions = {
+    legacyStorage: storage,
+    now: 5678,
+    persistAssets: async () => {},
+    writePersisted: async (record) => { recoveryRecord = record; },
+    readPersisted: async () => recoveryRecord,
+  };
+  assert.equal((await writeProjectRecovery(reopened, recoveryOptions)).saved, true);
+  assert.deepEqual(await readProjectRecovery(recoveryOptions), {
     version: 1,
+    savedAt: 5678,
     updatedAt: 5678,
     fileHandleKey: null,
     project: document,

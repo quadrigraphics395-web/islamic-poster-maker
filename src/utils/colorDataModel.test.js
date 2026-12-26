@@ -176,3 +176,45 @@ test("native CMYK values survive QPM serialization and legacy RGB files stay unc
   assert.equal(getNativeColorSpace(legacy.objects[0], "color"), null);
   assert.deepEqual(collectNativeCmykColors(legacy.objects), []);
 });
+
+test("native CMYK channel matrix, alpha, mixed RGB artwork, and repeated QPM cycles remain exact", () => {
+  const cases = [
+    { c: 0, m: 0, y: 0, k: 0, opacity: 100 },
+    { c: 100, m: 0, y: 0, k: 0, opacity: 100 },
+    { c: 0, m: 100, y: 0, k: 0, opacity: 100 },
+    { c: 0, m: 0, y: 100, k: 0, opacity: 100 },
+    { c: 0, m: 0, y: 0, k: 100, opacity: 100 },
+    { c: 17.25, m: 42.5, y: 68.75, k: 9.1, opacity: 100 },
+    { c: 100, m: 100, y: 100, k: 100, opacity: 50 },
+    { c: 0.01, m: 99.99, y: 50.55, k: 0, opacity: 0 },
+  ];
+  const objects = cases.map((value, index) => withNativeColorSpace({
+    id: `native-${index}`,
+    type: "shape",
+    color: cmykToRgbHex(value),
+    fillOpacity: value.opacity,
+    strokeColor: "#123456",
+  }, "color", createNativeCmykColorSpace(value, "sha256-test")));
+  objects.push({ id: "legacy-rgb", type: "shape", color: "#12ab34", fillOpacity: 67 });
+  const project = { colorSettings: createDocumentColorSettings("cmyk", "sha256-test"), objects };
+
+  let current = project;
+  for (let cycle = 0; cycle < 3; cycle += 1) {
+    const serialized = serializeProjectFile(current);
+    const raw = JSON.parse(serialized).project;
+    current = parseProjectFile(serialized);
+    assert.deepEqual(current.objects, raw.objects);
+    for (let index = 0; index < cases.length; index += 1) {
+      assert.deepEqual(getNativeColorSpace(current.objects[index], "color")?.cmyk, {
+        c: cases[index].c,
+        m: cases[index].m,
+        y: cases[index].y,
+        k: cases[index].k,
+      });
+      assert.equal(current.objects[index].fillOpacity, cases[index].opacity);
+      assert.equal(getNativeColorSpace(current.objects[index], "color")?.cmyk.k === 0, cases[index].k === 0);
+    }
+    assert.equal(getNativeColorSpace(current.objects.at(-1), "color"), null);
+    assert.equal(current.objects.at(-1).color, "#12ab34");
+  }
+});
