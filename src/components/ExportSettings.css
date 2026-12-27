@@ -329,6 +329,9 @@
 .export-summary span { color: #68766c; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
 .export-settings-panel { min-height: 0; overflow: auto; padding: 14px 16px 20px; background: #f8faf8; }
 .export-setting-group { display: grid; gap: 9px; margin: 0 0 15px; padding: 0 0 14px; border: 0; border-bottom: 1px solid #e0e6e0; }
+.export-advanced { display: grid; gap: 9px; }
+.export-advanced > summary { color: #52675a; font-size: 10px; font-weight: 700; cursor: pointer; }
+.export-advanced[open] { padding-top: 2px; }
 .export-setting-group legend { margin-bottom: 9px; padding: 0; color: #30483a; font-size: 12px; font-weight: 800; }
 .export-setting-group .export-format-switch { margin: 0; grid-template-columns: repeat(2, 1fr); }
 .export-help { margin: 0; color: #77847a; font-size: 10px; line-height: 1.5; }

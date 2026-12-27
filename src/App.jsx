@@ -1,4 +1,4 @@
-﻿import { useState, useRef, useEffect, useMemo } from "react";
+﻿import { useState, useRef, useEffect, useLayoutEffect, useMemo } from "react";
 import { createPortal } from "react-dom";
 import "./App.css";
 import BackgroundRemover from "./components/BackgroundRemover.jsx";
@@ -754,6 +754,34 @@ function createImageEffectCanvas(source, object, scaleX, scaleY) {
   return { canvas: result, padding: pad };
 }
 
+function applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight) {
+  if (!object.groupId) return false;
+  const group = groupClipMap.get(object.groupId);
+  if (!group?.clip) return false;
+  const rect = normalizeCropRect(group.clip);
+  const gx = ((group.x - group.width / 2) / 100) * pageOutputWidth;
+  const gy = ((group.y - group.height / 2) / 100) * pageOutputHeight;
+  const gw = (group.width / 100) * pageOutputWidth;
+  const gh = (group.height / 100) * pageOutputHeight;
+  const gClipLeft = gx + rect.x * gw;
+  const gClipTop = gy + rect.y * gh;
+  const gClipRight = gx + (rect.x + rect.width) * gw;
+  const gClipBottom = gy + (rect.y + rect.height) * gh;
+  const cx = (object.x / 100) * pageOutputWidth;
+  const cy = (object.y / 100) * pageOutputHeight;
+  const cw = ((object.width ?? 36) / 100) * pageOutputWidth;
+  const ch = ((object.height ?? 36) / 100) * pageOutputHeight;
+  const intLeft = Math.max(gClipLeft, cx - cw / 2);
+  const intTop = Math.max(gClipTop, cy - ch / 2);
+  const intRight = Math.min(gClipRight, cx + cw / 2);
+  const intBottom = Math.min(gClipBottom, cy + ch / 2);
+  context.beginPath();
+  if (intLeft >= intRight || intTop >= intBottom) context.rect(0, 0, 0, 0);
+  else context.rect(intLeft - cx, intTop - cy, intRight - intLeft, intBottom - intTop);
+  context.clip();
+  return true;
+}
+
 function drawTextObject(context, object, x, y, scaleX, scaleY, maxWidth, imageFillImage = null, clipWidth, clipHeight, groupClipMap, pageOutputWidth, pageOutputHeight) {
   context.save();
   context.translate(x, y);
@@ -911,6 +939,36 @@ function App() {
   const [desktopPropertiesCollapsed, setDesktopPropertiesCollapsed] = useState(() => { try { return localStorage.getItem("qpm-docker-collapsed") === "true"; } catch { return false; } });
   const [desktopDockerVisible, setDesktopDockerVisible] = useState(() => { try { return localStorage.getItem("qpm-docker-visible") !== "false"; } catch { return true; } });
   const [openEditorMenuId, setOpenEditorMenuId] = useState(null);
+  useLayoutEffect(() => {
+    if (!openEditorMenuId) return undefined;
+    const menu = document.getElementById(openEditorMenuId);
+    const trigger = menu?.querySelector(":scope > summary");
+    const panel = menu?.querySelector(":scope > .editor-menu-panel");
+    if (!trigger || !panel) return undefined;
+
+    const positionPanel = () => {
+      const triggerRect = trigger.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+      const gap = 8;
+      const top = Math.max(gap, triggerRect.bottom + gap);
+      const left = Math.min(Math.max(gap, triggerRect.left), Math.max(gap, window.innerWidth - panelRect.width - gap));
+      panel.style.setProperty("--menu-panel-top", `${top}px`);
+      panel.style.setProperty("--menu-panel-left", `${left}px`);
+      panel.style.setProperty("--menu-panel-available-height", `${Math.max(0, window.innerHeight - top - gap)}px`);
+    };
+
+    positionPanel();
+    window.addEventListener("resize", positionPanel);
+    window.addEventListener("scroll", positionPanel, true);
+    window.visualViewport?.addEventListener("resize", positionPanel);
+    window.visualViewport?.addEventListener("scroll", positionPanel);
+    return () => {
+      window.removeEventListener("resize", positionPanel);
+      window.removeEventListener("scroll", positionPanel, true);
+      window.visualViewport?.removeEventListener("resize", positionPanel);
+      window.visualViewport?.removeEventListener("scroll", positionPanel);
+    };
+  }, [openEditorMenuId]);
   const [viewportWidth, setViewportWidth] = useState(() => typeof window === "undefined" ? 360 : window.innerWidth);
   const [backgroundImage, setBackgroundImage] = useState(null);
   const [backgroundGradientColors, setBackgroundGradientColors] = useState(["#10261f", "#31704b", "#ddbf72"]);
@@ -8252,7 +8310,7 @@ if (object?.gradientType === "ellipse") {
     const anchor = clientPointToCanvas(oppositeBounds.left + oppositeBounds.width / 2, oppositeBounds.top + oppositeBounds.height / 2, canvasBounds, canvasZoom);
     if (!anchor) return;
 
-    if (isShape) {
+    if (isShape || object.type === "image") {
       saveHistory();
       event.currentTarget.setPointerCapture(event.pointerId);
       dragRef.current = {
@@ -8273,12 +8331,14 @@ if (object?.gradientType === "ellipse") {
         startWidth: shapeWidth,
         startHeight: shapeHeight,
         propertyWidth: object.width ?? (isVectorShape ? 38 : 140),
-        propertyHeight: object.height ?? (isVectorShape ? 38 : 16),
-        widthUnit: isVectorShape ? canvas.clientWidth / 100 : 1,
-        heightUnit: isVectorShape ? canvas.clientHeight / 100 : 1,
+        propertyHeight: object.height ?? (isVectorShape || object.type === "image" ? shapeHeight / canvas.clientHeight * 100 : 16),
+        widthUnit: isVectorShape || object.type === "image" ? canvas.clientWidth / 100 : 1,
+        heightUnit: isVectorShape || object.type === "image" ? canvas.clientHeight / 100 : 1,
         positionWidthUnit: canvas.clientWidth / 100,
         positionHeightUnit: canvas.clientHeight / 100,
-        lockAspectRatio: object.keepAspectRatio ?? proportionalShapeIds.has(object.shape),
+        lockAspectRatio: object.type === "image"
+          ? ["top-left", "top-right", "bottom-left", "bottom-right"].includes(corner.id)
+          : object.keepAspectRatio ?? proportionalShapeIds.has(object.shape),
       };
       selectObject(object.id);
       return;
@@ -9318,43 +9378,6 @@ if (object?.gradientType === "ellipse") {
     }
   }
 
-  function applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight) {
-    if (!object.groupId) return false;
-    const groupClip = groupClipMap.get(object.groupId);
-    if (!groupClip) return false;
-    const group = objects.find((o) => o.id === object.groupId);
-    if (!group) return false;
-    const rect = normalizeCropRect(groupClip);
-    const gx = (group.x / 100) * pageOutputWidth;
-    const gy = (group.y / 100) * pageOutputHeight;
-    const gw = (group.width / 100) * pageOutputWidth;
-    const gh = (group.height / 100) * pageOutputHeight;
-    const gClipLeft = gx + rect.x * gw;
-    const gClipTop = gy + rect.y * gh;
-    const gClipRight = gx + (rect.x + rect.width) * gw;
-    const gClipBottom = gy + (rect.y + rect.height) * gh;
-    const cx = (object.x / 100) * pageOutputWidth;
-    const cy = (object.y / 100) * pageOutputHeight;
-    const cw = ((object.width ?? 36) / 100) * pageOutputWidth;
-    const ch = ((object.height ?? 36) / 100) * pageOutputHeight;
-    const cLeft = cx - cw / 2;
-    const cRight = cx + cw / 2;
-    const cTop = cy - ch / 2;
-    const cBottom = cy + ch / 2;
-    const intLeft = Math.max(gClipLeft, cLeft);
-    const intTop = Math.max(gClipTop, cTop);
-    const intRight = Math.min(gClipRight, cRight);
-    const intBottom = Math.min(gClipBottom, cBottom);
-    context.beginPath();
-    if (intLeft >= intRight || intTop >= intBottom) {
-      context.rect(0, 0, 0, 0);
-    } else {
-      context.rect(intLeft - cx, intTop - cy, intRight - intLeft, intBottom - intTop);
-    }
-    context.clip();
-    return true;
-  }
-
   async function getCmykRasterClient() {
     if (!cmykRasterClientRef.current) {
       const client = createCmykRasterClient();
@@ -9523,7 +9546,7 @@ if (object?.gradientType === "ellipse") {
       const groupClipMap = new Map();
       for (const obj of objects) {
         if (obj.type === "group" && obj.clip && obj.children) {
-          groupClipMap.set(obj.id, obj.clip);
+          groupClipMap.set(obj.id, obj);
         }
       }
       outputObjects.forEach((object) => {
@@ -9561,6 +9584,7 @@ if (object?.gradientType === "ellipse") {
           if (object.shape === "custom") {
             const width = ((object.width ?? 38) / 100) * pageOutputWidth;
             const height = ((object.height ?? 38) / 100) * pageOutputHeight;
+            applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
             let path;
             if (object.svgPathData) {
               const [viewX, viewY, viewWidth, viewHeight] = object.svgViewBox;
@@ -9574,7 +9598,6 @@ if (object?.gradientType === "ellipse") {
               context.scale(width / 100, height / 100);
               path = new Path2D(pathToSvg(object.paths ?? []));
             }
-            applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
             applyExportClip(context, object, width, height);
             if (object.fillEnabled !== false) {
               context.fillStyle = object.fillMode === "gradient" ? createObjectCanvasGradient(context, object) : object.color ?? "#d5ad62";
@@ -9600,13 +9623,13 @@ if (object?.gradientType === "ellipse") {
           } else if (primitiveVectorShapes.includes(object.shape)) {
             const width = ((object.width ?? 38) / 100) * pageOutputWidth;
             const height = ((object.height ?? 38) / 100) * pageOutputHeight;
+            applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
             context.translate(-width / 2, -height / 2);
             context.scale(width / 100, height / 100);
             let path;
             if (object.shape === "rectangle") path = new Path2D("M0 0 H100 V100 H0 Z");
             else if (object.shape === "ellipse") path = new Path2D("M50 1 A49 49 0 1 1 49.999 1 Z");
             else path = new Path2D(`M ${regularPolygonPoints(object.sides).map((point) => `${point.x} ${point.y}`).join(" L ")} Z`);
-            applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
             applyExportClip(context, object, width, height);
             if (object.fillEnabled !== false) {
               context.fillStyle = object.fillMode === "gradient" ? createObjectCanvasGradient(context, object) : object.color ?? "#d5ad62";
@@ -10076,7 +10099,9 @@ if (object?.gradientType === "ellipse") {
     const estimatedHeight = object.type === "text"
       ? Math.max(16, (object.fontSize ?? 32) * 1.25)
       : object.type === "image"
-        ? estimatedWidth * ((object.naturalHeight ?? 1) / Math.max(1, object.naturalWidth ?? 1))
+        ? object.height != null && Number.isFinite(Number(object.height)) && Number(object.height) > 0
+          ? fittedCanvas.height * Number(object.height) / 100
+          : estimatedWidth * ((object.naturalHeight ?? 1) / Math.max(1, object.naturalWidth ?? 1))
         : vectorShape || object.type === "group"
           ? fittedCanvas.height * (object.height ?? 36) / 100
           : object.height ?? 16;
@@ -10104,7 +10129,11 @@ if (object?.gradientType === "ellipse") {
           left: `${object.x}%`,
           top: `${object.y}%`,
           width: object.type === "image" ? `${object.width ?? 36}%` : vectorShape || object.type === "group" ? `${object.width}%` : undefined,
-          height: vectorShape || object.type === "group" ? `${object.height}%` : undefined,
+          height: object.type === "image"
+            ? object.height != null && Number.isFinite(Number(object.height)) && Number(object.height) > 0
+              ? `${object.height}%`
+              : `${estimatedHeight}px`
+            : vectorShape || object.type === "group" ? `${object.height}%` : undefined,
           aspectRatio: imageAspectRatio,
           transform: `translate(-50%, -50%) rotate(${object.rotation ?? 0}deg)`,
           transformOrigin: `${object.pivotX ?? 50}% ${object.pivotY ?? 50}%`,

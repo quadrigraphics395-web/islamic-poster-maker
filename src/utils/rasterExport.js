@@ -1,5 +1,7 @@
 export const MAX_RASTER_EXPORT_PIXELS = 18_000_000;
 export const MAX_RASTER_EXPORT_DIMENSION = 16_384;
+export const MAX_JPEG_DPI = 65_535;
+export const MAX_PNG_DPI = Math.floor(0xffff_ffff * 0.0254);
 
 const unitToInches = (value, unit) => {
   if (unit === "in") return value;
@@ -17,13 +19,15 @@ const inchesToUnit = (value, unit) => {
   return NaN;
 };
 
-export function calculateRasterDimensions({ width, height, unit = "in", dpi, maxPixels = MAX_RASTER_EXPORT_PIXELS, maxDimension = MAX_RASTER_EXPORT_DIMENSION }) {
+export function calculateRasterDimensions({ width, height, unit = "in", dpi, format = "png", maxPixels = MAX_RASTER_EXPORT_PIXELS, maxDimension = MAX_RASTER_EXPORT_DIMENSION }) {
   const widthIn = unitToInches(Number(width), unit);
   const heightIn = unitToInches(Number(height), unit);
   const resolution = Number(dpi);
   if (![widthIn, heightIn, resolution].every(Number.isFinite) || widthIn <= 0 || heightIn <= 0 || resolution <= 0 || !Number.isInteger(resolution)) {
     throw new Error("Enter positive dimensions and a positive whole-number DPI value.");
   }
+  if (String(format).toLowerCase() === "jpg" && resolution > MAX_JPEG_DPI) throw new Error(`JPEG resolution must be ${MAX_JPEG_DPI.toLocaleString("en-US")} DPI or lower because JFIF metadata cannot store a higher density.`);
+  if (String(format).toLowerCase() === "png" && resolution > MAX_PNG_DPI) throw new Error(`PNG resolution must be ${MAX_PNG_DPI.toLocaleString("en-US")} DPI or lower because pHYs metadata cannot store a higher density.`);
   const pixelWidth = Math.round(widthIn * resolution);
   const pixelHeight = Math.round(heightIn * resolution);
   if (pixelWidth < 1 || pixelHeight < 1 || pixelWidth > maxDimension || pixelHeight > maxDimension || pixelWidth * pixelHeight > maxPixels) {
@@ -146,7 +150,7 @@ export function addJpegIccProfile(input, profileInput) {
 export function addJpegResolutionMetadata(input, dpi) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   const resolution = Number(dpi);
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || !Number.isInteger(resolution) || resolution < 1 || resolution > 65535) throw new Error("JPEG JFIF resolution metadata supports whole-number values from 1 to 65,535 DPI.");
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || !Number.isInteger(resolution) || resolution < 1 || resolution > MAX_JPEG_DPI) throw new Error(`JPEG JFIF resolution metadata supports whole-number values from 1 to ${MAX_JPEG_DPI.toLocaleString("en-US")} DPI.`);
   const app0 = Uint8Array.from([0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 1, resolution >> 8, resolution & 255, resolution >> 8, resolution & 255, 0, 0]);
   let offset = 2;
   while (offset + 4 <= bytes.length && bytes[offset] === 0xff) {

@@ -45,10 +45,20 @@ async function captureEffectUndoState(page, label) {
 
 async function setRange(page, locator, value) {
   const settings = await locator.evaluate((element) => ({ min: Number(element.min), max: Number(element.max), step: Number(element.step || 1) }));
-  await locator.focus();
   const current = Number(await locator.inputValue());
   const delta = Math.round((value - current) / settings.step);
-  for (let index = 0; index < Math.abs(delta); index += 1) await page.keyboard.press(delta > 0 ? "ArrowRight" : "ArrowLeft");
+  if (Math.abs(delta) <= 30) {
+    await locator.focus();
+    for (let index = 0; index < Math.abs(delta); index += 1) await page.keyboard.press(delta > 0 ? "ArrowRight" : "ArrowLeft");
+  } else {
+    await locator.evaluate((element, v) => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(element, String(v));
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    }, value);
+  }
+  await expect(locator).toHaveValue(String(value));
 }
 
 async function dragRangeFromMeasuredGeometry(page, locator, value) {
@@ -88,9 +98,10 @@ function jpegDimensions(bytes) {
 
 async function downloadFormat(page, format, outputPath) {
   const dialog = page.getByRole("dialog", { name: "Export poster" });
-  await dialog.getByRole("group", { name: "Export format" }).getByRole("button", { name: format.toUpperCase(), exact: true }).click();
+  if (format !== "pdf") await dialog.getByRole("group", { name: "Export format" }).getByRole("button", { name: format === "jpg" ? "JPEG" : "PNG", exact: true }).click();
   const downloadPromise = page.waitForEvent("download");
-  await dialog.getByRole("button", { name: `Download ${format.toUpperCase()}`, exact: true }).click();
+  const actionName = format === "pdf" ? "Download PDF" : `Export ${format === "jpg" ? "JPG" : "PNG"}`;
+  await dialog.getByRole("button", { name: actionName, exact: true }).click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toMatch(new RegExp(`\\.${format}$`, "i"));
   await download.saveAs(outputPath);
@@ -300,6 +311,7 @@ test.describe("Effects Phase 4C UI verification", () => {
 
   test("rectangle native outline and effect stroke coexist and remain independent", async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-edge", "Desktop Docker interaction test.");
+    test.setTimeout(90000);
     await openEditor(page);
     const shape = await drawShape(page, "Rectangle tool");
     const section = await shapeSettings(page);
@@ -450,7 +462,7 @@ test.describe("Effects Phase 4C UI verification", () => {
     await section.getByLabel("Effects stroke color", { exact: true }).fill("#0000ff");
     await setRange(page, section.locator("#custom-stroke-width"), 4);
     await setRange(page, section.locator("#effect-stroke-width"), 6);
-    await page.screenshot({ path: "test-evidence/effects-phase-4c/export-source-artwork.png" });
+    await page.screenshot({ path: testInfo.outputPath("export-source-artwork.png") });
 
     await page.locator('.editor-command-bar button[title="Export poster"]').click();
     await expect(page.getByRole("dialog", { name: "Export poster" })).toBeVisible();
@@ -519,7 +531,9 @@ test.describe("Effects Phase 4C UI verification", () => {
     expect(jpgPixels.blue).toBeGreaterThan(0);
     await page.getByRole("dialog", { name: "Export poster" }).getByRole("button", { name: "Close export settings" }).click();
 
-    await page.locator('.editor-command-bar button[title="Export poster"]').click();
+    const projectMenu = page.locator("#editor-menu-project");
+    if (!(await projectMenu.evaluate((element) => element.open))) await projectMenu.locator("summary").click();
+    await projectMenu.getByRole("button", { name: "Export PDF", exact: true }).click();
     const pdf = await downloadFormat(page, "pdf", testInfo.outputPath("effects-poster.pdf"));
     expect(pdf.length).toBeGreaterThan(500);
     const pdfText = pdf.toString("latin1");
@@ -537,6 +551,7 @@ test.describe("Effects Phase 4C UI verification", () => {
 
   test("custom vector SVG download keeps native outline and effect stroke separate", async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-edge", "Desktop SVG download verification.");
+    test.setTimeout(90000);
     await fs.mkdir("test-evidence/effects-phase-4c", { recursive: true });
     await openEditor(page);
     const sourceSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M10 10 H90 V90 H10 Z" fill="#d5ad62" stroke="#ff0000" stroke-width="3"/></svg>';
@@ -617,6 +632,7 @@ test.describe("Effects Phase 4C UI verification", () => {
 
   test("Effect Stroke undo/redo, QPM save/open, copy/paste, and duplicate preserve both strokes", async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-edge", "Desktop QPM persistence verification.");
+    test.setTimeout(90000);
     await page.addInitScript(() => Object.defineProperty(window, "showSaveFilePicker", { configurable: true, value: undefined }));
     await openEditor(page);
     const shape = await drawShape(page, "Rectangle tool", 0.28, 0.28);

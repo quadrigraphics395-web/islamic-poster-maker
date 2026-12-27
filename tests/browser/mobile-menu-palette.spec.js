@@ -30,6 +30,10 @@ async function drawRectangle(page, x1, y1, x2, y2) {
 }
 
 test.describe("mobile menus and permanent palette", () => {
+  test.beforeEach(async ({ page }, testInfo) => {
+    void page;
+    test.skip(testInfo.project.name !== "mobile-edge-emulated", "Mobile palette behavior is only available in the mobile layout.");
+  });
   test("six-button navigation is intact and File menu opens with new commands", async ({ page }) => {
     await openEditor(page);
     const expected = ["File", "Object", "Edit", "Arrange", "Vector", "View"];

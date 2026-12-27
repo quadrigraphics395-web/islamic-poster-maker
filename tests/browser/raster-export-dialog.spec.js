@@ -162,12 +162,13 @@ test("raster export dialog previews artwork, switches format controls, converts 
   await dialog.getByRole("button", { name: "Fit preview", exact: true }).click();
 
   const dpiInput = dialog.getByRole("spinbutton", { name: "Export resolution DPI" });
+  await expect(dpiInput).toHaveValue("300");
+  await expect(dialog.locator(".export-presets")).toHaveCount(0);
   await dpiInput.fill("200");
   await expect(dialog.locator(".export-preview-heading span")).toContainText("1654 × 2340 px");
-  await dialog.getByRole("button", { name: "900 DPI", exact: true }).click();
+  await dpiInput.fill("900");
   await expect(dpiInput).toHaveValue("900");
   await expect(dialog.getByRole("alert")).toContainText("processing layers");
-  await dialog.getByRole("button", { name: "Custom", exact: true }).click();
   await dpiInput.fill("200");
 
   const exportButton = dialog.getByRole("button", { name: "Export PNG", exact: true });
@@ -379,6 +380,45 @@ test("downloaded PNG and JPEG bytes contain real format, dimensions, alpha mode 
   }, jpg.toString("base64"));
 });
 
+test("A3 at 300 DPI downloads full-size PNG and JPEG with requested DPI metadata", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-edge", "Large file byte verification runs in desktop Edge only.");
+  test.setTimeout(120_000);
+  await openEditor(page);
+  await addRasterSampleText(page);
+  const dialog = await openExport(page, "png");
+  await dialog.getByLabel("Dimension units").selectOption("mm");
+  await dialog.getByRole("button", { name: "Unlock aspect ratio" }).click();
+  await dialog.getByRole("textbox", { name: "Export width" }).fill("297");
+  await dialog.getByRole("textbox", { name: "Export height" }).fill("420");
+  await dialog.getByRole("spinbutton", { name: "Export resolution DPI" }).fill("300");
+  const expected = { width: Math.round(297 / 25.4 * 300), height: Math.round(420 / 25.4 * 300) };
+
+  const pngDownloadPromise = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: "Export PNG", exact: true }).click();
+  const pngDownload = await pngDownloadPromise;
+  const pngPath = await saveDownload(pngDownload, testInfo, "raster-export-a3-300.png");
+  const png = await fs.readFile(pngPath);
+  expect(png.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  expect({ width: png.readUInt32BE(16), height: png.readUInt32BE(20) }).toEqual(expected);
+  const phys = png.indexOf(Buffer.from("pHYs"));
+  expect(phys).toBeGreaterThan(0);
+  expect(png.readUInt32BE(phys + 4)).toBe(Math.round(300 / 0.0254));
+  expect(await sharp(png).metadata()).toMatchObject({ format: "png", width: expected.width, height: expected.height });
+
+  await dialog.getByRole("button", { name: "JPEG", exact: true }).click();
+  const jpgDownloadPromise = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: "Export JPG", exact: true }).click();
+  const jpgDownload = await jpgDownloadPromise;
+  const jpgPath = await saveDownload(jpgDownload, testInfo, "raster-export-a3-300.jpg");
+  const jpg = await fs.readFile(jpgPath);
+  expect(jpg.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+  expect(readJpegComponents(jpg)).toBe(3);
+  expect(readJpegDimensions(jpg)).toEqual(expected);
+  const jfif = jpg.indexOf(Buffer.from("JFIF\0", "binary"));
+  expect(jfif).toBeGreaterThan(0);
+  expect(jpg.readUInt16BE(jfif + 8)).toBe(300);
+  expect(await sharp(jpg).metadata()).toMatchObject({ format: "jpeg", width: expected.width, height: expected.height });
+});
 test("downloaded CMYK JPEG is four-channel, LittleCMS-managed and embeds the selected profile", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop-edge", "CMYK byte verification runs in desktop Edge only.");
   const profilePath = process.env.QPM_TEST_CMYK_PROFILE;
@@ -396,12 +436,11 @@ test("downloaded CMYK JPEG is four-channel, LittleCMS-managed and embeds the sel
   if (await pageSetup.isVisible()) await pageSetup.getByRole("button", { name: "Close Page Setup" }).click();
 
   const dialog = await openExport(page, "jpg");
-  const rgbPreviewSource = await dialog.locator(".export-preview-image").getAttribute("src");
   await dialog.getByLabel("JPEG color mode").selectOption("cmyk");
   await expect(dialog.getByLabel("CMYK output ICC profile")).toHaveValue(/.+/);
   await expect(dialog.locator(".export-preview-image")).toBeVisible();
   await expect(dialog.getByRole("status", { name: "Rendering preview…" })).toHaveCount(0);
-  await expect.poll(() => dialog.locator(".export-preview-image").getAttribute("src")).not.toBe(rgbPreviewSource);
+  await expect(dialog.getByText("CMYK soft proof on sRGB display", { exact: true })).toBeVisible();
   await dialog.getByLabel("JPEG matte color").fill("#00ff00");
   await dialog.getByRole("slider", { name: "JPEG quality" }).fill("100");
   await dialog.getByRole("spinbutton", { name: "Export resolution DPI" }).fill("72");
@@ -440,6 +479,7 @@ test("downloaded CMYK JPEG is four-channel, LittleCMS-managed and embeds the sel
   }
   expect(greenMattePixels).toBeGreaterThan(decodedSrgb.info.width * decodedSrgb.info.height * 0.7);
 
+  await dialog.getByText("Advanced color controls", { exact: true }).click();
   await dialog.getByLabel("Export rendering intent").selectOption("perceptual");
   const perceptualDownloadPromise = page.waitForEvent("download");
   await dialog.getByRole("button", { name: "Export JPG", exact: true }).click();

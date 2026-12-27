@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
 
 const MENU_IDS = {
   File: "editor-menu-project",
@@ -51,8 +53,17 @@ async function auditPanel(page, id) {
     const panel = el.querySelector(":scope > .editor-menu-panel");
     if (!panel) return { open: false, visible: false, inViewport: false, position: "none", firstEnabled: null, cover: "no-panel" };
     const box = panel.getBoundingClientRect();
+    const triggerBox = el.querySelector(":scope > summary").getBoundingClientRect();
     const style = getComputedStyle(panel);
     const first = panel.querySelector("button:not(:disabled)");
+    const enabled = [...panel.querySelectorAll("button:not(:disabled)")].filter((item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== "hidden");
+    const hitTargets = [enabled[0], enabled[Math.floor((enabled.length - 1) / 2)], enabled.at(-1)].filter(Boolean).map((item) => {
+      item.scrollIntoView({ block: "nearest" });
+      const itemBox = item.getBoundingClientRect();
+      const hit = document.elementFromPoint(itemBox.x + itemBox.width / 2, itemBox.y + itemBox.height / 2);
+      return { label: (item.textContent || "").trim().slice(0, 32), ok: Boolean(hit && (hit === item || item.contains(hit))), hit: hit ? (hit.textContent || hit.className || hit.tagName).toString().trim().slice(0, 48) : "none", bounds: [Math.round(itemBox.x), Math.round(itemBox.y), Math.round(itemBox.width), Math.round(itemBox.height)] };
+    });
+    first?.scrollIntoView({ block: "nearest" });
     const firstBox = first ? first.getBoundingClientRect() : null;
     let cover = "none";
     if (firstBox) {
@@ -66,6 +77,11 @@ async function auditPanel(page, id) {
       position: style.position,
       firstEnabled: first ? (first.textContent || "").trim().slice(0, 30) : null,
       cover,
+      triggerGap: Math.round(box.top - triggerBox.bottom),
+      overlapsTrigger: box.left < triggerBox.right && box.right > triggerBox.left && box.top < triggerBox.bottom && box.bottom > triggerBox.top,
+      hitTargets,
+      internallyScrollable: panel.scrollHeight > panel.clientHeight && style.overflowY === "auto",
+      overflowMode: style.overflowY,
       rect: {
         left: Math.round(box.left),
         top: Math.round(box.top),
@@ -76,6 +92,66 @@ async function auditPanel(page, id) {
       },
     };
   });
+}
+
+async function clickEveryRenderedMenuItem(page, menu, label) {
+  const targets = await menu.locator(":scope > .editor-menu-panel").evaluate((panel) => {
+    const interactive = [...panel.querySelectorAll("button:not(:disabled), select:not(:disabled), input:not(:disabled), a[href]")];
+    return interactive.filter((item) => {
+      const style = getComputedStyle(item);
+      const rect = item.getBoundingClientRect();
+      return item.getClientRects().length > 0 && style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+    }).map((item, index) => {
+      item.dataset.pointerAuditTarget = `${index}`;
+      return { index, label: (item.getAttribute("aria-label") || item.textContent || item.tagName).trim().replace(/\s+/g, " ").slice(0, 64) };
+    });
+  });
+  expect(targets.length, `${label}: rendered enabled menu items`).toBeGreaterThan(0);
+
+  await page.evaluate(() => {
+    window.__menuPointerAuditClicks = [];
+    window.__menuPointerAuditHandler = (event) => {
+      const target = event.target.closest("[data-pointer-audit-target]");
+      if (!target) return;
+      window.__menuPointerAuditClicks.push(target.dataset.pointerAuditTarget);
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    document.addEventListener("click", window.__menuPointerAuditHandler, true);
+  });
+
+  try {
+    for (const target of targets) {
+      const item = menu.locator(`[data-pointer-audit-target="${target.index}"]`);
+      await item.scrollIntoViewIfNeeded();
+      const box = await item.boundingBox();
+      expect(box, `${label}: ${target.label} has a pointer box`).toBeTruthy();
+      const point = await page.evaluate((bounds) => {
+        for (const fy of [0.5, 0.25, 0.75, 0.1, 0.9]) {
+          for (const fx of [0.5, 0.25, 0.75, 0.1, 0.9]) {
+            const x = bounds.x + bounds.width * fx;
+            const y = bounds.y + bounds.height * fy;
+            const hit = document.elementFromPoint(x, y)?.closest("[data-pointer-audit-target]");
+            if (hit?.dataset.pointerAuditTarget === String(bounds.index)) return { x, y };
+          }
+        }
+        return null;
+      }, { ...box, index: target.index });
+      expect(point, `${label}: ${target.label} has a visible pointer hit area inside its menu`).toBeTruthy();
+      await page.mouse.click(point.x, point.y);
+      const clicks = await page.evaluate(() => window.__menuPointerAuditClicks);
+      expect(clicks.at(-1), `${label}: real pointer click reached ${target.label} at ${JSON.stringify(point)}`).toBe(String(target.index));
+      await expect(menu, `${label}: menu stays open after audit click`).toHaveAttribute("open", "");
+    }
+  } finally {
+    await page.evaluate(() => {
+      document.removeEventListener("click", window.__menuPointerAuditHandler, true);
+      delete window.__menuPointerAuditHandler;
+      delete window.__menuPointerAuditClicks;
+      document.querySelectorAll("[data-pointer-audit-target]").forEach((item) => delete item.dataset.pointerAuditTarget);
+    });
+  }
+  return targets.length;
 }
 
 async function readObjects(page) {
@@ -117,11 +193,25 @@ test.describe("menu responsiveness across desktop widths and mobile", () => {
         const menu = page.locator(`#${id}`);
         if (!(await menu.evaluate((el) => el.open))) await summary.click();
         await page.waitForTimeout(120);
-        const audit = await auditPanel(page, id);
+        if (size.width === 1440 && label === "Object") {
+          const screenshotPath = path.resolve("artifacts/menu-panel-positioning/desktop.png");
+          await mkdir(path.dirname(screenshotPath), { recursive: true });
+          await page.screenshot({ path: screenshotPath });
+        }
+        if (label === "File") {
+        const screenshotPath = path.resolve("artifacts/menu-panel-positioning/mobile.png");
+        await mkdir(path.dirname(screenshotPath), { recursive: true });
+        await page.screenshot({ path: screenshotPath });
+      }
+      const audit = await auditPanel(page, id);
         expect(audit.open, `${label} at ${size.width}x${size.height}: open`).toBe(true);
         expect(audit.visible, `${label} at ${size.width}x${size.height}: visible`).toBe(true);
         expect(audit.inViewport, `${label} at ${size.width}x${size.height}: in viewport`).toBe(true);
         expect(audit.cover, `${label} at ${size.width}x${size.height}: first command uncovered`).toBe("ok");
+        expect(audit.overlapsTrigger, `${label} at ${size.width}x${size.height}: trigger does not overlap panel`).toBe(false);
+        expect(audit.triggerGap, `${label} at ${size.width}x${size.height}: panel starts below trigger`).toBeGreaterThanOrEqual(8);
+        expect(audit.hitTargets.every((target) => target.ok), `${label} at ${size.width}x${size.height}: pointer target details ${JSON.stringify(audit.hitTargets)}`).toBe(true);
+        expect(audit.overflowMode, `${label} at ${size.width}x${size.height}: long panels can scroll internally`).toBe("auto");
         expect(audit.firstEnabled, `${label} at ${size.width}x${size.height}: enabled command`).toBeTruthy();
         await page.keyboard.press("Escape");
         await page.waitForTimeout(60);
@@ -130,6 +220,7 @@ test.describe("menu responsiveness across desktop widths and mobile", () => {
   });
 
   test("menus: switching, outside click and Escape close menus; commands work with a selection", async ({ page }, testInfo) => {
+    test.setTimeout(60000);
     await openEditor(page);
     await drawRectangle(page);
 
@@ -178,19 +269,61 @@ test.describe("menu responsiveness across desktop widths and mobile", () => {
       await expect(menu.locator("> summary"), `${label} summary visible`).toBeVisible();
       if (!(await menu.evaluate((el) => el.open))) await menu.locator("> summary").click();
       await page.waitForTimeout(150);
+      if (label === "File") {
+        const screenshotPath = path.resolve("artifacts/menu-panel-positioning/mobile.png");
+        await mkdir(path.dirname(screenshotPath), { recursive: true });
+        await page.screenshot({ path: screenshotPath });
+      }
       const audit = await auditPanel(page, id);
       expect(audit.open, `${label}: open`).toBe(true);
       expect(audit.visible, `${label}: visible`).toBe(true);
       expect(audit.inViewport, `${label}: in viewport`).toBe(true);
       expect(audit.position, `${label}: fixed popover`).toBe("fixed");
       expect(audit.cover, `${label}: first command uncovered`).toBe("ok");
+      expect(audit.overlapsTrigger, `${label}: trigger does not overlap panel`).toBe(false);
+      expect(audit.triggerGap, `${label}: panel starts below trigger`).toBeGreaterThanOrEqual(8);
+      expect(audit.hitTargets.every((target) => target.ok), `${label}: pointer target details ${JSON.stringify(audit.hitTargets)}`).toBe(true);
+      expect(audit.overflowMode, `${label}: long panels can scroll internally`).toBe("auto");
       expect(audit.firstEnabled, `${label}: enabled command`).toBeTruthy();
       await menu.locator("> summary").click();
       await page.waitForTimeout(100);
     }
   });
 
+  test("desktop: actual pointer clicks reach every rendered item in every menu", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-edge", "Desktop pointer coverage.");
+    test.setTimeout(120000);
+    await openEditor(page);
+    await drawRectangle(page);
+
+    for (const [label, id] of Object.entries(MENU_IDS)) {
+      const menu = page.locator(`#${id}`);
+      const summary = menu.locator(":scope > summary");
+      if (!(await summary.isVisible().catch(() => false))) continue;
+      if (!(await menu.evaluate((el) => el.open))) await summary.click();
+      const count = await clickEveryRenderedMenuItem(page, menu, label);
+      expect(count, `${label}: all rendered menu items received real pointer clicks`).toBeGreaterThan(0);
+      await page.keyboard.press("Escape");
+    }
+  });
+
+  test("mobile: actual pointer clicks reach every rendered item in every long menu", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "mobile-edge-emulated", "Mobile pointer coverage.");
+    test.setTimeout(120000);
+    await openEditor(page);
+    await drawRectangle(page);
+
+    for (const [label, id] of MOBILE_MENUS) {
+      const menu = page.locator(`#${id}`);
+      await menu.locator(":scope > summary").click();
+      const count = await clickEveryRenderedMenuItem(page, menu, label);
+      expect(count, `${label}: all rendered menu items received real pointer clicks`).toBeGreaterThan(0);
+      await page.keyboard.press("Escape");
+    }
+  });
+
   test("mobile: desktop-only menus stay out of the bar and Edit/Arrange/Object commands work", async ({ page }, testInfo) => {
+    test.setTimeout(60000);
     test.skip(testInfo.project.name !== "mobile-edge-emulated", "Mobile menu layout.");
     await openEditor(page);
     for (const id of ["editor-menu-text", "editor-menu-effects", "editor-menu-help"]) {

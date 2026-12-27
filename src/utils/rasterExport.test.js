@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { addJpegIccProfile, addJpegResolutionMetadata, addPngResolutionMetadata, addPngSrgbMetadata, calculateRasterDimensions, convertPhysicalDimension, MAX_RASTER_EXPORT_DIMENSION, MAX_RASTER_EXPORT_PIXELS } from "./rasterExport.js";
+import { addJpegIccProfile, addJpegResolutionMetadata, addPngResolutionMetadata, addPngSrgbMetadata, calculateRasterDimensions, convertPhysicalDimension, MAX_JPEG_DPI, MAX_PNG_DPI, MAX_RASTER_EXPORT_DIMENSION, MAX_RASTER_EXPORT_PIXELS } from "./rasterExport.js";
 
 test("raster dimensions convert inches, millimeters, and centimeters using DPI", () => {
   assert.deepEqual(calculateRasterDimensions({ width: 12, height: 18, unit: "in", dpi: 300, maxPixels: 20_000_000 }), { pixelWidth: 3600, pixelHeight: 5400, widthIn: 12, heightIn: 18, dpi: 300 });
@@ -33,6 +33,12 @@ test("raster dimensions reject invalid values and unsafe output instead of downs
   assert.throws(() => calculateRasterDimensions({ width: 1, height: 1, unit: "in", dpi: 200.5 }), /whole-number DPI/);
   assert.throws(() => calculateRasterDimensions({ width: 12, height: 18, unit: "in", dpi: 600 }), /full canvas and processing layers/);
   assert.throws(() => calculateRasterDimensions({ width: 20, height: 1, unit: "in", dpi: 1000, maxDimension: 1000 }), /per-side canvas limit/);
+  assert.throws(() => calculateRasterDimensions({ width: 1, height: 1, unit: "in", dpi: 65_536, format: "jpg" }), /65,535 DPI or lower/);
+  assert.equal(calculateRasterDimensions({ width: 0.01, height: 0.01, unit: "in", dpi: 65_536, format: "png" }).pixelWidth, 655);
+  assert.equal(MAX_JPEG_DPI, 65_535);
+  assert.equal(MAX_PNG_DPI, 109_092_169);
+  assert.equal(calculateRasterDimensions({ width: 0.000001, height: 0.000001, unit: "in", dpi: MAX_PNG_DPI, format: "png" }).pixelWidth, 109);
+  assert.throws(() => calculateRasterDimensions({ width: 0.000001, height: 0.000001, unit: "in", dpi: MAX_PNG_DPI + 1, format: "png" }), /PNG resolution must be 109,092,169 DPI or lower/);
 });
 
 test("raster safety guards accept their exact boundaries and reject the first oversized values", () => {
@@ -42,6 +48,27 @@ test("raster safety guards accept their exact boundaries and reject the first ov
   assert.equal(sideBoundary.pixelWidth, MAX_RASTER_EXPORT_DIMENSION);
   assert.throws(() => calculateRasterDimensions({ width: 20, height: 10 + 1 / 300, unit: "in", dpi: 300 }), /18,006,000 pixels/);
   assert.throws(() => calculateRasterDimensions({ width: MAX_RASTER_EXPORT_DIMENSION + 1, height: 1, unit: "px", dpi: 96 }), /16,384 px per-side canvas limit/);
+});
+
+test("A4 and A3 requested dimensions at 300, 600 and 1000 DPI honor the exact safety limits", () => {
+  const cases = [
+    ["A4", 794, 1123, 300, 2481, 3509, 8_705_829, true],
+    ["A4", 794, 1123, 600, 4963, 7019, 34_835_297, false],
+    ["A4", 794, 1123, 1000, 8271, 11698, 96_754_158, false],
+    ["A3", 1123, 1587, 300, 3509, 4959, 17_401_131, true],
+    ["A3", 1123, 1587, 600, 7019, 9919, 69_621_461, false],
+    ["A3", 1123, 1587, 1000, 11698, 16531, 193_379_638, false],
+  ];
+  for (const [name, widthCss, heightCss, dpi, pixelWidth, pixelHeight, pixels, allowed] of cases) {
+    if (allowed) {
+      const result = calculateRasterDimensions({ width: widthCss, height: heightCss, unit: "px", dpi });
+      assert.equal(result.pixelWidth, pixelWidth, `${name} ${dpi} DPI width`);
+      assert.equal(result.pixelHeight, pixelHeight, `${name} ${dpi} DPI height`);
+      assert.equal(result.pixelWidth * result.pixelHeight, pixels);
+    } else {
+      assert.throws(() => calculateRasterDimensions({ width: widthCss, height: heightCss, unit: "px", dpi }), new RegExp(`${pixelWidth.toLocaleString("en-US")}.*${pixelHeight.toLocaleString("en-US")}`));
+    }
+  }
 });
 
 test("PNG resolution metadata inserts a pHYs chunk after IHDR", () => {

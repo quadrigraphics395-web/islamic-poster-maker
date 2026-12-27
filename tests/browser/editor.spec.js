@@ -292,7 +292,7 @@ test("exports a non-empty PNG download", async ({ page }, testInfo) => {
   const dialog = page.getByRole("dialog", { name: "Export poster" });
   await expect(dialog).toBeVisible();
   const downloadPromise = page.waitForEvent("download");
-  await dialog.getByRole("button", { name: "Download PNG", exact: true }).click();
+  await dialog.getByRole("button", { name: "Export PNG", exact: true }).click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toMatch(/\.png$/i);
 

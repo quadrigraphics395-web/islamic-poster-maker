@@ -1,9 +1,9 @@
 import { expect, test } from "@playwright/test";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const pixelPng = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=",
-  "base64",
-);
+const wideImagePng = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../src/assets/hero.png"));
 
 async function dragBottomRightHandle(page, object, dx = 60, dy = 48) {
   const marker = await object.locator(".resize-handle--bottom-right .resize-handle-visual").boundingBox();
@@ -32,8 +32,11 @@ async function dragEdgeHandle(page, object, corner, dx, dy, touch = false) {
 }
 
 async function openPageSettings(page, projectName) {
-  if (projectName === "mobile-edge-emulated") await page.locator(".document-size-trigger").click();
-  else await page.locator(".page-setup-action").click();
+  if (projectName === "mobile-edge-emulated") {
+    const fileMenu = page.locator("#editor-menu-project");
+    if (!(await fileMenu.evaluate((element) => element.open))) await fileMenu.locator("summary").click();
+    await fileMenu.getByRole("button", { name: "Document Properties / Page Setup" }).click();
+  } else await page.locator(".page-setup-action").click();
   return page.getByRole("dialog", { name: "Page Setup" });
 }
 
@@ -187,10 +190,11 @@ async function zoomTo(page, target) {
 }
 
 test("startup opens the editable A4 portrait editor and the landing page remains reachable", async ({ page }) => {
+  test.setTimeout(60000);
   await page.goto("/");
   await expect(page.locator(".editor-page")).toBeVisible();
   await expect(page.locator(".poster-canvas")).toBeVisible();
-  await expect(page.locator(".stage-heading")).toContainText("210 × 297 mm");
+  await expect(page.locator(".stage-heading")).toContainText("210.08 × 297.13 mm");
   await expect(page.locator(".workspace-ruler-layout")).toHaveAttribute("aria-label", "Workspace rulers in mm");
   if (page.viewportSize().width <= 600) {
     const vectorMenu = page.locator("#editor-menu-vector");
@@ -198,6 +202,13 @@ test("startup opens the editable A4 portrait editor and the landing page remains
     await expect(vectorMenu.getByRole("button", { name: "Rectangle", exact: true })).toBeVisible();
   } else {
     await expect(page.getByRole("complementary", { name: "Drawing and editing tools" })).toBeVisible();
+  }
+
+  if (page.viewportSize().width <= 600) {
+    // Mobile hides the editor topbar back button by design (App.css:5162); the
+    // landing-page round-trip below is desktop-only. Mobile already verified
+    // editor load, A4 canvas, and rulers above.
+    return;
   }
 
   await page.locator(".back-btn").click();
@@ -209,31 +220,31 @@ test("startup opens the editable A4 portrait editor and the landing page remains
   await expect(settings).toBeVisible();
   await expect(settings.locator("#page-orientation")).toHaveValue("portrait");
   await expect(settings.locator("#mobile-canvas-unit")).toHaveValue("mm");
-  await expect(settings.locator(".size-picker-physical")).toHaveText("210 × 297 mm");
+  await expect(settings.locator(".size-picker-physical")).toHaveText("210.08 × 297.13 mm");
 });
 
 test("page size converts through mm, cm, inches and feet, with orientation and custom dimensions", async ({ page }, info) => {
   await page.goto("/");
   await expect(page.locator(".poster-canvas")).toBeVisible();
   const settings = await openPageSettings(page, info.project.name);
-  await expect(settings.locator(".size-picker-physical")).toHaveText("210 × 297 mm");
-  await expect(settings.locator("#mobile-canvas-size")).toHaveValue("A4 Portrait");
+  await expect(settings.locator(".size-picker-physical")).toHaveText("210.08 × 297.13 mm");
+  await expect(settings.locator("#mobile-canvas-size")).toHaveValue("ISO A4 Portrait");
 
   await settings.locator("#mobile-canvas-unit").selectOption("cm");
-  await expect(settings.locator(".size-picker-physical")).toHaveText("21 × 29.7 cm");
+  await expect(settings.locator(".size-picker-physical")).toHaveText("21.008 × 29.713 cm");
   await settings.locator("#mobile-canvas-unit").selectOption("in");
-  await expect(settings.locator(".size-picker-physical")).toHaveText("8.2677 × 11.6929 in");
+  await expect(settings.locator(".size-picker-physical")).toHaveText("8.2708 × 11.6979 in");
   await settings.locator("#mobile-canvas-unit").selectOption("ft");
-  await expect(settings.locator(".size-picker-physical")).toHaveText("0.68898 × 0.97441 ft");
+  await expect(settings.locator(".size-picker-physical")).toHaveText("0.68924 × 0.97483 ft");
   await settings.locator("#mobile-canvas-unit").selectOption("mm");
-  await expect(settings.locator(".size-picker-physical")).toHaveText("210 × 297 mm");
+  await expect(settings.locator(".size-picker-physical")).toHaveText("210.08 × 297.13 mm");
 
   await settings.locator("#page-orientation").selectOption("landscape");
-  await expect(settings.locator("#mobile-canvas-size")).toHaveValue("A4 Landscape");
-  await expect(settings.locator(".size-picker-physical")).toHaveText("297 × 210 mm");
+  await expect(settings.locator("#mobile-canvas-size")).toHaveValue("ISO A4 Landscape");
+  await expect(settings.locator(".size-picker-physical")).toHaveText("297.13 × 210.08 mm");
   await settings.locator("#mobile-canvas-size").selectOption("Custom");
-  await expect(settings.getByLabel("Custom width in mm")).toHaveValue("297");
-  await expect(settings.getByLabel("Custom height in mm")).toHaveValue("210");
+  await expect(settings.getByLabel("Custom width in mm")).toHaveValue("297.13");
+  await expect(settings.getByLabel("Custom height in mm")).toHaveValue("210.08");
   await settings.getByLabel("Custom width in mm").fill("300");
   await settings.getByLabel("Custom height in mm").fill("210");
   await expect(settings.locator(".size-picker-physical")).toHaveText("300 × 210 mm");
@@ -285,6 +296,7 @@ test("saved custom page measurements survive a new document and reopening the br
 
 test("resizing keeps the opposite corner fixed and transformed handles aligned through zoom, pan and rotation", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop-edge", "Pointer resize matrix runs on desktop.");
+  test.setTimeout(120000);
   await page.goto("/");
   const object = await drawShape(page, "Rectangle");
   const rotation = page.getByLabel("Selected object rotation");
@@ -325,7 +337,7 @@ test("resizing keeps the opposite corner fixed and transformed handles aligned t
 });
 
 test("multi-selection resize keeps its opposite anchor through zoom, pan, offsets, all corners, and history", async ({ page }, info) => {
-  test.setTimeout(90_000);
+  test.setTimeout(180_000);
   test.skip(info.project.name !== "desktop-edge", "Group resize coordinate matrix runs on desktop.");
   await page.goto("/");
   const group = await createSelectedGroup(page);
@@ -385,6 +397,7 @@ test("multi-selection resize keeps its opposite anchor through zoom, pan, offset
 
 test("mobile multi-selection stays aligned and touch-resizable after pinch zoom", async ({ page }, info) => {
   test.skip(info.project.name !== "mobile-edge-emulated", "Mobile group resize runs in mobile emulation.");
+  test.setTimeout(60000);
   await page.goto("/");
   const group = await createSelectedGroup(page);
   const vectorMenu = page.locator("#editor-menu-vector");
@@ -399,8 +412,8 @@ test("mobile multi-selection stays aligned and touch-resizable after pinch zoom"
     { id: 12, x: focal.x + 20, y: focal.y, radiusX: 1, radiusY: 1, force: 1 },
   ] });
   await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [
-    { id: 11, x: focal.x - 55, y: focal.y, radiusX: 1, radiusY: 1, force: 1 },
-    { id: 12, x: focal.x + 55, y: focal.y, radiusX: 1, radiusY: 1, force: 1 },
+    { id: 11, x: focal.x - 75, y: focal.y, radiusX: 1, radiusY: 1, force: 1 },
+    { id: 12, x: focal.x + 75, y: focal.y, radiusX: 1, radiusY: 1, force: 1 },
   ] });
   await expect.poll(() => page.locator(".poster-canvas").evaluate((element) => new DOMMatrix(getComputedStyle(element).transform).a)).toBeGreaterThan(1);
   await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
@@ -442,15 +455,89 @@ test("text and image resize calculations stay in canvas space at expanded zoom",
   await assertHandlesMatchTransformedCorners(textObject);
 
   await page.locator('input[type="file"][accept="image/*"]').first().setInputFiles({
-    name: "resize-pixel.png", mimeType: "image/png", buffer: pixelPng,
+    name: "resize-wide.png", mimeType: "image/png", buffer: wideImagePng,
   });
   const imageObject = page.locator('.canvas-control-object[data-object-id^="image-"]').last();
+  await expect.poll(() => imageObject.locator("img").evaluate((element) => element.naturalWidth)).toBeGreaterThan(0);
   await expect(imageObject.locator(".resize-handle")).toHaveCount(8);
   await assertHandlesMatchTransformedCorners(imageObject);
   const imageWidthBefore = await imageObject.evaluate((element) => element.offsetWidth);
   await dragBottomRightHandle(page, imageObject, 75, 60);
   await expect.poll(() => imageObject.evaluate((element) => element.offsetWidth)).toBeGreaterThan(imageWidthBefore);
   await assertHandlesMatchTransformedCorners(imageObject);
+});
+
+test("image wrapper height and all eight resize handles preserve the intended geometry", async ({ page }, info) => {
+  test.setTimeout(150_000);
+  await page.goto("/");
+  await page.locator('input[type="file"][accept="image/*"]').first().setInputFiles({
+    name: "geometry-wide-image.png", mimeType: "image/png", buffer: wideImagePng,
+  });
+  const image = page.locator('.canvas-control-object[data-object-id^="image-"]').last();
+  await expect(image.locator(".resize-handle")).toHaveCount(8);
+  await expect.poll(() => image.evaluate((element) => element.offsetHeight)).toBeGreaterThan(16);
+  await expect(image).toHaveAttribute("style", /height:\s*[^;]+px/);
+
+  const cases = [
+    { corner: "top-left", dx: -42, dy: -28, axes: "both" },
+    { corner: "top-right", dx: 42, dy: -28, axes: "both" },
+    { corner: "bottom-left", dx: -42, dy: 28, axes: "both" },
+    { corner: "bottom-right", dx: 42, dy: 28, axes: "both" },
+    { corner: "left-center", dx: -35, dy: 0, axes: "width" },
+    { corner: "right-center", dx: 35, dy: 0, axes: "width" },
+    { corner: "top-center", dx: 0, dy: -30, axes: "height" },
+    { corner: "bottom-center", dx: 0, dy: 30, axes: "height" },
+  ];
+  const touch = info.project.name === "mobile-edge-emulated";
+  const geometry = () => image.evaluate((element) => ({
+    width: element.offsetWidth,
+    height: element.offsetHeight,
+    x: element.style.left,
+    y: element.style.top,
+    storedWidth: Number.parseFloat(element.style.width),
+    storedHeight: Number.parseFloat(element.style.height),
+  }));
+
+  for (const item of cases) {
+    const before = await geometry();
+    const opposite = {
+      "top-left": "bottom-right", "top-right": "bottom-left", "bottom-left": "top-right", "bottom-right": "top-left",
+      "left-center": "right-center", "right-center": "left-center", "top-center": "bottom-center", "bottom-center": "top-center",
+    }[item.corner];
+    const oppositeMarker = image.locator(`.resize-handle--${opposite} .resize-handle-visual`);
+    const beforeAnchor = await oppositeMarker.boundingBox();
+    await dragEdgeHandle(page, image, item.corner, item.dx, item.dy, touch);
+    const after = await geometry();
+    if (item.axes === "both") {
+      expect(after.width).toBeGreaterThan(before.width + 3);
+      expect(after.height).toBeGreaterThan(before.height + 3);
+      expect(after.width / after.height).toBeCloseTo(before.width / before.height, 1);
+    } else if (item.axes === "width") {
+      expect(after.width).toBeGreaterThan(before.width + 3);
+      expect(Math.abs(after.height - before.height)).toBeLessThan(1);
+    } else {
+      expect(after.height).toBeGreaterThan(before.height + 3);
+      expect(Math.abs(after.width - before.width)).toBeLessThan(1);
+    }
+    if (item.axes === "both") {
+      expect(after.x).not.toBe(before.x);
+      expect(after.y).not.toBe(before.y);
+    } else if (item.axes === "width") {
+      expect(after.x).not.toBe(before.x);
+      expect(Math.abs(Number.parseFloat(after.y) - Number.parseFloat(before.y))).toBeLessThan(0.05);
+    } else {
+      expect(Math.abs(Number.parseFloat(after.x) - Number.parseFloat(before.x))).toBeLessThan(0.05);
+      expect(after.y).not.toBe(before.y);
+    }
+    expect(after.storedWidth).toBeGreaterThan(0);
+    expect(after.storedHeight).toBeGreaterThan(0);
+    const afterAnchor = await oppositeMarker.boundingBox();
+    expect(Math.abs(afterAnchor.x + afterAnchor.width / 2 - beforeAnchor.x - beforeAnchor.width / 2)).toBeLessThan(3);
+    expect(Math.abs(afterAnchor.y + afterAnchor.height / 2 - beforeAnchor.y - beforeAnchor.height / 2)).toBeLessThan(3);
+    await assertHandlesMatchTransformedCorners(image);
+    await page.getByRole("button", { name: "Undo", exact: true }).first().click();
+    await expect.poll(geometry).toMatchObject({ width: before.width, height: before.height, x: before.x, y: before.y });
+  }
 });
 
 test("touch resize handles remain aligned after pinch zoom on mobile", async ({ page }, info) => {

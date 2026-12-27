@@ -8,16 +8,7 @@ implementation status, keyboard shortcut, required selection state, and test sta
 - Each top-level button is a native `<details>` element controlled by React state
   (`openEditorMenuId`). Clicking the summary opens/closes its menu; clicking another
   button switches; clicking outside or pressing `Escape` closes.
-- Menus render above the workspace via `.editor-menu-panel` with a high z-index and never
-  clip outside the viewport. Positioning is responsive:
-  - ≥1024px: anchored dropdowns (`position: absolute`) under the summary.
-  - 601–1023px: the same fixed popover as mobile, anchored below the bar (`top: 64px`),
-    so the menu bar's overflow cannot clip it and it cannot cover the active summary.
-  - ≤600px: fixed at `top/right: 8px`, `width: min(340px, 88vw)`, `max-height:
-    min(70dvh, calc(100dvh - 150px - safe-area))`, internal scroll, `overscroll-behavior:
-    contain`.
-  All breakpoints also pin the summary (`position: relative; z-index: 46`) so the panel
-  never covers its own trigger.
+- Menus render in fixed viewport overlays positioned from the active trigger measured rectangle. Every panel starts 8 CSS pixels below its trigger and is clamped to an 8 pixel inset at both horizontal edges. Resize, visual viewport changes, and scrolling refresh the measured position. Panels remain internally scrollable and never flip above the trigger.
 - Mobile keeps the existing six-button row (File, Object, Edit, Arrange, Vector, View).
   Text / Effects / Help are `editor-menu-desktop-only`.
 
@@ -155,11 +146,13 @@ contains misplacements; File/Object/Vector/Arrange expose the moved and new comm
 desktop single Align Left, multi Select-All + Align Center, and Rotate 90°, and the mobile
 Arrange arrow grid (visible on mobile, hidden on desktop).
 
-Latest verification after the responsive popover fix: menu-responsiveness 5 passed / 3
-project-skips, menu-system 14 passed / 4 skips, menu-arrange 4 passed / 4 skips
-(project-skipped), mobile-menu-palette 3/3 mobile, guideline-coverage 4/4,
-zoom-ruler-regression 8/8, corel-editing 12/12 desktop. `npm run build` passes (137
-modules); oxlint reports no new errors (only pre-existing warnings).
+Previous verification before measured trigger positioning: menu-responsiveness 5 passed / 3 project-skips
+(desktop 1440/1024/900/800 matrix plus the six-menu mobile audit all green; the mobile
+test also asserts `position: fixed`, in-viewport, and uncovered first command),
+menu-system 14 passed / 4 skips, menu-arrange 4 passed / 4 skips (project-skipped),
+mobile-menu-palette 3/3 mobile, guideline-coverage 4/4,
+zoom-ruler-regression 8/8, corel-editing 12/12 desktop. `npm run build` passes; oxlint
+reports no new errors (only pre-existing warnings).
 
 ## Not exposed (no safe implementation in this build)
 
@@ -170,3 +163,7 @@ modules); oxlint reports no new errors (only pre-existing warnings).
   placement/clear are provided instead.
 - Full Screen is implemented via the Fullscreen API; Page Borders, Open Recent, and
   Find & Replace have no existing implementation and are intentionally not added.
+
+## Responsive menu panel positioning
+
+Each open top menu is measured from its own rendered trigger. The panel is fixed to the viewport, begins 8 CSS pixels below the trigger, and is clamped horizontally to an 8 pixel viewport inset. The app recomputes its position after viewport resize, visual viewport resize, and scrolling. This prevents the trigger row from overlapping menu options and avoids dependence on CSS anchor positioning or a trigger z-index override. Long panels use internal vertical scrolling within the available viewport height. Desktop, narrow desktop, and mobile use the same measured placement rule.

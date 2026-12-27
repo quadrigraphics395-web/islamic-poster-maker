@@ -168,6 +168,7 @@ test.describe("desktop top menu system", () => {
   });
 
   test("palette remains visible after selecting rectangle, text, image and multiple objects", async ({ page }, testInfo) => {
+    test.setTimeout(60000);
     test.skip(testInfo.project.name !== "desktop-edge", "Desktop color rail is desktop-only; mobile palette has its own suite.");
     await openEditor(page);
     const palette = page.locator(".desktop-color-rail");

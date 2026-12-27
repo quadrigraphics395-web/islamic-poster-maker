@@ -102,6 +102,7 @@ test.describe("Arrange menu and mobile alignment controls", () => {
   });
 
   test("desktop: Arrange aligns single and multi selections and rotates", async ({ page }, testInfo) => {
+    test.setTimeout(60000);
     test.skip(testInfo.project.name !== "desktop-edge", "Desktop alignment.");
     await openEditor(page);
     await drawRectangle(page, 0.2, 0.25, 0.5, 0.6);

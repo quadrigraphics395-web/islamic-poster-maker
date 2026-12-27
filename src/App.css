@@ -1187,14 +1187,14 @@ footer {
 }
 
 .editor-menu-panel {
-  position: absolute;
-  z-index: 12;
-  top: calc(100% + 8px);
-  left: 0;
+  position: fixed;
+  z-index: 50;
+  top: var(--menu-panel-top, 8px);
+  left: var(--menu-panel-left, 8px);
   width: max-content;
   min-width: 190px;
-  max-width: min(340px, calc(100vw - 24px));
-  max-height: min(70vh, 560px);
+  max-width: min(340px, calc(100vw - 16px));
+  max-height: min(70dvh, var(--menu-panel-available-height, 70dvh));
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1277,13 +1277,16 @@ footer {
 
 .editor-menu-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
 .editor-menu-actions button {
-  flex: 1;
+  min-width: 0;
+  flex: 1 1 76px;
   padding: 0 7px;
   font-size: 11px;
+  white-space: normal;
 }
 .editor-menu-actions button > .tool-icon {
   margin: 0 auto;
@@ -3155,8 +3158,8 @@ footer {
 
 .interactive-fill-overlay .interactive-fill-axis {
   stroke: #176b4d;
-  strokeWidth: 0.6;
-  strokeDasharray: 4 3;
+  stroke-width: 0.6;
+  stroke-dasharray: 4 3;
   pointer-events: none;
 }
 
@@ -3166,7 +3169,7 @@ footer {
   cursor: move;
   fill: #ffffff;
   stroke: #176b4d;
-  strokeWidth: 0.8;
+  stroke-width: 0.8;
   filter: drop-shadow(0 1px 1px rgb(0 0 0 / 45%));
 }
 
@@ -4168,10 +4171,6 @@ body {
   box-shadow: 0 18px 42px rgba(24, 43, 31, 0.16);
 }
 
-.editor-menu:last-of-type .editor-menu-panel {
-  right: 0;
-  left: auto;
-}
 
 .editor-topbar .history-actions button {
   min-width: 62px;
@@ -4374,16 +4373,11 @@ body {
   }
 
   .editor-menu-panel {
-    max-height: min(42dvh, 380px);
+    max-height: min(42dvh, 380px, var(--menu-panel-available-height, 70dvh));
     border-radius: 14px;
     box-shadow: 0 16px 38px rgba(24, 43, 31, 0.18);
   }
 
-  .editor-menu:last-of-type .editor-menu-panel {
-    right: 8px;
-    left: 8px;
-    width: auto;
-  }
 
   .editor-workspace {
     grid-template-rows: minmax(0, 1fr) minmax(108px, 25dvh);
@@ -4430,8 +4424,8 @@ body {
   }
 
   .editor-menu-panel {
-    z-index: 30;
-    max-height: min(48dvh, 420px, calc(100dvh - 180px - env(safe-area-inset-bottom)));
+    z-index: 50;
+    max-height: min(48dvh, 420px, calc(100dvh - 180px - env(safe-area-inset-bottom)), var(--menu-panel-available-height, 70dvh));
     overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -4522,7 +4516,7 @@ body {
   }
 
   .editor-menu-panel {
-    max-height: min(70dvh, calc(100dvh - 105px));
+    max-height: min(70dvh, calc(100dvh - 105px), var(--menu-panel-available-height, 70dvh));
     overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -4663,6 +4657,8 @@ body {
   .editor-menu-panel button,
   .editor-menu-panel button,
   .editor-menu-panel select { width: 100%; min-width: 0; min-height: 40px; padding: 7px 5px; font-size: 9px; line-height: 1.2; white-space: normal; overflow-wrap: anywhere; }
+  .editor-menu-panel .page-tabs button { width: auto; min-width: 22px; min-height: 24px; padding: 0 4px; font-size: 10px; white-space: nowrap; overflow-wrap: normal; }
+  .editor-menu-panel .page-tabs.is-compact .page-tab { min-width: 28px; }
   .canvas-caption { flex: 0 0 auto; margin-top: 3px; font-size: 9px; }
 }
 
@@ -5763,7 +5759,7 @@ body {
     position: absolute;
     top: calc(100% + 7px);
     left: 50%;
-    z-index: 30;
+    z-index: 50;
     padding: 6px 9px;
     border: 1px solid #d7dfd8;
     border-radius: 5px;
@@ -5912,42 +5908,7 @@ body {
   }
 }
 
-/* Mobile: pin every top-menu panel (File, Edit, View, Object, Arrange, Vector,
-   Text, Effects, Help) to the same fixed, scrollable popover so all of them
-   open visibly like View and are never clipped by the scrolling menu bar. */
-@media (max-width: 600px) {
-  .editor-menu-bar .editor-menu-panel {
-    position: fixed;
-    top: 8px;
-    right: 8px;
-    left: auto;
-    width: min(340px, 88vw);
-    max-height: min(70dvh, calc(100dvh - 150px - env(safe-area-inset-bottom)));
-    overflow-y: auto;
-    overflow-x: hidden;
-    overscroll-behavior: contain;
-    z-index: 45;
-  }
-}
-
-/* Narrow desktop (601–1023px): the same fixed popover, anchored below the menu
-   bar so it never overlaps the summaries or runs past the viewport edge. */
-@media (min-width: 601px) and (max-width: 1023px) {
-  .editor-menu-bar { z-index: auto; }
-  .editor-menu > summary { position: relative; z-index: 46; }
-  .editor-menu-bar .editor-menu-panel {
-    position: fixed;
-    top: 64px;
-    right: 8px;
-    left: auto;
-    width: min(340px, 90vw);
-    max-height: min(70vh, calc(100vh - 160px));
-    overflow-y: auto;
-    overflow-x: hidden;
-    overscroll-behavior: contain;
-    z-index: 45;
-  }
-}
+/* Menu panels are fixed below the measured trigger. Long panels scroll inside the viewport. */
 
 /* Mobile-only action toolbar and header zoom — hidden until the mobile breakpoint */
 .mobile-action-bar { display: none; }
@@ -6104,13 +6065,6 @@ body {
   .project-dialog { z-index: 61; }
 }
 
-/* Keep the top navigation clickable even while any menu panel is open:
-   do not make the bar a stacking context (that would trap the panel above the
-   summaries); instead lift the summaries above the panel's z-index. */
-@media (max-width: 600px) {
-  .editor-menu-bar { z-index: auto; }
-  .editor-menu > summary { position: relative; z-index: 46; }
-}
 
 /* Mobile: CorelDRAW-inspired compact mobile layout — burgundy navigation,
    dark-green action toolbar + bottom tool toolbar, header zoom, tool-property
@@ -6122,10 +6076,10 @@ body {
     border: 0;
     padding: 4px 6px;
     gap: 4px;
-    overflow: hidden;
+    overflow: visible;
     flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
+    overflow-x: visible;
+    overflow-y: visible;
     scrollbar-width: none;
     box-shadow: none;
     backdrop-filter: none;

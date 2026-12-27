@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import * as fs from "node:fs";
+import sharp from "sharp";
 
 async function openEditor(page) {
   await page.goto("/");
@@ -435,14 +436,12 @@ test.describe("QPM Save/Reopen + Export Verification (Blend)", () => {
     await expect(blendLocator(page)).toHaveCount(4);
     await expect(shapeLocator(page)).toHaveCount(2);
 
-    // Open export dialog
-    await page.locator('button[title="Export poster"]').click();
+    // PDF export is its own File-menu route; the command bar Export button opens raster settings.
+    const fileMenu = page.locator("#editor-menu-project");
+    if (!(await fileMenu.evaluate((element) => element.open))) await fileMenu.locator("summary").click();
+    await fileMenu.getByRole("button", { name: "Export PDF", exact: true }).click();
     const exportDialog = page.getByRole("dialog", { name: "Export poster" });
     await expect(exportDialog).toBeVisible();
-
-    // Select PDF format
-    await exportDialog.getByRole("button", { name: "PDF", exact: true }).click();
-    await expect(exportDialog.getByRole("button", { name: "PDF", exact: true })).toHaveClass(/is-active/);
 
     // Download PDF
     const downloadPromise = page.waitForEvent("download");
@@ -454,8 +453,34 @@ test.describe("QPM Save/Reopen + Export Verification (Blend)", () => {
 
     const pdfBytes = await fs.promises.readFile(pdfPath);
     expect(pdfBytes.length).toBeGreaterThan(1000);
-    // Verify PDF header
-    const header = pdfBytes.slice(0, 8).toString("latin1");
-    expect(header).toMatch(/^%PDF-/);
+    const pdfText = pdfBytes.toString("latin1");
+    expect(pdfText.startsWith("%PDF-1.4")).toBe(true);
+    expect(pdfText).toMatch(/\/Count 1/);
+    const pageBox = pdfText.match(/\/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]/);
+    expect(pageBox).not.toBeNull();
+    expect(Number(pageBox[1])).toBeCloseTo(794 * 72 / 96, 4);
+    expect(Number(pageBox[2])).toBeCloseTo(1123 * 72 / 96, 4);
+
+    const imageObject = pdfText.match(/\/Subtype \/Image \/Width (\d+) \/Height (\d+)[\s\S]*?\/Length (\d+) >>\nstream\n/);
+    expect(imageObject).not.toBeNull();
+    const imageStart = imageObject.index + imageObject[0].length;
+    const jpegBytes = pdfBytes.subarray(imageStart, imageStart + Number(imageObject[3]));
+    expect(jpegBytes[0]).toBe(0xff);
+    expect(jpegBytes[1]).toBe(0xd8);
+    const decoded = await sharp(jpegBytes).raw().toBuffer({ resolveWithObject: true });
+    expect(decoded.info.format).toBe("raw");
+    expect(decoded.info.width).toBe(Number(imageObject[1]));
+    expect(decoded.info.height).toBe(Number(imageObject[2]));
+    expect(decoded.info.width).toBe(2481);
+    expect(decoded.info.height).toBe(3509);
+    const sampledColorPixels = decoded.data.reduce((count, channel, index) => {
+      if (index % decoded.info.channels !== 0) return count;
+      const green = decoded.data[index + 1];
+      const blue = decoded.data[index + 2];
+      return count + (channel < 245 || green < 245 || blue < 245 ? 1 : 0);
+    }, 0);
+    expect(sampledColorPixels).toBeGreaterThan(1000);
+    const xrefOffset = Number(pdfText.match(/startxref\n(\d+)\n%%EOF/)[1]);
+    expect(pdfText.slice(xrefOffset, xrefOffset + 4)).toBe("xref");
   });
 });

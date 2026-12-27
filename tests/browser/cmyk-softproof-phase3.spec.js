@@ -5,9 +5,11 @@ const CMYK_PROFILE = process.env.QPM_TEST_CMYK_PROFILE;
 async function openPageSetup(page) {
   const dialog = page.getByRole("dialog", { name: "Page Setup" });
   if (!(await dialog.isVisible().catch(() => false))) {
-    const action = page.locator(".page-setup-action");
-    if (await action.isVisible().catch(() => false)) await action.click();
-    else await page.locator(".document-size-trigger").click();
+    if (page.viewportSize().width <= 600) {
+      const fileMenu = page.locator("#editor-menu-project");
+      if (!(await fileMenu.evaluate((element) => element.open))) await fileMenu.locator("summary").click();
+      await fileMenu.getByRole("button", { name: "Document Properties / Page Setup" }).click();
+    } else await page.locator(".page-setup-action").click();
   }
   await expect(dialog).toBeVisible();
   return dialog;
@@ -70,5 +72,5 @@ test("non-CMYK or invalid profile files are rejected at import", async ({ page }
     mimeType: "application/octet-stream",
     buffer: Buffer.from("this is not an icc profile but it is long enough to pass the size check ".repeat(4)),
   });
-  await expect(dialog.locator(".page-setup-color-status")).toContainText("ICC profile import failed");
+  await expect(dialog.locator(".page-setup-color-status")).toContainText("ICC profile import failed", { timeout: 20000 });
 });

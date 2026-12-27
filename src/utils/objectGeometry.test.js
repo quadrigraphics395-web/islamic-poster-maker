@@ -70,6 +70,34 @@ test("each corner resize keeps its opposite corner fixed", () => {
   }
 });
 
+test("side handles resize only their axis and keep the opposite edge fixed", () => {
+  const right = resize({
+    corner: "right-center", anchorX: 100, anchorY: 140,
+    startPointerX: 200, startPointerY: 140, pointerX: 250, pointerY: 190,
+    lockAspectRatio: false,
+  });
+  assert.equal(right.width, 150);
+  assert.equal(right.height, 80);
+  assert.equal(right.centerX - right.width / 2, 100);
+  assert.equal(right.centerY, 140);
+
+  const top = resize({
+    corner: "top-center", anchorX: 150, anchorY: 180,
+    startPointerX: 150, startPointerY: 100, pointerX: 200, pointerY: 60,
+    lockAspectRatio: false,
+  });
+  assert.equal(top.width, 100);
+  assert.equal(top.height, 120);
+  assert.equal(top.centerY + top.height / 2, 180);
+  assert.equal(top.centerX, 150);
+});
+
+test("locked corner resize scales both dimensions proportionally", () => {
+  const result = resize({ lockAspectRatio: true });
+  assert.equal(result.width, 150);
+  assert.equal(result.height, 120);
+});
+
 test("aspect-locked corner resizing applies a single scale to circles and squares", () => {
   const result = resize({ lockAspectRatio: true, pointerX: 250, pointerY: 160 });
 

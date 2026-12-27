@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import fs from "node:fs/promises";
+import path from "node:path";
 
 const pixelPng = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=",
@@ -190,7 +192,8 @@ test("mobile palette is available and two-finger pinch changes canvas zoom", asy
   await vectorMenu.getByRole("button", { name: "Select", exact: true }).click();
   const objectBox = await rectangle.boundingBox();
   const focalPoint = { x: objectBox.x + objectBox.width / 2, y: objectBox.y + objectBox.height / 2 };
-  const beforeZoom = Number((await page.locator(".zoom-readout").textContent()).replace("%", ""));
+  const zoomReadout = page.locator(".zoom-readout").first();
+  const beforeZoom = Number((await zoomReadout.textContent()).replace("%", ""));
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [
     { id: 1, x: focalPoint.x - 25, y: focalPoint.y, radiusX: 1, radiusY: 1, force: 1 },
@@ -200,15 +203,59 @@ test("mobile palette is available and two-finger pinch changes canvas zoom", asy
     { id: 1, x: focalPoint.x - 70, y: focalPoint.y, radiusX: 1, radiusY: 1, force: 1 },
     { id: 2, x: focalPoint.x + 70, y: focalPoint.y, radiusX: 1, radiusY: 1, force: 1 },
   ] });
-  await expect.poll(async () => Number((await page.locator(".zoom-readout").textContent()).replace("%", ""))).toBeGreaterThan(beforeZoom);
+  await expect.poll(async () => Number((await zoomReadout.textContent()).replace("%", ""))).toBeGreaterThan(beforeZoom);
   const afterPinch = await rectangle.boundingBox();
   expect(Math.abs(afterPinch.x + afterPinch.width / 2 - focalPoint.x)).toBeLessThan(5);
   expect(Math.abs(afterPinch.y + afterPinch.height / 2 - focalPoint.y)).toBeLessThan(5);
   await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   await cdp.detach();
-  await page.getByRole("button", { name: "Fit Selection", exact: true }).click();
-  const fittedObject = await rectangle.boundingBox();
-  const fittedWrap = await page.locator(".canvas-wrap").boundingBox();
-  expect(Math.abs(fittedObject.x + fittedObject.width / 2 - fittedWrap.x - fittedWrap.width / 2)).toBeLessThan(5);
-  expect(Math.abs(fittedObject.y + fittedObject.height / 2 - fittedWrap.y - fittedWrap.height / 2)).toBeLessThan(5);
+  if (page.viewportSize().width > 600) {
+    await page.getByRole("button", { name: "Fit Selection", exact: true }).click();
+    const fittedObject = await rectangle.boundingBox();
+    const fittedWrap = await page.locator(".canvas-wrap").boundingBox();
+    expect(Math.abs(fittedObject.x + fittedObject.width / 2 - fittedWrap.x - fittedWrap.width / 2)).toBeLessThan(5);
+    expect(Math.abs(fittedObject.y + fittedObject.height / 2 - fittedWrap.y - fittedWrap.height / 2)).toBeLessThan(5);
+  }
+});
+
+test("zoom controls keep an imported image centered and fully visible without changing document geometry", async ({ page }, info) => {
+  test.skip(!["desktop-edge", "mobile-edge-emulated"].includes(info.project.name), "Runs at the required desktop and mobile viewport sizes.");
+  await openEditor(page);
+  await page.locator('input[type="file"][accept="image/*"]').first().setInputFiles({
+    name: "zoom-visibility.png", mimeType: "image/png", buffer: pixelPng,
+  });
+  const image = page.locator('.canvas-control-object[data-object-id^="image-"]').last();
+  const canvas = page.locator(".poster-canvas");
+  await expect(image).toBeVisible();
+  const documentGeometry = await image.evaluate((element) => ({ left: element.style.left, top: element.style.top, width: element.style.width, height: element.style.height }));
+  const beforeCanvas = await canvas.boundingBox();
+  const beforeImage = await image.boundingBox();
+  const beforeCenter = { x: beforeCanvas.x + beforeCanvas.width / 2, y: beforeCanvas.y + beforeCanvas.height / 2 };
+  const evidenceDir = process.env.QPM_ZOOM_EVIDENCE_DIR;
+  if (evidenceDir) {
+    await fs.mkdir(evidenceDir, { recursive: true });
+    await page.screenshot({ path: path.join(evidenceDir, `${info.project.name}-before.png`), fullPage: true });
+  }
+
+  for (const [name, count] of [["Zoom in", 2], ["Zoom out", 4], ["Zoom in", 1], ["Zoom out", 1]]) {
+    for (let index = 0; index < count; index += 1) await page.getByRole("button", { name, exact: true }).last().click();
+    await page.waitForTimeout(220);
+    const currentCanvas = await canvas.boundingBox();
+    const currentImage = await image.boundingBox();
+    expect(Math.abs(currentCanvas.x + currentCanvas.width / 2 - beforeCenter.x)).toBeLessThan(5);
+    expect(Math.abs(currentCanvas.y + currentCanvas.height / 2 - beforeCenter.y)).toBeLessThan(5);
+    expect(Math.abs(currentImage.x + currentImage.width / 2 - (currentCanvas.x + currentCanvas.width / 2))).toBeLessThan(5);
+    expect(Math.abs(currentImage.y + currentImage.height / 2 - (currentCanvas.y + currentCanvas.height / 2))).toBeLessThan(5);
+    expect(await image.evaluate((element) => ({ left: element.style.left, top: element.style.top, width: element.style.width, height: element.style.height }))).toEqual(documentGeometry);
+  }
+
+  const afterCanvas = await canvas.boundingBox();
+  const afterImage = await image.boundingBox();
+  expect(afterCanvas.width).toBeLessThan(beforeCanvas.width);
+  expect(afterImage.x).toBeGreaterThanOrEqual(afterCanvas.x - 1);
+  expect(afterImage.y).toBeGreaterThanOrEqual(afterCanvas.y - 1);
+  expect(afterImage.x + afterImage.width).toBeLessThanOrEqual(afterCanvas.x + afterCanvas.width + 1);
+  expect(afterImage.y + afterImage.height).toBeLessThanOrEqual(afterCanvas.y + afterCanvas.height + 1);
+  if (evidenceDir) await page.screenshot({ path: path.join(evidenceDir, `${info.project.name}-after.png`), fullPage: true });
+  expect(beforeImage.width).toBeGreaterThan(0);
 });

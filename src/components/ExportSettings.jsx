@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { calculateRasterDimensions, convertPhysicalDimension } from "../utils/rasterExport.js";
+import { calculateRasterDimensions, convertPhysicalDimension, MAX_JPEG_DPI, MAX_PNG_DPI } from "../utils/rasterExport.js";
 import "./ExportSettings.css";
 
 const units = ["px", "in", "mm", "cm"];
 
-function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, iccProfiles = [], printResolution, documentWidthCss = 794, documentHeightCss = 1123 }) {
+function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, iccProfiles = [], documentWidthCss = 794, documentHeightCss = 1123 }) {
   const unitDefault = "in";
   const [format, setFormat] = useState(initialFormat === "jpg" ? "jpg" : "png");
   const [unit, setUnit] = useState(unitDefault);
   const [width, setWidth] = useState(String(Number((documentWidthCss / 96).toFixed(4))));
   const [height, setHeight] = useState(String(Number((documentHeightCss / 96).toFixed(4))));
-  const [dpi, setDpi] = useState(String(printResolution || 300));
+  const [dpi, setDpi] = useState("300");
   const [scalePercent, setScalePercent] = useState("100");
   const [locked, setLocked] = useState(true);
   const [quality, setQuality] = useState(90);
@@ -30,11 +30,9 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
   const generation = useRef(0);
   const busyRef = useRef(false);
   const previewStageRef = useRef(null);
-  const dpiInputRef = useRef(null);
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
   const dragRef = useRef(null);
-  const dpiPresets = [72, 96, 150, 300, 600, 900, 1200];
 
   useEffect(() => {
     const handleKeyDown = (event) => {
@@ -73,9 +71,7 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
 
   const dimensions = useMemo(() => {
     try {
-      const result = calculateRasterDimensions({ width, height, unit, dpi });
-      if (format === "jpg" && Number(dpi) > 65535) throw new Error("JPEG JFIF resolution metadata supports up to 65,535 DPI.");
-      if (format === "png" && Number(dpi) / 0.0254 > 0xffffffff) throw new Error("PNG pHYs resolution metadata cannot represent this DPI value.");
+      const result = calculateRasterDimensions({ width, height, unit, dpi, format });
       return { ...result, error: "" };
     }
     catch (error) { return { error: error.message }; }
@@ -234,16 +230,15 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
         <aside className="export-settings-panel" aria-label="Export settings">
           <fieldset className="export-setting-group"><legend>Format</legend><div className="export-format-switch" role="group" aria-label="Export format">{[["jpg", "JPEG"], ["png", "PNG"]].map(([value, label]) => <button key={value} type="button" aria-pressed={format === value} className={format === value ? "is-active" : ""} disabled={busy} onClick={() => setFormat(value)}>{label}</button>)}</div><p className="export-help">RGB color output using the browser’s native canvas encoder.</p></fieldset>
           {format === "jpg" ? <fieldset className="export-setting-group"><legend>JPEG settings</legend><label className="export-control"><span>Quality <b>{quality}%</b></span><input aria-label="JPEG quality" type="range" min="10" max="100" value={quality} disabled={busy} onChange={(event) => setQuality(Number(event.target.value))} /></label><div className="export-presets">{[[60, "Low"], [80, "Medium"], [90, "High"], [100, "Maximum"]].map(([value, label]) => <button type="button" key={value} aria-pressed={quality === value} onClick={() => setQuality(value)}>{label}</button>)}</div><label className="export-control"><span>Matte color</span><input aria-label="JPEG matte color" type="color" value={matte} disabled={busy} onChange={(event) => setMatte(event.target.value)} /></label><p className="export-help">JPEG has no transparency. Anti-aliasing is always enabled by the canvas rasterizer.</p></fieldset> : <fieldset className="export-setting-group"><legend>PNG settings</legend><label className="export-check"><input type="checkbox" checked={transparency} disabled={busy} onChange={(event) => setTransparency(event.target.checked)} />Preserve transparency</label>{!transparency && <label className="export-control"><span>Matte color</span><input aria-label="PNG matte color" type="color" value={matte} disabled={busy} onChange={(event) => setMatte(event.target.value)} /></label>}<p className="export-help">PNG compression and interlacing are controlled by the browser encoder and are not exposed here.</p></fieldset>}
-          <fieldset className="export-setting-group"><legend>Dimensions &amp; resolution</legend><label className="export-control"><span>Units</span><select aria-label="Dimension units" value={unit} disabled={busy} onChange={(event) => changeUnit(event.target.value)}>{units.map((value) => <option key={value} value={value}>{value === "px" ? "Pixels" : value === "in" ? "Inches" : value === "mm" ? "Millimeters" : "Centimeters"}</option>)}</select></label><div className="export-size-row"><label className="export-control"><span>Width</span><input aria-label="Export width" inputMode="decimal" value={width} disabled={busy} onChange={(event) => changeWidth(event.target.value)} /></label><button className="export-lock" type="button" aria-label={locked ? "Unlock aspect ratio" : "Lock aspect ratio"} aria-pressed={locked} onClick={() => setLocked(!locked)}>{locked ? "🔒" : "↔"}</button><label className="export-control"><span>Height</span><input aria-label="Export height" inputMode="decimal" value={height} disabled={busy} onChange={(event) => changeHeight(event.target.value)} /></label></div><div className="export-scale-row"><label className="export-control"><span>Scale (%)</span><input aria-label="Export scale percentage" type="number" min="1" max="1000" value={scalePercent} disabled={busy} onChange={(event) => applyScale(event.target.value)} /></label><button type="button" onClick={() => applyScale("100")}>Original size · 100%</button></div><label className="export-control"><span>Resolution (DPI)</span><input aria-label="Export resolution DPI" ref={dpiInputRef} type="number" min="1" step="1" value={dpi} disabled={busy} onChange={(event) => setDpi(event.target.value)} /></label><div className="export-presets">{dpiPresets.map((value) => <button type="button" key={value} aria-pressed={Number(dpi) === value} onClick={() => setDpi(String(value))}>{value} DPI</button>)}<button type="button" aria-pressed={!dpiPresets.includes(Number(dpi))} onClick={() => dpiInputRef.current?.focus()}>Custom</button></div>{dimensions.error && <p className="export-validation" role="alert">{dimensions.error}</p>}</fieldset>
+          <fieldset className="export-setting-group"><legend>Dimensions &amp; resolution</legend><label className="export-control"><span>Units</span><select aria-label="Dimension units" value={unit} disabled={busy} onChange={(event) => changeUnit(event.target.value)}>{units.map((value) => <option key={value} value={value}>{value === "px" ? "Pixels" : value === "in" ? "Inches" : value === "mm" ? "Millimeters" : "Centimeters"}</option>)}</select></label><div className="export-size-row"><label className="export-control"><span>Width</span><input aria-label="Export width" inputMode="decimal" value={width} disabled={busy} onChange={(event) => changeWidth(event.target.value)} /></label><button className="export-lock" type="button" aria-label={locked ? "Unlock aspect ratio" : "Lock aspect ratio"} aria-pressed={locked} onClick={() => setLocked(!locked)}>{locked ? "🔒" : "↔"}</button><label className="export-control"><span>Height</span><input aria-label="Export height" inputMode="decimal" value={height} disabled={busy} onChange={(event) => changeHeight(event.target.value)} /></label></div><div className="export-scale-row"><label className="export-control"><span>Scale (%)</span><input aria-label="Export scale percentage" type="number" min="1" max="1000" value={scalePercent} disabled={busy} onChange={(event) => applyScale(event.target.value)} /></label><button type="button" onClick={() => applyScale("100")}>Original size · 100%</button></div><label className="export-control"><span>Resolution (DPI)</span><input aria-label="Export resolution DPI" type="number" min="1" max={format === "jpg" ? MAX_JPEG_DPI : MAX_PNG_DPI} step="1" inputMode="numeric" value={dpi} disabled={busy} onChange={(event) => setDpi(event.target.value)} /></label>{dimensions.error && <p className="export-validation" role="alert">{dimensions.error}</p>}</fieldset>
           <fieldset className="export-setting-group"><legend>Color management</legend>
             {format === "jpg" ? <>
               <label className="export-control"><span>JPEG color mode</span><select aria-label="JPEG color mode" value={colorMode} disabled={busy} onChange={(event) => setColorMode(event.target.value)}><option value="rgb">RGB · sRGB</option><option value="cmyk">CMYK · ICC managed</option></select></label>
               {colorMode === "cmyk" && <>
                 <label className="export-control"><span>Output ICC profile</span><select aria-label="CMYK output ICC profile" value={profileId} disabled={busy || !iccProfiles.length} onChange={(event) => setProfileId(event.target.value)}><option value="">Choose imported CMYK profile</option>{iccProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></label>
                 {!iccProfiles.length && <p className="export-validation" role="alert">No CMYK ICC profile is imported. Import the printer’s profile in Page Setup. No profile is bundled.</p>}
-                <label className="export-control"><span>Rendering intent</span><select aria-label="Export rendering intent" value={renderingIntent} disabled={busy} onChange={(event) => setRenderingIntent(event.target.value)}>{[["relative", "Relative colorimetric"], ["perceptual", "Perceptual"], ["saturation", "Saturation"], ["absolute", "Absolute colorimetric"]].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-                <label className="export-check"><input type="checkbox" checked={blackPointCompensation} disabled={busy || renderingIntent === "absolute"} onChange={(event) => setBlackPointCompensation(event.target.checked)} />Black point compensation</label>
-                <p className="export-help">The export converts rendered sRGB pixels through LittleCMS, encodes four-channel CMYK JPEG in a worker, and embeds the selected profile. Preview is an ICC soft proof on this display.</p>
+                <details className="export-advanced"><summary>Advanced color controls</summary><label className="export-control"><span>Rendering intent</span><select aria-label="Export rendering intent" value={renderingIntent} disabled={busy} onChange={(event) => setRenderingIntent(event.target.value)}>{[["relative", "Relative colorimetric"], ["perceptual", "Perceptual"], ["saturation", "Saturation"], ["absolute", "Absolute colorimetric"]].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className="export-check"><input type="checkbox" checked={blackPointCompensation} disabled={busy || renderingIntent === "absolute"} onChange={(event) => setBlackPointCompensation(event.target.checked)} />Black point compensation</label></details>
+                <p className="export-help">CMYK JPEG uses the selected printer profile and embeds that exact profile. The preview is a soft proof approximation on an sRGB screen.</p>
               </>}
               {colorMode === "rgb" && <p className="export-help">RGB JPEG uses the browser canvas encoder and its sRGB profile behavior. Quality and matte settings apply. DPI is written to JFIF metadata.</p>}
             </> : <p className="export-help">RGB/RGBA PNG uses standard sRGB metadata. Transparency is preserved when enabled; standard PNG export is not offered as CMYK. DPI is written to pHYs metadata.</p>}
