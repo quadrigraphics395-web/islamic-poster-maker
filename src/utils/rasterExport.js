@@ -1,7 +1,51 @@
-export const MAX_RASTER_EXPORT_PIXELS = 18_000_000;
-export const MAX_RASTER_EXPORT_DIMENSION = 16_384;
+export const MAX_RASTER_EXPORT_PIXELS = 200_000_000;
+export const MAX_RASTER_EXPORT_DIMENSION = 32_768;
 export const MAX_JPEG_DPI = 65_535;
 export const MAX_PNG_DPI = Math.floor(0xffff_ffff * 0.0254);
+
+export function calculateRasterTileBleed(objects, scaleX, scaleY, minimumBleed = 0, pageWidth = 0, pageHeight = 0, workspaceExport = false) {
+  const sx = Math.max(0, Number(scaleX) || 0);
+  const sy = Math.max(0, Number(scaleY) || 0);
+  const maxScale = Math.max(sx, sy);
+  let required = Math.max(0, Number(minimumBleed) || 0);
+  if (workspaceExport) required = Math.max(required, Math.max(4, pageWidth * 0.006) * 2 + 2);
+
+  for (const object of objects ?? []) {
+    if (!object || typeof object !== "object") continue;
+    if (object.type === "text") {
+      if (object.shadowEnabled) {
+        required = Math.max(required,
+          Math.max(0, Number(object.shadowBlur) || 0) * sx * 2
+          + Math.abs(Number(object.shadowOffsetX) || 0) * sx
+          + Math.abs(Number(object.shadowOffsetY) || 0) * sy);
+      }
+      if (object.glowEnabled) required = Math.max(required, Math.max(0, Number(object.glowBlur) || 0) * sx * 2);
+      if (object.strokeEnabled) required = Math.max(required, Math.max(0, Number(object.strokeWidth) || 0) * sx / 2);
+    }
+    if (object.type === "image") {
+      const shadowScale = maxScale;
+      if (object.imageShadowEnabled) {
+        required = Math.max(required,
+          Math.max(0, Number(object.imageShadowBlur ?? 8)) * shadowScale * 2
+          + Math.abs(Number(object.imageShadowOffsetX ?? 2)) * sx
+          + Math.abs(Number(object.imageShadowOffsetY ?? 3)) * sy);
+      }
+      if (object.imageOutlineEnabled) required = Math.max(required, Math.max(0, Number(object.imageOutlineWidth ?? 2)) * shadowScale + 2);
+      const filterBlur = Math.max(0, Number(object.imageFilters?.blur) || 0);
+      required = Math.max(required, filterBlur * 2 + 2);
+    }
+    if (object.type === "shape") {
+      const objectWidth = Math.max(0, Number(object.width ?? 38)) / 100 * pageWidth;
+      const objectHeight = Math.max(0, Number(object.height ?? 38)) / 100 * pageHeight;
+      const maxStroke = Math.max(
+        object.strokeEnabled ? Number(object.strokeWidth) || 1 : 0,
+        object.effectStrokeEnabled ? Number(object.effectStrokeWidth) || 2 : 0,
+      );
+      if (maxStroke > 0) required = Math.max(required, Math.max(objectWidth, objectHeight) * maxStroke / 100 / 2 + 2);
+    }
+  }
+  return Math.ceil(required);
+}
 
 const unitToInches = (value, unit) => {
   if (unit === "in") return value;
@@ -35,8 +79,8 @@ export function calculateRasterDimensions({ width, height, unit = "in", dpi, for
     const tooManyPixels = requestedPixels > maxPixels;
     const tooWide = pixelWidth > maxDimension;
     const tooTall = pixelHeight > maxDimension;
-    const reason = [tooManyPixels ? `${requestedPixels.toLocaleString("en-US")} pixels exceeds the ${maxPixels.toLocaleString("en-US")} pixel memory guard` : "", tooWide || tooTall ? `a ${maxDimension.toLocaleString("en-US")} px per-side canvas limit` : ""].filter(Boolean).join(" and ");
-    throw new Error(`Requested output is ${pixelWidth.toLocaleString("en-US")} × ${pixelHeight.toLocaleString("en-US")} px at ${resolution} DPI. This renderer allocates a full canvas and processing layers; ${reason}. Tiled raster encoding is not available.`);
+    const reason = [tooManyPixels ? `${requestedPixels.toLocaleString("en-US")} pixels exceeds the ${maxPixels.toLocaleString("en-US")} pixel memory guard` : "", tooWide || tooTall ? `a ${maxDimension.toLocaleString("en-US")} px per-side limit` : ""].filter(Boolean).join(" and ");
+    throw new Error(`Requested output is ${pixelWidth.toLocaleString("en-US")} × ${pixelHeight.toLocaleString("en-US")} px at ${resolution} DPI. This exceeds the safe ${maxPixels.toLocaleString("en-US")} pixel / ${maxDimension.toLocaleString("en-US")} px per-side limit for the tiled raster pipeline; ${reason}.`);
   }
   return { pixelWidth, pixelHeight, widthIn, heightIn, dpi: resolution };
 }

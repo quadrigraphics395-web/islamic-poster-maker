@@ -1,4 +1,4 @@
-﻿import { useState, useRef, useEffect, useLayoutEffect, useMemo } from "react";
+import { useState, useRef, useEffect, useLayoutEffect, useMemo } from "react";
 import { createPortal } from "react-dom";
 import "./App.css";
 import BackgroundRemover from "./components/BackgroundRemover.jsx";
@@ -28,10 +28,13 @@ import { removeObjectsById, transformEffectOffset } from "./utils/objectOperatio
 import { adminSignIn, adminSignOut, checkAdminSession, cleanupOnlineAssets, deleteOnlineTemplate, getOnlineTemplate, listOnlineTemplates, onlineTemplatesConfigured, saveOnlineTemplate, updateOnlineTemplate } from "./utils/onlineTemplates.js";
 import { cropRectToSource, getCroppedImageAspectRatio, normalizeCropRect } from "./utils/imageCrop.js";
 import { CSS_PIXELS_PER_INCH, DEFAULT_PRINT_DPI, formatUnitValue, getExportBackgroundMode, getJpegQuality, getPrintExportDimensions, getPresetPhysicalSize, readProjectDocumentMeta, toCssPixels, fromCssPixels } from "./utils/documentUnits.js";
-import { addJpegIccProfile, addJpegResolutionMetadata, addPngResolutionMetadata, addPngSrgbMetadata, MAX_RASTER_EXPORT_DIMENSION, MAX_RASTER_EXPORT_PIXELS } from "./utils/rasterExport.js";
+import { addJpegIccProfile, addJpegResolutionMetadata, addPngResolutionMetadata, addPngSrgbMetadata, calculateRasterTileBleed, MAX_RASTER_EXPORT_DIMENSION, MAX_RASTER_EXPORT_PIXELS } from "./utils/rasterExport.js";
 import { createCmykRasterClient } from "./utils/cmykRasterClient.js";
 import { getWorkspaceExportDimensions } from "./utils/workspaceExport.js";
 import { createSinglePageJpegPdf } from "./utils/pdfExport.js";
+import StreamingPngEncoder from "./utils/streamingPngEncoder.js";
+import mozjpegWasmUrl from "wasm-mozjpeg/mozjpeg.wasm?url";
+import { createBrowserMozjpegLoader, createStreamingJpegEncoder } from "./utils/streamingJpegEncoder.js";
 import { pushHistoryEntry, restoreObjectSnapshot, serializeObjectSnapshot } from "./utils/objectHistory.js";
 import { collectImageRefsFromObjects, collectImageRefsFromProject, convertProjectRefsToDataUrls, ensureProjectAssetsLoaded, getImageAsset, materializeProjectDataUrls, persistProjectImageAssets, probeImageAssetDimensions, projectHasEmbeddedImages, pruneImageAssets, registerImageBlob, requestPersistentImageStorage, resolveDisplayImageSource, resolveImageSource, subscribeImageDerivatives } from "./utils/imageAssetStore.js";
 import { DEFAULT_IMAGE_FILTERS, IMAGE_FILTER_PRESETS, imageFiltersToCss, normalizeImageFilters } from "./utils/imageFilters.js";
@@ -9433,21 +9436,52 @@ if (object?.gradientType === "ellipse") {
     const pageOutputHeight = workspaceSize?.pageHeight ?? (hasRequestedRasterSize ? requestedRasterHeight : printSize.height);
     const pageOffsetX = workspaceSize?.pageOffsetX ?? 0;
     const pageOffsetY = workspaceSize?.pageOffsetY ?? 0;
-    const output = document.createElement("canvas");
-    output.width = workspaceSize?.width ?? (hasRequestedRasterSize ? requestedRasterWidth : printSize.width);
-    output.height = workspaceSize?.height ?? (hasRequestedRasterSize ? requestedRasterHeight : printSize.height);
-    const context = output.getContext("2d");
     const exportBackgroundMode = getExportBackgroundMode(format, exportBackground.mode);
-    if (workspaceExport) {
-      if (exportBackgroundMode === "poster") {
-        context.fillStyle = "#747c77";
-        context.fillRect(0, 0, output.width, output.height);
-        context.save();
-        context.shadowColor = "rgba(0, 0, 0, 0.3)";
-        context.shadowBlur = Math.max(4, pageOutputWidth * 0.006);
-        context.fillStyle = "#ffffff";
-        context.fillRect(pageOffsetX, pageOffsetY, pageOutputWidth, pageOutputHeight);
-        context.restore();
+    // Production high-DPI routing: when the full-page canvas would exceed a safe
+    // threshold, route through the verified tile/streaming renderers instead of
+    // allocating one enormous full-page canvas.
+    const PRODUCTION_STREAMING_PIXEL_THRESHOLD = 16_000_000;
+    const productionStreaming = ["png", "jpg"].includes(format) && pageOutputWidth * pageOutputHeight > PRODUCTION_STREAMING_PIXEL_THRESHOLD;
+    if (productionStreaming && !exportBackground.tileW) exportBackground.tileW = 1024;
+    if (productionStreaming && !exportBackground.tileH) exportBackground.tileH = 1024;
+    const streamingJpegTestMode = Boolean(exportBackground.__streamingJpegTestMode) || productionStreaming;
+    let output = null;
+    let context = null;
+      if (!streamingJpegTestMode) {
+        output = document.createElement("canvas");
+        output.width = workspaceSize?.width ?? (hasRequestedRasterSize ? requestedRasterWidth : printSize.width);
+        output.height = workspaceSize?.height ?? (hasRequestedRasterSize ? requestedRasterHeight : printSize.height);
+        context = output.getContext("2d");
+      if (workspaceExport) {
+        if (exportBackgroundMode === "poster") {
+          context.fillStyle = "#747c77";
+          context.fillRect(0, 0, output.width, output.height);
+          context.save();
+          context.shadowColor = "rgba(0, 0, 0, 0.3)";
+          context.shadowBlur = Math.max(4, pageOutputWidth * 0.006);
+          context.fillStyle = "#ffffff";
+          context.fillRect(pageOffsetX, pageOffsetY, pageOutputWidth, pageOutputHeight);
+          context.restore();
+          if (backgroundMode === "gradient") {
+            const angle = (backgroundGradientAngle * Math.PI) / 180;
+            const radius = Math.hypot(pageOutputWidth, pageOutputHeight) / 2;
+            const gradient = context.createLinearGradient(
+              pageOffsetX + pageOutputWidth / 2 - Math.cos(angle) * radius,
+              pageOffsetY + pageOutputHeight / 2 - Math.sin(angle) * radius,
+              pageOffsetX + pageOutputWidth / 2 + Math.cos(angle) * radius,
+              pageOffsetY + pageOutputHeight / 2 + Math.sin(angle) * radius,
+            );
+            activeGradientColors.forEach((color, index) => gradient.addColorStop(index / (activeGradientColors.length - 1), color));
+            context.fillStyle = gradient;
+          } else {
+            context.fillStyle = background;
+          }
+          context.fillRect(pageOffsetX, pageOffsetY, pageOutputWidth, pageOutputHeight);
+        } else if (exportBackgroundMode === "white" || exportBackgroundMode === "custom") {
+          context.fillStyle = exportBackgroundMode === "custom" ? exportBackground.color : "#ffffff";
+          context.fillRect(0, 0, output.width, output.height);
+        }
+      } else if (exportBackgroundMode === "poster") {
         if (backgroundMode === "gradient") {
           const angle = (backgroundGradientAngle * Math.PI) / 180;
           const radius = Math.hypot(pageOutputWidth, pageOutputHeight) / 2;
@@ -9467,28 +9501,11 @@ if (object?.gradientType === "ellipse") {
         context.fillStyle = exportBackgroundMode === "custom" ? exportBackground.color : "#ffffff";
         context.fillRect(0, 0, output.width, output.height);
       }
-    } else if (exportBackgroundMode === "poster") {
-      if (backgroundMode === "gradient") {
-        const angle = (backgroundGradientAngle * Math.PI) / 180;
-        const radius = Math.hypot(pageOutputWidth, pageOutputHeight) / 2;
-        const gradient = context.createLinearGradient(
-          pageOffsetX + pageOutputWidth / 2 - Math.cos(angle) * radius,
-          pageOffsetY + pageOutputHeight / 2 - Math.sin(angle) * radius,
-          pageOffsetX + pageOutputWidth / 2 + Math.cos(angle) * radius,
-          pageOffsetY + pageOutputHeight / 2 + Math.sin(angle) * radius,
-        );
-        activeGradientColors.forEach((color, index) => gradient.addColorStop(index / (activeGradientColors.length - 1), color));
-        context.fillStyle = gradient;
-      } else {
-        context.fillStyle = background;
-      }
-      context.fillRect(pageOffsetX, pageOffsetY, pageOutputWidth, pageOutputHeight);
-    } else if (exportBackgroundMode === "white" || exportBackgroundMode === "custom") {
-      context.fillStyle = exportBackgroundMode === "custom" ? exportBackground.color : "#ffffff";
-      context.fillRect(0, 0, output.width, output.height);
     }
     const scaleX = pageOutputWidth / canvasRef.current.clientWidth;
     const scaleY = pageOutputHeight / canvasRef.current.clientHeight;
+    const minimumTileBleed = exportBackground.bleed == null ? (productionStreaming ? 8 : 0) : exportBackground.bleed;
+    const tileBleed = calculateRasterTileBleed(outputObjects, scaleX, scaleY, minimumTileBleed, pageOutputWidth, pageOutputHeight, workspaceExport);
     const pendingBackground = exportBackgroundMode === "poster" && activeBackgroundImage
       ? new Promise((resolve) => {
           const image = new Image();
@@ -9519,8 +9536,114 @@ if (object?.gradientType === "ellipse") {
     const fontLoads = outputObjects.filter((object) => object.type === "text").map((object) => {
       const font = `${object.italic ? "italic " : ""}${object.fontWeight ?? (object.bold ? 700 : 400)} ${object.fontSize * scaleX}px ${resolveTextFontFamily(object.fontFamily)}`;
       return document.fonts.load(font, object.text).catch(() => []);
-  });
+    });
+    let pngChunks = null;
     Promise.all([pendingBackground, ...images, ...textFillImages, ...fontLoads]).then(async ([loadedBackground, ...loadedAssets]) => {
+      const groupClipMap = new Map();
+      for (const obj of objects) {
+        if (obj.type === "group" && obj.clip && obj.children) groupClipMap.set(obj.id, obj);
+      }
+      if ((exportBackground.__streamingPngTestMode || productionStreaming) && format === "png") {
+        await renderExportTilesStreamingPng({
+          outputObjects,
+          loadedImages: loadedAssets.slice(0, images.length),
+          loadedTextFillImages: loadedAssets.slice(images.length, images.length + textFillImages.length),
+          groupClipMap,
+          pageOffsetX,
+          pageOutputWidth,
+          pageOutputHeight,
+          scaleX,
+          scaleY,
+          canvasRef,
+          outputWidth: pageOutputWidth,
+          outputHeight: pageOutputHeight,
+          tileW: exportBackground.tileW,
+          tileH: exportBackground.tileH,
+          bleed: tileBleed,
+          dpi: Number(exportBackground.dpi) || printDpi,
+          exportBackground,
+          backgroundMode,
+          backgroundGradientAngle,
+          activeBackgroundImage,
+          activeGradientColors,
+          backgroundOverlayEnabled,
+          backgroundOverlayOpacity,
+          workspaceExport,
+          loadedBackground,
+          onChunk: (chunk) => {
+            if (!pngChunks) pngChunks = [];
+            pngChunks.push(chunk);
+          },
+        });
+        const blob = new Blob(pngChunks, { type: "image/png" });
+        const safeName = (templateName || "qadri-poster").trim().replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "qadri-poster";
+        const link = document.createElement("a");
+        const url = URL.createObjectURL(blob);
+        link.download = `${safeName}.png`;
+        link.href = url;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        if (typeof exportBackground.onComplete === "function") exportBackground.onComplete({ size: blob.size, format: "png", colorMode: "rgb" });
+        return;
+      }
+      if ((exportBackground.__streamingJpegTestMode || productionStreaming) && format === "jpg") {
+        const jpegColorMode = exportBackground.colorMode === "cmyk" ? "cmyk" : "rgb";
+        const jpegQuality = Math.round((Number.isFinite(Number(exportBackground.quality)) ? Number(exportBackground.quality) : getJpegQuality(exportBackground.qualityKey)) * 100);
+        const profileRecord = jpegColorMode === "cmyk" ? await readIccProfile(exportBackground.profileId) : null;
+        if (jpegColorMode === "cmyk" && !profileRecord?.bytes) throw new Error("The selected CMYK ICC profile is unavailable. Import it again in Page Setup.");
+        const jpegGroupClipMap = new Map();
+        for (const obj of objects) {
+          if (obj.type === "group" && obj.clip && obj.children) jpegGroupClipMap.set(obj.id, obj);
+        }
+        const jpegBytes = await renderExportTilesStreamingJpeg({
+          outputObjects,
+          loadedImages: loadedAssets.slice(0, images.length),
+          loadedTextFillImages: loadedAssets.slice(images.length, images.length + textFillImages.length),
+          groupClipMap: jpegGroupClipMap,
+          pageOffsetX,
+          pageOutputWidth,
+          pageOutputHeight,
+          scaleX,
+          scaleY,
+          canvasRef,
+          outputWidth: pageOutputWidth,
+          outputHeight: pageOutputHeight,
+          tileW: exportBackground.tileW,
+          tileH: exportBackground.tileH,
+          bleed: tileBleed,
+          exportBackground,
+          backgroundMode,
+          backgroundGradientAngle,
+          activeBackgroundImage,
+          activeGradientColors,
+          backgroundOverlayEnabled,
+          backgroundOverlayOpacity,
+          workspaceExport,
+          loadedBackground,
+          colorMode: jpegColorMode,
+          quality: jpegQuality,
+          renderingIntent: exportBackground.renderingIntent,
+          blackPointCompensation: exportBackground.blackPointCompensation !== false,
+          cmykClient: jpegColorMode === "cmyk" ? await getCmykRasterClient() : null,
+          profileBytes: profileRecord?.bytes ?? null,
+        });
+        let finalBytes = addJpegResolutionMetadata(jpegBytes, Number(exportBackground.dpi) || printDpi);
+        if (jpegColorMode === "cmyk") finalBytes = addJpegIccProfile(finalBytes, profileRecord.bytes);
+        const blob = new Blob([finalBytes], { type: "image/jpeg" });
+        const safeName = (templateName || "qadri-poster").trim().replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "qadri-poster";
+        const link = document.createElement("a");
+        const url = URL.createObjectURL(blob);
+        link.download = `${safeName}.jpg`;
+        link.href = url;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        if (typeof exportBackground.onComplete === "function") exportBackground.onComplete({ size: blob.size, format: "jpg", colorMode: jpegColorMode });
+        return;
+      }
       const loadedImages = loadedAssets.slice(0, images.length);
       const loadedTextFillImages = loadedAssets.slice(images.length, images.length + textFillImages.length);
       if (loadedBackground) {
@@ -9543,13 +9666,25 @@ if (object?.gradientType === "ellipse") {
       context.beginPath();
       context.rect(workspaceExport ? 0 : pageOffsetX, workspaceExport ? 0 : pageOffsetY, workspaceExport ? output.width : pageOutputWidth, workspaceExport ? output.height : pageOutputHeight);
       context.clip();
-      const groupClipMap = new Map();
-      for (const obj of objects) {
-        if (obj.type === "group" && obj.clip && obj.children) {
-          groupClipMap.set(obj.id, obj);
-        }
-      }
-      outputObjects.forEach((object) => {
+      function renderExportObject(object, {
+        posterContext,
+        outputObjects,
+        loadedImages,
+        loadedTextFillImages,
+        groupClipMap,
+        pageOffsetX,
+        pageOutputWidth,
+        pageOutputHeight,
+        scaleX,
+        scaleY,
+        canvasRef,
+        output,
+        tileOriginX = 0,
+        tileOriginY = 0,
+        tileWidth = output.width,
+        tileHeight = output.height,
+        bleed = 0,
+      }) {
         if (object.type === "image" && object.powerClipContainerId) {
           const clipContainer = outputObjects.find((item) => item.id === object.powerClipContainerId);
           if (clipContainer?.powerClipImageId === object.id) return;
@@ -9559,12 +9694,14 @@ if (object?.gradientType === "ellipse") {
         const needsLayer = (object.opacity ?? 100) < 100 || masks.length > 0 || (object.type === "image" && object.alphaMask?.paths?.length) || hasImageEffects;
         const objectLayer = needsLayer ? document.createElement("canvas") : null;
         if (objectLayer) {
-          objectLayer.width = output.width;
-          objectLayer.height = output.height;
+          const layerW = bleed ? Math.ceil(tileWidth) + 2 * bleed : Math.ceil(output.width);
+          const layerH = bleed ? Math.ceil(tileHeight) + 2 * bleed : Math.ceil(output.height);
+          objectLayer.width = layerW;
+          objectLayer.height = layerH;
         }
         const context = objectLayer ? objectLayer.getContext("2d") : posterContext;
-        const x = pageOffsetX + (object.x / 100) * pageOutputWidth;
-        const y = pageOffsetY + (object.y / 100) * pageOutputHeight;
+        const x = pageOffsetX + (object.x / 100) * pageOutputWidth - tileOriginX + bleed;
+        const y = pageOffsetY + (object.y / 100) * pageOutputHeight - tileOriginY + bleed;
         if (object.type === "text") {
           const previewText = [...canvasRef.current.querySelectorAll(".canvas-text")]
             .find((element) => element.dataset.objectId === String(object.id));
@@ -9876,7 +10013,480 @@ if (object?.gradientType === "ellipse") {
           posterContext.drawImage(objectLayer, 0, 0);
           posterContext.restore();
         }
-      });
+      }
+      function renderExportTiles(tileConfig) {
+        const { tileW, tileH, bleed } = tileConfig;
+        const cols = Math.ceil(output.width / tileW);
+        const rows = Math.ceil(output.height / tileH);
+        for (let row = 0; row < rows; row += 1) {
+          for (let col = 0; col < cols; col += 1) {
+            const tileOriginX = col * tileW;
+            const tileOriginY = row * tileH;
+            const actualTileW = Math.min(tileW, output.width - tileOriginX);
+            const actualTileH = Math.min(tileH, output.height - tileOriginY);
+            const tileCanvas = document.createElement("canvas");
+            tileCanvas.width = Math.max(1, Math.ceil(actualTileW) + 2 * bleed);
+            tileCanvas.height = Math.max(1, Math.ceil(actualTileH) + 2 * bleed);
+            const tileCtx = tileCanvas.getContext("2d");
+            outputObjects.forEach((object) => renderExportObject(object, {
+              posterContext: tileCtx,
+              outputObjects,
+              loadedImages,
+              loadedTextFillImages,
+              groupClipMap,
+              pageOffsetX,
+              pageOutputWidth,
+              pageOutputHeight,
+              scaleX,
+              scaleY,
+              canvasRef,
+              output,
+              tileOriginX,
+              tileOriginY,
+              tileWidth: actualTileW,
+              tileHeight: actualTileH,
+              bleed,
+            }));
+            context.drawImage(
+              tileCanvas,
+              bleed, bleed, actualTileW, actualTileH,
+              tileOriginX, tileOriginY, actualTileW, actualTileH
+            );
+          }
+        }
+      }
+      function renderExportTilesStreamingPng({
+        outputObjects,
+        loadedImages,
+        loadedTextFillImages,
+        groupClipMap,
+        pageOffsetX,
+        pageOutputWidth,
+        pageOutputHeight,
+        scaleX,
+        scaleY,
+        canvasRef,
+        outputWidth,
+        outputHeight,
+        tileW,
+        tileH,
+        bleed,
+        dpi,
+        exportBackground,
+          backgroundMode,
+          backgroundGradientAngle,
+          activeGradientColors,
+        backgroundOverlayEnabled,
+        backgroundOverlayOpacity,
+        workspaceExport,
+        loadedBackground,
+        onChunk,
+      }) {
+        const encoder = new StreamingPngEncoder({
+          width: outputWidth,
+          height: outputHeight,
+          dpi,
+          onChunk,
+        });
+
+        const cols = Math.ceil(outputWidth / tileW);
+        const rows = Math.ceil(outputHeight / tileH);
+
+        function drawTileBackground(ctx, tileCanvasW, tileCanvasH, originX, originY, actualTileW, actualTileH, bleed) {
+          const exportBgMode = getExportBackgroundMode("png", exportBackground.mode);
+          // Fill the bleed area first (transparent outside the page)
+          ctx.fillStyle = "transparent";
+          ctx.fillRect(0, 0, tileCanvasW, tileCanvasH);
+          if (workspaceExport) {
+            // Gray pasteboard around the page
+            ctx.fillStyle = "#747c77";
+            ctx.fillRect(0, 0, tileCanvasW, tileCanvasH);
+            // Shadowed white page rect
+            ctx.save();
+            ctx.shadowColor = "rgba(0, 0, 0, 0.3)";
+            ctx.shadowBlur = Math.max(4, pageOutputWidth * 0.006);
+            ctx.fillStyle = "#ffffff";
+              const pageTileX = Math.max(0, pageOffsetX - originX + bleed);
+              const pageTileY = Math.max(0, pageOffsetY - originY + bleed);
+              const pageTileRight = Math.min(tileCanvasW, pageOffsetX + pageOutputWidth - originX + bleed);
+              const pageTileBottom = Math.min(tileCanvasH, pageOffsetY + pageOutputHeight - originY + bleed);
+              const pageTileW = Math.max(0, pageTileRight - pageTileX);
+              const pageTileH = Math.max(0, pageTileBottom - pageTileY);
+            if (pageTileW > 0 && pageTileH > 0) {
+              ctx.fillRect(pageTileX, pageTileY, pageTileW, pageTileH);
+            }
+            ctx.restore();
+            if (backgroundMode === "gradient" && pageTileW > 0 && pageTileH > 0) {
+              const angle = (backgroundGradientAngle * Math.PI) / 180;
+              const radius = Math.hypot(pageOutputWidth, pageOutputHeight) / 2;
+              const gradient = ctx.createLinearGradient(
+                pageOffsetX - originX + pageOutputWidth / 2 - Math.cos(angle) * radius + bleed,
+                pageOffsetY - originY + pageOutputHeight / 2 - Math.sin(angle) * radius + bleed,
+                pageOffsetX - originX + pageOutputWidth / 2 + Math.cos(angle) * radius + bleed,
+                pageOffsetY - originY + pageOutputHeight / 2 + Math.sin(angle) * radius + bleed,
+              );
+              activeGradientColors.forEach((color, index) => gradient.addColorStop(index / (activeGradientColors.length - 1), color));
+              ctx.fillStyle = gradient;
+              ctx.fillRect(pageTileX, pageTileY, pageTileW, pageTileH);
+            } else if (backgroundMode !== "gradient" && pageTileW > 0 && pageTileH > 0) {
+              ctx.fillStyle = backgroundMode === "custom" ? exportBackground.color : "#ffffff";
+              ctx.fillRect(pageTileX, pageTileY, pageTileW, pageTileH);
+            }
+          } else {
+            if (exportBgMode === "poster") {
+              if (backgroundMode === "gradient") {
+                const angle = (backgroundGradientAngle * Math.PI) / 180;
+                const radius = Math.hypot(pageOutputWidth, pageOutputHeight) / 2;
+                const gradient = ctx.createLinearGradient(
+                  pageOffsetX - originX + pageOutputWidth / 2 - Math.cos(angle) * radius + bleed,
+                  pageOffsetY - originY + pageOutputHeight / 2 - Math.sin(angle) * radius + bleed,
+                  pageOffsetX - originX + pageOutputWidth / 2 + Math.cos(angle) * radius + bleed,
+                  pageOffsetY - originY + pageOutputHeight / 2 + Math.sin(angle) * radius + bleed,
+                );
+                activeGradientColors.forEach((color, index) => gradient.addColorStop(index / (activeGradientColors.length - 1), color));
+                ctx.fillStyle = gradient;
+              } else {
+                ctx.fillStyle = background;
+              }
+              const pageTileX = pageOffsetX - originX + bleed;
+              const pageTileY = pageOffsetY - originY + bleed;
+              const pageTileW = Math.max(0, Math.min(actualTileW, pageOutputWidth) - (pageOffsetX - originX));
+              const pageTileH = Math.max(0, Math.min(actualTileH, pageOutputHeight) - (pageOffsetY - originY));
+              if (pageTileW > 0 && pageTileH > 0) {
+                ctx.fillRect(pageTileX, pageTileY, pageTileW, pageTileH);
+              }
+            } else if (exportBgMode === "white" || exportBgMode === "custom") {
+              ctx.fillStyle = exportBgMode === "custom" ? exportBackground.color : "#ffffff";
+              ctx.fillRect(0, 0, tileCanvasW, tileCanvasH);
+            }
+          }
+          if (loadedBackground) {
+            const coverScale = Math.max(pageOutputWidth / loadedBackground.width, pageOutputHeight / loadedBackground.height);
+            const coverW = loadedBackground.width * coverScale;
+            const coverH = loadedBackground.height * coverScale;
+            const bgX = pageOffsetX - originX + (pageOutputWidth - coverW) / 2 + bleed;
+            const bgY = pageOffsetY - originY + (pageOutputHeight - coverH) / 2 + bleed;
+            ctx.save();
+            ctx.beginPath();
+            const pageTileX = pageOffsetX - originX + bleed;
+            const pageTileY = pageOffsetY - originY + bleed;
+            const pageTileW = Math.max(0, Math.min(actualTileW, pageOutputWidth) - (pageOffsetX - originX));
+            const pageTileH = Math.max(0, Math.min(actualTileH, pageOutputHeight) - (pageOffsetY - originY));
+            if (pageTileW > 0 && pageTileH > 0) {
+              ctx.rect(pageTileX, pageTileY, pageTileW, pageTileH);
+              ctx.clip();
+              ctx.drawImage(loadedBackground, bgX, bgY, coverW, coverH);
+            }
+            ctx.restore();
+          }
+          if (exportBgMode === "poster" && backgroundOverlayEnabled && pageOutputWidth > 0 && pageOutputHeight > 0) {
+            ctx.fillStyle = `rgba(0, 0, 0, ${backgroundOverlayOpacity / 100})`;
+            const pageTileX = pageOffsetX - originX + bleed;
+            const pageTileY = pageOffsetY - originY + bleed;
+            const pageTileW = Math.max(0, Math.min(actualTileW, pageOutputWidth) - (pageOffsetX - originX));
+            const pageTileH = Math.max(0, Math.min(actualTileH, pageOutputHeight) - (pageOffsetY - originY));
+            if (pageTileW > 0 && pageTileH > 0) {
+              ctx.fillRect(pageTileX, pageTileY, pageTileW, pageTileH);
+            }
+          }
+        }
+
+        for (let bandRow = 0; bandRow < rows; bandRow += 1) {
+          const bandOriginY = bandRow * tileH;
+          const bandActualH = Math.min(tileH, outputHeight - bandOriginY);
+
+          const bandTiles = [];
+          for (let col = 0; col < cols; col += 1) {
+            const tileOriginX = col * tileW;
+            const actualTileW = Math.min(tileW, outputWidth - tileOriginX);
+            const tileCanvas = document.createElement("canvas");
+            tileCanvas.width = Math.max(1, Math.ceil(actualTileW) + 2 * bleed);
+            tileCanvas.height = Math.max(1, Math.ceil(bandActualH) + 2 * bleed);
+            const tileCtx = tileCanvas.getContext("2d");
+
+            drawTileBackground(tileCtx, tileCanvas.width, tileCanvas.height,
+              tileOriginX, bandOriginY, actualTileW, bandActualH, bleed);
+
+            outputObjects.forEach((object) => renderExportObject(object, {
+              posterContext: tileCtx,
+              outputObjects,
+              loadedImages,
+              loadedTextFillImages,
+              groupClipMap,
+              pageOffsetX,
+              pageOutputWidth,
+              pageOutputHeight,
+              scaleX,
+              scaleY,
+              canvasRef,
+              output: { width: actualTileW, height: bandActualH },
+              tileOriginX,
+              tileOriginY: bandOriginY,
+              tileWidth: actualTileW,
+              tileHeight: bandActualH,
+              bleed,
+            }));
+
+            bandTiles.push({ ctx: tileCtx, actualW: actualTileW, originX: tileOriginX });
+          }
+
+          for (let localRow = 0; localRow < bandActualH; localRow += 1) {
+            const scanline = new Uint8ClampedArray(outputWidth * 4);
+            let offset = 0;
+            for (const { ctx, actualW } of bandTiles) {
+              const rowData = ctx.getImageData(bleed, bleed + localRow, actualW, 1).data;
+              scanline.set(rowData, offset);
+              offset += actualW * 4;
+            }
+            encoder.addScanline(new Uint8Array(scanline));
+          }
+
+          bandTiles.length = 0;
+        }
+
+        encoder.finish();
+      }
+
+      async function renderExportTilesStreamingJpeg({
+        outputObjects,
+        loadedImages,
+        loadedTextFillImages,
+        groupClipMap,
+        pageOffsetX,
+        pageOutputWidth,
+        pageOutputHeight,
+        scaleX,
+        scaleY,
+        canvasRef,
+        outputWidth,
+        outputHeight,
+        tileW,
+        tileH,
+        bleed,
+        exportBackground,
+        backgroundMode,
+        backgroundGradientAngle,
+        activeGradientColors,
+        backgroundOverlayEnabled,
+        backgroundOverlayOpacity,
+        workspaceExport,
+        loadedBackground,
+        colorMode,
+        quality,
+        renderingIntent,
+        blackPointCompensation,
+        cmykClient,
+        profileBytes,
+      }) {
+        const encoder = await createStreamingJpegEncoder({
+          width: outputWidth,
+          height: outputHeight,
+          quality,
+          colorSpace: colorMode,
+          loadMozjpeg: createBrowserMozjpegLoader(mozjpegWasmUrl),
+        });
+
+        const cols = Math.ceil(outputWidth / tileW);
+        const rows = Math.ceil(outputHeight / tileH);
+
+        function drawTileBackground(ctx, tileCanvasW, tileCanvasH, originX, originY, actualTileW, actualTileH, bleed) {
+          const exportBgMode = getExportBackgroundMode("jpg", exportBackground.mode);
+          ctx.fillStyle = "transparent";
+          ctx.fillRect(0, 0, tileCanvasW, tileCanvasH);
+          if (workspaceExport) {
+            ctx.fillStyle = "#747c77";
+            ctx.fillRect(0, 0, tileCanvasW, tileCanvasH);
+            ctx.save();
+            ctx.shadowColor = "rgba(0, 0, 0, 0.3)";
+            ctx.shadowBlur = Math.max(4, pageOutputWidth * 0.006);
+            ctx.fillStyle = "#ffffff";
+            const pageTileX = Math.max(0, pageOffsetX - originX + bleed);
+            const pageTileY = Math.max(0, pageOffsetY - originY + bleed);
+            const pageTileRight = Math.min(tileCanvasW, pageOffsetX + pageOutputWidth - originX + bleed);
+            const pageTileBottom = Math.min(tileCanvasH, pageOffsetY + pageOutputHeight - originY + bleed);
+            const pageTileW = Math.max(0, pageTileRight - pageTileX);
+            const pageTileH = Math.max(0, pageTileBottom - pageTileY);
+            if (pageTileW > 0 && pageTileH > 0) ctx.fillRect(pageTileX, pageTileY, pageTileW, pageTileH);
+            ctx.restore();
+            if (backgroundMode === "gradient" && pageTileW > 0 && pageTileH > 0) {
+              const angle = (backgroundGradientAngle * Math.PI) / 180;
+              const radius = Math.hypot(pageOutputWidth, pageOutputHeight) / 2;
+              const gradient = ctx.createLinearGradient(
+                pageTileX + pageTileW / 2 - Math.cos(angle) * radius,
+                pageTileY + pageTileH / 2 - Math.sin(angle) * radius,
+                pageTileX + pageTileW / 2 + Math.cos(angle) * radius,
+                pageTileY + pageTileH / 2 + Math.sin(angle) * radius,
+              );
+              activeGradientColors.forEach((color, index) => gradient.addColorStop(index / (activeGradientColors.length - 1), color));
+              ctx.fillStyle = gradient;
+              ctx.fillRect(pageTileX, pageTileY, pageTileW, pageTileH);
+            } else if (backgroundMode !== "gradient" && pageTileW > 0 && pageTileH > 0) {
+              ctx.fillStyle = backgroundMode === "custom" ? exportBackground.color : "#ffffff";
+              ctx.fillRect(pageTileX, pageTileY, pageTileW, pageTileH);
+            }
+          } else {
+            if (exportBgMode === "poster") {
+              if (backgroundMode === "gradient") {
+                const angle = (backgroundGradientAngle * Math.PI) / 180;
+                const radius = Math.hypot(pageOutputWidth, pageOutputHeight) / 2;
+                const gradient = ctx.createLinearGradient(
+                  pageOffsetX - originX + pageOutputWidth / 2 - Math.cos(angle) * radius + bleed,
+                  pageOffsetY - originY + pageOutputHeight / 2 - Math.sin(angle) * radius + bleed,
+                  pageOffsetX - originX + pageOutputWidth / 2 + Math.cos(angle) * radius + bleed,
+                  pageOffsetY - originY + pageOutputHeight / 2 + Math.sin(angle) * radius + bleed,
+                );
+                activeGradientColors.forEach((color, index) => gradient.addColorStop(index / (activeGradientColors.length - 1), color));
+                ctx.fillStyle = gradient;
+              } else {
+                ctx.fillStyle = background;
+              }
+              const pageTileX = pageOffsetX - originX + bleed;
+              const pageTileY = pageOffsetY - originY + bleed;
+              const pageTileW = Math.max(0, Math.min(actualTileW, pageOutputWidth) - (pageOffsetX - originX));
+              const pageTileH = Math.max(0, Math.min(actualTileH, pageOutputHeight) - (pageOffsetY - originY));
+              if (pageTileW > 0 && pageTileH > 0) ctx.fillRect(pageTileX, pageTileY, pageTileW, pageTileH);
+            } else if (exportBgMode === "white" || exportBgMode === "custom") {
+              ctx.fillStyle = exportBgMode === "custom" ? exportBackground.color : "#ffffff";
+              ctx.fillRect(0, 0, tileCanvasW, tileCanvasH);
+            }
+          }
+          if (loadedBackground) {
+            const coverScale = Math.max(pageOutputWidth / loadedBackground.width, pageOutputHeight / loadedBackground.height);
+            const coverW = loadedBackground.width * coverScale;
+            const coverH = loadedBackground.height * coverScale;
+            const bgX = pageOffsetX - originX + (pageOutputWidth - coverW) / 2 + bleed;
+            const bgY = pageOffsetY - originY + (pageOutputHeight - coverH) / 2 + bleed;
+            ctx.save();
+            ctx.beginPath();
+            const pageTileX = pageOffsetX - originX + bleed;
+            const pageTileY = pageOffsetY - originY + bleed;
+            const pageTileW = Math.max(0, Math.min(actualTileW, pageOutputWidth) - (pageOffsetX - originX));
+            const pageTileH = Math.max(0, Math.min(actualTileH, pageOutputHeight) - (pageOffsetY - originY));
+            if (pageTileW > 0 && pageTileH > 0) {
+              ctx.rect(pageTileX, pageTileY, pageTileW, pageTileH);
+              ctx.clip();
+              ctx.drawImage(loadedBackground, bgX, bgY, coverW, coverH);
+            }
+            ctx.restore();
+          }
+          if (exportBgMode === "poster" && backgroundOverlayEnabled && pageOutputWidth > 0 && pageOutputHeight > 0) {
+            ctx.fillStyle = `rgba(0, 0, 0, ${backgroundOverlayOpacity / 100})`;
+            const pageTileX = pageOffsetX - originX + bleed;
+            const pageTileY = pageOffsetY - originY + bleed;
+            const pageTileW = Math.max(0, Math.min(actualTileW, pageOutputWidth) - (pageOffsetX - originX));
+            const pageTileH = Math.max(0, Math.min(actualTileH, pageOutputHeight) - (pageOffsetY - originY));
+            if (pageTileW > 0 && pageTileH > 0) ctx.fillRect(pageTileX, pageTileY, pageTileW, pageTileH);
+          }
+        }
+
+        for (let bandRow = 0; bandRow < rows; bandRow += 1) {
+          const bandOriginY = bandRow * tileH;
+          const bandActualH = Math.min(tileH, outputHeight - bandOriginY);
+
+          const bandTiles = [];
+          for (let col = 0; col < cols; col += 1) {
+            const tileOriginX = col * tileW;
+            const actualTileW = Math.min(tileW, outputWidth - tileOriginX);
+            const tileCanvas = document.createElement("canvas");
+            tileCanvas.width = Math.max(1, Math.ceil(actualTileW) + 2 * bleed);
+            tileCanvas.height = Math.max(1, Math.ceil(bandActualH) + 2 * bleed);
+            const tileCtx = tileCanvas.getContext("2d");
+
+            drawTileBackground(tileCtx, tileCanvas.width, tileCanvas.height, tileOriginX, bandOriginY, actualTileW, bandActualH, bleed);
+
+            outputObjects.forEach((object) => renderExportObject(object, {
+              posterContext: tileCtx,
+              outputObjects,
+              loadedImages,
+              loadedTextFillImages,
+              groupClipMap,
+              pageOffsetX,
+              pageOutputWidth,
+              pageOutputHeight,
+              scaleX,
+              scaleY,
+              canvasRef,
+              output: { width: actualTileW, height: bandActualH },
+              tileOriginX,
+              tileOriginY: bandOriginY,
+              tileWidth: actualTileW,
+              tileHeight: bandActualH,
+              bleed,
+            }));
+
+            bandTiles.push({ ctx: tileCtx, actualW: actualTileW, originX: tileOriginX });
+          }
+
+          if (colorMode === "cmyk") {
+            const rgbaBand = new Uint8ClampedArray(outputWidth * bandActualH * 4);
+            for (let localRow = 0; localRow < bandActualH; localRow += 1) {
+              let offset = localRow * outputWidth * 4;
+              for (const { ctx, actualW } of bandTiles) {
+                const rowData = ctx.getImageData(bleed, bleed + localRow, actualW, 1).data;
+                rgbaBand.set(rowData, offset);
+                offset += actualW * 4;
+              }
+            }
+            for (let index = 3; index < rgbaBand.length; index += 4) {
+              if (rgbaBand[index] !== 255) throw new Error("CMYK JPEG export requires an opaque raster. Enable a matte background and retry.");
+            }
+            const rgbBand = new Uint8Array(outputWidth * bandActualH * 3);
+            for (let pixel = 0, from = 0, to = 0; pixel < outputWidth * bandActualH; pixel += 1, from += 4, to += 3) {
+              rgbBand[to] = rgbaBand[from];
+              rgbBand[to + 1] = rgbaBand[from + 1];
+              rgbBand[to + 2] = rgbaBand[from + 2];
+            }
+            const result = await cmykClient.request("transform-cmyk-strip", {
+              bytes: profileBytes,
+              rgb: rgbBand,
+              renderingIntent,
+              blackPointCompensation,
+            }, [rgbBand.buffer]);
+            const cmykBand = new Uint8Array(result.cmyk);
+            for (let localRow = 0; localRow < bandActualH; localRow += 1) {
+              encoder.addScanline(cmykBand.subarray(localRow * outputWidth * 4, (localRow + 1) * outputWidth * 4));
+            }
+          } else {
+            for (let localRow = 0; localRow < bandActualH; localRow += 1) {
+              const scanline = new Uint8Array(outputWidth * 3);
+              let offset = 0;
+              for (const { ctx, actualW } of bandTiles) {
+                const rowData = ctx.getImageData(bleed, bleed + localRow, actualW, 1).data;
+                for (let x = 0; x < actualW; x += 1) {
+                  scanline[offset] = rowData[x * 4];
+                  scanline[offset + 1] = rowData[x * 4 + 1];
+                  scanline[offset + 2] = rowData[x * 4 + 2];
+                  offset += 3;
+                }
+              }
+              encoder.addScanline(scanline);
+            }
+          }
+
+          bandTiles.length = 0;
+        }
+
+        return encoder.finish();
+      }
+
+    if (exportBackground.__tileTestMode) {
+        renderExportTiles({ tileW: exportBackground.tileW, tileH: exportBackground.tileH, bleed: tileBleed });
+      } else {
+        outputObjects.forEach((object) => renderExportObject(object, {
+          posterContext: context,
+          outputObjects,
+          loadedImages,
+          loadedTextFillImages,
+          groupClipMap,
+          pageOffsetX,
+          pageOutputWidth,
+          pageOutputHeight,
+          scaleX,
+          scaleY,
+          canvasRef,
+          output,
+        }));
+      }
       posterContext.restore();
       if (workspaceExport) {
         context.save();
@@ -9976,6 +10586,8 @@ if (object?.gradientType === "ellipse") {
       }
     });
   }
+
+  if (import.meta.env.DEV && typeof window !== "undefined") window.__qpm_downloadPoster = downloadPoster;
 
   function buildPowerClipOverlay(container, content, editing) {
     const corners = powerClipImageCorners(content).map((corner) => powerClipPointToContainerLocal(container, corner.x, corner.y));

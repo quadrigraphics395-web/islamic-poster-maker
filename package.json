@@ -58,6 +58,7 @@
     "@fontsource/tajawal": "^5.3.0",
     "@fontsource/tiro-devanagari-hindi": "^5.3.0",
     "lcms-wasm": "1.0.4",
+    "pako": "^3.0.3",
     "paper": "^0.17.0",
     "polygon-clipping": "^0.15.7",
     "react": "^19.2.8",

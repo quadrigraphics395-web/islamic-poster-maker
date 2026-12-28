@@ -168,7 +168,8 @@ test("raster export dialog previews artwork, switches format controls, converts 
   await expect(dialog.locator(".export-preview-heading span")).toContainText("1654 × 2340 px");
   await dpiInput.fill("900");
   await expect(dpiInput).toHaveValue("900");
-  await expect(dialog.getByRole("alert")).toContainText("processing layers");
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Export PNG", exact: true })).toBeEnabled();
   await dpiInput.fill("200");
 
   const exportButton = dialog.getByRole("button", { name: "Export PNG", exact: true });
@@ -215,7 +216,7 @@ test("raster export dialog previews artwork, switches format controls, converts 
   await expect(width).toHaveValue(documentWidth);
   await width.fill("20");
   await dialog.getByRole("spinbutton", { name: "Export resolution DPI" }).fill("600");
-  await expect(dialog.getByRole("alert")).toContainText("full canvas and processing layers");
+  await expect(dialog.getByRole("alert")).toContainText("pixels exceeds the 200,000,000 pixel memory guard");
   await expect(dialog.getByRole("button", { name: "Export PNG", exact: true })).toBeDisabled();
   await width.fill(documentWidth);
   await dialog.getByRole("spinbutton", { name: "Export resolution DPI" }).fill("300");

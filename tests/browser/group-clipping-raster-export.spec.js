@@ -122,6 +122,40 @@ test("PNG export applies the stored Group Clipping bounds to grouped artwork", a
   expect(alphaAt(65, 50)).toBe(0);
   expect(alphaAt(50, 35)).toBe(0);
   expect(alphaAt(50, 65)).toBe(0);
+
+  const streamedWidth = 596;
+  const streamedHeight = 842;
+  const streamedPath = testInfo.outputPath("group-clipping-streaming-72dpi.png");
+  const streamedDownloadPromise = page.waitForEvent("download");
+  const streamedCompletePromise = page.evaluate((settings) => new Promise((resolve, reject) => {
+    window.__qpm_downloadPoster("png", {
+      ...settings,
+      __streamingPngTestMode: true,
+      tileW: 128,
+      tileH: 128,
+      bleed: 8,
+      onComplete: resolve,
+    }, null, (error) => reject(new Error(error.message)));
+  }), { pixelWidth: streamedWidth, pixelHeight: streamedHeight, dpi: 72, mode: "transparent", scope: "page" });
+  const streamedDownload = await streamedDownloadPromise;
+  expect((await streamedCompletePromise).format).toBe("png");
+  await streamedDownload.saveAs(streamedPath);
+  const streamedBytes = await fs.readFile(streamedPath);
+  const streamed = await sharp(streamedBytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  expect(streamed.info.width).toBe(streamedWidth);
+  expect(streamed.info.height).toBe(streamedHeight);
+  const centerOffset = (Math.round(streamed.info.height * 0.5) * streamed.info.width + Math.round(streamed.info.width * 0.5)) * streamed.info.channels;
+  expect(streamed.data[centerOffset + 1]).toBeGreaterThan(120);
+  const streamedAlphaAt = (xPercent, yPercent) => {
+    const x = Math.round(streamed.info.width * xPercent / 100);
+    const y = Math.round(streamed.info.height * yPercent / 100);
+    return streamed.data[(y * streamed.info.width + x) * streamed.info.channels + 3];
+  };
+  expect(streamedAlphaAt(50, 50)).toBe(255);
+  expect(streamedAlphaAt(35, 50)).toBe(0);
+  expect(streamedAlphaAt(65, 50)).toBe(0);
+  expect(streamedAlphaAt(50, 35)).toBe(0);
+  expect(streamedAlphaAt(50, 65)).toBe(0);
 });
 
 test("actual PNG/JPEG export preserves image, shape, text and grouped document geometry", async ({ page }, testInfo) => {

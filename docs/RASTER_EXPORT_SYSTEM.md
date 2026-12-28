@@ -68,7 +68,106 @@ Actual downloaded output was verified in desktop Edge by exporting through the e
 
 Downloaded PNG regression cases cover image-only, image plus shape, image plus text, image plus shape plus text, and the same mixed content inside a group. A downloaded JPEG is also checked for the mixed composition. Byte dimensions are compared with the entered physical page size and requested DPI.
 
+## Coordinate transform model (existing renderer behavior)
+
+This section documents the existing full-canvas renderer's coordinate and transform behavior before Phase 1 extraction. It describes existing behavior only; it is not a specification of new behavior.
+
+### Document-space to output-pixel mapping
+
+Object position is stored in page-relative fraction coordinates (`object.x`, `object.y` in thousandths, i.e. /100). Object size is stored in the same fraction space (`object.width`, `object.height` /100). For a target page output size in pixels (`pageOutputWidth`, `pageOutputHeight`) and optional page offset (`pageOffsetX`, `pageOffsetY`):
+
+- Object pixel origin: `x = pageOffsetX + (object.x / 100) * pageOutputWidth`, `y = pageOffsetY + (object.y / 100) * pageOutputHeight`
+- Object pixel size: `width = (object.width / 100) * pageOutputWidth`, `height = (object.height / 100) * pageOutputHeight`
+
+These pixel values are computed in `downloadPoster` and passed into each object's draw path. The full output canvas is sized to `pageOutputWidth × pageOutputHeight` (plus workspace expansion for workspace scope) and there is no separate normalized device coordinate space beyond this page output.
+
+### Scale factors
+
+Two scale factors are derived from output vs. screen dimensions:
+
+- `scaleX = pageOutputWidth / canvasRef.current.clientWidth`
+- `scaleY = pageOutputHeight / canvasRef.current.clientHeight`
+
+These are applied directly to properties whose stored value is in screen/CSS pixels:
+
+- Text font size: `object.fontSize * scaleX` px
+- Text letter spacing: `(object.letterSpacing ?? 0) * scaleX` px
+- Text word spacing: `(object.wordSpacing ?? 0) * scaleX` px
+- Text shadow blur/offset: `blur * scaleX`, `offsetX * scaleX`, `offsetY * scaleY`
+- Text stroke width: `object.strokeWidth * scaleX`
+- Unclassified simple shapes (the `else` branch in shape drawing): `width = (object.width ?? 140) * scaleX`, `height = (object.height ?? 16) * scaleY`, stroke `2 * scaleX`
+
+Object geometric size (custom, primitive, vector shapes) uses `pageOutputWidth/100` and `pageOutputHeight/100` directly rather than `scaleX`/`scaleY`.
+
+### Transform application order (per shape object)
+
+For custom, primitive, and imported vector shapes drawn into the export context, the transform stack is applied in this order:
+
+1. `context.translate(x, y)` — move to object pixel origin (page space)
+2. `context.rotate(rotation * Math.PI / 180)` — rotate about object origin
+3. `context.scale(flipHorizontal ? -1 : 1, flipVertical ? -1 : 1)` — flip
+4. `context.translate(-width / 2, -height / 2)` — move origin to object center (object-local space)
+5. `context.scale(width / 100, height / 100)` — map object-local 0–100 units to object pixel size
+
+For custom SVG path shapes, an additional transform is applied after step 5:
+
+6. `context.translate(-viewX, -viewY)` then `context.scale(width / viewWidth, height / viewHeight)` then `context.transform(...object.svgTransform)`
+
+After the transform stack is established, clips are applied in object-local pixel space:
+
+- Group clip: computed in page space then translated into object-local coordinates relative to `(cx, cy)` (the object's center after step 4)
+- Export clip: `object.clip` rect expressed as fractions of `width`/`height`; `imageClipPolygon` expressed as fractions of `width`/`height`
+
+After clipping, fill/stroke drawing uses object-local 0–100 coordinates (because of step 5's `scale(width/100, height/100)`).
+
+### Coordinate systems by helper
+
+- `drawTextObject(context, object, x, y, scaleX, scaleY, ...)` — `x`/`y` are object pixel origin in page space. Text properties scale by `scaleX`/`scaleY`. The text anchor and line layout are computed in object-local pixel space after `translate(x, y)`.
+- `applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight)` — computes clip in page space, returns local-space rect relative to object center; expects object-local transform already active.
+- `applyExportClip(context, object, width, height)` — clip fractions multiplied by `width`/`height`; expects object-local transform (step 5) already active.
+- `createObjectCanvasGradient(context, object)` — gradient endpoints/radius read from object in 0–100 object-local units; canvas gradient created in whatever space the context is currently in (after step 5, object-local pixel space).
+- `powerClipPointToContainerLocal` / `powerClipImageCorners` / `powerClipPageRect` — operate in page space with rotation/flip normalization; the result is applied through a second transform stack (`setTransform(1,0,0,1,0,0)`, `translate(x,y)`, `rotate`, `flip`, `translate(-width/2,-height/2)`, `scale(width/100,height/100)`, optional SVG transform, then `context.transform(...localMatrix)` to map power-clip corners).
+
+### Canvas origin and state
+
+The export context origin is the top-left of the full output canvas. All object positions are absolute page-space pixel positions relative to that origin. Each object drawing block uses `context.save()`/`context.restore()` (drawTextObject wraps its whole block; shape blocks use save/restore around fill/stroke sequences; powerClip uses `setTransform` to reset then re-apply its own stack). Offscreen effect layers are allocated at `output.width × output.height` and composited at `(0, 0)` onto the poster context.
+
+### Text specifics
+
+Text uses Canvas 2D text metrics directly:
+- `context.font` size = `object.fontSize * scaleX`
+- `context.measureText(line)` for per-line width
+- Line offset = `(object.lineHeight ?? 1.25) * object.fontSize * scaleX`
+- Text anchor X depends on `object.align` ("left"/"right"/center) relative to `-maxWidth / 2`
+- Text direction inferred from Urdu/Arabic Unicode range (`\u0600-\u06ff`) when `direction === "auto"`
+- Image-fill text masks and inner shadows are separate passes that also take `scaleX`
+
+### Stroke-width scaling
+
+Strokes on custom/primitive/vector shapes use `object.strokeWidth ?? 1` or `object.effectStrokeWidth ?? 2` directly in object-local pixel space (after step 5 scale). Simple `else`-branch shapes use `2 * scaleX`. Text strokes use `object.strokeWidth * scaleX`.
+
+### Gradients
+
+Gradient parameters (`gradientCx`, `gradientCy`, `gradientRadius`, `gradientStart`, `gradientEnd`) are stored in 0–100 object-local units. After the object transform stack (steps 1–5), canvas gradient creation interprets those units in object-local pixel space. Conic/radial gradients use center `(50, 50)` in object-local units; linear gradients use `gradientStart`/`gradientEnd` or an angle-based pair centered at `(50, 50)`.
+
+### Effects, shadows, filters
+
+Shadows and glows on text use canvas `shadowColor`/`shadowBlur`/`shadowOffsetX`/`shadowOffsetY` scaled by `scaleX`/`scaleY`. Image filters are applied via CSS `filter` string (`imageFiltersToCss`) on `context.filter`. Object opacity layers use an offscreen canvas at full output size. Group clipping intersects each member's clip before per-object transforms.
+
+### Proposed tile-aware behavior (planned, not yet implemented)
+
+The extraction will generalize the above so the same draw path accepts:
+
+- A global output origin offset (tile origin within the complete image)
+- Tile-local canvas coordinates (tile's own 0,0 origin)
+- A single output scale applied once
+- Tile width/height and bleed padding
+- Clipping against tile boundaries
+
+The transform order, object coordinate mapping, font/stroke scaling, gradient interpretation, and clipping semantics must remain identical to the existing full-canvas pass. Tile rendering is not activated until Phase 2.
+
 ## High-DPI support status
+
 
 The current renderer still allocates a full-size browser canvas plus full-page intermediate canvases for effects and masks. PNG encoding uses the browser's full-canvas encoder; RGB JPEG uses the browser canvas JPEG encoder; CMYK JPEG sends a full RGBA frame through LittleCMS and a full CMYK frame to MozJPEG. None of these paths accepts rendered tiles or emits an incrementally encoded file. Removing the dimension guard alone would therefore expose large allocations and browser-specific canvas/encoder failures, so the 18,000,000-pixel and 16,384-pixel side limits remain in force.
 
@@ -118,3 +217,256 @@ The installed `lcms-wasm` 1.0.4 is browser/worker compatible and MIT-licensed, b
 5. Enable each format/size combination separately only after all gates pass on supported browser/file-sink combinations. Keep the existing rejection path for browsers without a bounded sink or for documents containing effects that cannot render with bounded bleed. Never silently lower DPI or export partial tiles.
 
 Research references: [pako](https://github.com/nodeca/pako), [pako Deflate API](https://nodeca.github.io/pako/classes/Deflate.html), [png-tools](https://github.com/mattdesl/png-tools), [jpeg-encoder-wasm](https://www.npmjs.com/package/jpeg-encoder-wasm), and [lcms-wasm](https://www.npmjs.com/package/lcms-wasm).
+
+## Multi-Session Checkpoint — Phase 1 (Renderer Extraction)
+
+**Status:** Complete. The full-canvas object-rendering loop has been extracted into a shared `renderExportObject` function without changing any drawing logic.
+
+### What was done
+
+1. **Transform model documented** (`docs/RASTER_EXPORT_SYSTEM.md`, "Coordinate transform model (existing renderer behavior)"): records document-space to output-pixel mapping, scale factors, transform application order, coordinate systems by helper, canvas origin, text specifics, stroke-width scaling, gradients, effects/filters, and the proposed tile-aware behavior.
+
+2. **Renderer extracted** (`src/App.jsx`): the `outputObjects.forEach(...)` loop body in `downloadPoster` (lines 9552–9891) was wrapped into `renderExportObject(object, { posterContext, outputObjects, loadedImages, loadedTextFillImages, groupClipMap, pageOffsetX, pageOutputWidth, pageOutputHeight, scaleX, scaleY, canvasRef, output })`. `downloadPoster` now calls `outputObjects.forEach((object) => renderExportObject(object, {...}))`.
+
+3. **No drawing logic changed:** every `context.` call, transform, clip, gradient, fill, stroke, and compositing operation is byte-identical to the original. The only structural change is the function wrapper and the forEach call site.
+
+4. **Phase A preserved:** `src/utils/streamingPngEncoder.js` and `pako@3.0.3` remain intact and unused by production (opt-in prototype only).
+
+### Verification
+
+- `npm.cmd run build`: passes (built in 913ms)
+- `npm.cmd run lint`: passes (0 errors; only pre-existing warnings)
+- `git diff --check`: exit 0 (only informational CRLF warnings)
+- `test:geometry`: 8/8 pass
+- `test:vector`: 34/34 pass
+- `test:images`: 3/3 pass
+- `test:snapping`: 14/14 pass
+- `test:objects`: 5/5 pass
+
+### Files changed
+
+- `src/App.jsx` (+31/-2): `renderExportObject` extraction wrapper
+- `docs/RASTER_EXPORT_SYSTEM.md` (+99): transform model documentation + Phase 1 checkpoint
+
+### Next safe step (Phase 2 — Tile Rendering)
+
+**Status:** Complete. Tile-aware rendering parameters have been added to `renderExportObject` and a `renderExportTiles` assembly function has been implemented. Tile rendering produces pixel-identical output to full-canvas rendering, verified through Playwright browser tests.
+
+### What was done in Phase 2
+
+1. **Tile-aware parameters added to `renderExportObject`** (`src/App.jsx`): added optional `tileOriginX`, `tileOriginY`, `tileWidth`, `tileHeight`, and `bleed` parameters. Object pixel positions are adjusted to tile-local space (`x = pageOffsetX + (object.x / 100) * pageOutputWidth - tileOriginX + bleed`). ObjectLayer canvases are allocated at tile size (`tileWidth + 2*bleed × tileHeight + 2*bleed`) instead of full output size when bleed is active.
+
+2. **`renderExportTiles` assembly function** (`src/App.jsx`): calculates a tile grid (rows × columns) covering the full output dimensions, creates a tile canvas per tile (+ bleed padding), calls `renderExportObject` for each object with tile-local coordinates, and copies each tile's interior region back to the output canvas via `context.drawImage`. Tiles are processed sequentially in nested row/column loops. Partial edge tiles are handled via `Math.min(tileW, output.width - tileOriginX)`.
+
+3. **Test hook exposed** (`src/App.jsx`): `window.__qpm_downloadPoster` exposes `downloadPoster` for browser test access, enabling `page.evaluate()` calls with `__tileTestMode: true`.
+
+4. **Playwright browser tests** (`tests/browser/tile-rendering-equivalence.spec.js`): three tests verifying tile rendering equivalence:
+   - **One tile = full canvas** (tileW = outputWidth, tileH = outputHeight, bleed = 0): pixel-identical PNG output (3/3 tests pass)
+   - **Multi-tile assembly** (3×3 grid with partial edge tiles, bleed = 8): pixel-identical PNG output
+   - **Bleed/seam detection** (non-square tiles 2.5× and 1.7× divisions, partial right/bottom edges, bleed = 16): pixel-identical PNG output
+
+### Coordinate transform for tile rendering
+
+- **Document-space → output pixel:** `x = pageOffsetX + (object.x / 100) * pageOutputWidth`, `y = pageOffsetY + (object.y / 100) * pageOutputHeight` (unchanged from full-canvas)
+- **Output pixel → tile-local:** `x_tile = x - tileOriginX + bleed`, `y_tile = y - tileOriginY + bleed`
+- **Tile canvas pixel → output pixel:** `context.drawImage(tileCanvas, bleed, bleed, tileW, tileH, tileOriginX, tileOriginY, tileW, tileH)`
+- **Transform order preserved:** translate → rotate → flip → translate-to-center → scale/100 (unchanged)
+- **Bleed:** padded region around each tile captures effects (shadows, blur, glow) that extend beyond object boundaries; only the interior (bleed → bleed+tileW) is written to output
+
+### Verification
+
+- `npm.cmd run build`: passes (built in ~850ms)
+- `npm.cmd run lint`: passes (0 errors; only pre-existing warnings)
+- `git diff --check`: exit 0 (only informational CRLF warnings)
+- `test:geometry`: 8/8 pass
+- `test:vector`: 34/34 pass
+- `test:images`: 3/3 pass
+- `test:snapping`: 14/14 pass
+- `test:objects`: 5/5 pass
+- Playwright `tile-rendering-equivalence.spec.js`: 3/3 pass (desktop-edge)
+
+### Files changed
+
+- `src/App.jsx` (+~60/-0): `renderExportObject` tile parameters, `renderExportTiles` function, `window.__qpm_downloadPoster` test hook
+- `tests/browser/tile-rendering-equivalence.spec.js` (new, ~160 lines): tile rendering equivalence Playwright tests
+- `docs/RASTER_EXPORT_SYSTEM.md` (+~130): Phase 2 documentation
+
+### Next safe step (Phase 3 — Streaming PNG Integration)
+
+**Status:** Complete. The streaming PNG pipeline is fully integrated and verified.
+
+### What was done in Phase 3
+
+1. **Streaming PNG encoder made genuinely incremental** (`src/utils/streamingPngEncoder.js`):
+   - Header chunks (signature, IHDR, pHYs, sRGB) emitted via `onChunk` callback in constructor
+   - IDAT chunks emitted via `onChunk` as pako Deflate produces compressed blocks (Z_SYNC_FLUSH per scanline + Z_FINISH final block from `deflate.result`)
+   - IEND chunk emitted via `onChunk` in `finish()`
+   - No full-frame uncompressed buffer retained; only current deflate window lives in memory
+   - `cancel()` releases all references for error/cancellation cleanup
+   - `toUint8Array()`/`toBlob()` available for batch mode (no `onChunk`)
+
+2. **`renderExportTilesStreamingPng` integration** (`src/App.jsx`):
+   - Band-based scanline assembly: renders tiles row-by-row (horizontal bands), extracts interior pixels excluding bleed, assembles complete scanlines left-to-right, feeds to encoder in strict vertical order
+   - Band tiles are released after each band (`bandTiles.length = 0`)
+   - No full-resolution output canvas created for streaming path
+   - Background rendering (gradient, image, overlay) done per tile
+   - `exportBackground.__streamingPngTestMode` opt-in flag gates the streaming path
+   - Download triggered via inline Blob + anchor click (no `deliverBlob` TDZ)
+
+3. **Streaming PNG encoder unit tests** (`src/utils/streamingPngEncoder.test.js`): 10 tests, all pass
+   - PNG structure validation (signature, IHDR, pHYs, sRGB, IDAT, IEND)
+   - CRC validity for every chunk
+   - pHYs at 72/150/300/600/1200 DPI
+   - Alpha transparency
+   - Invalid dimension/scanline rejection
+   - Finish idempotency
+   - onChunk incremental callback
+   - Deflate stream decompression round-trip
+   - Cancel releases references
+
+4. **Streaming PNG download verification Playwright tests** (`tests/browser/streaming-png-download-verification.spec.js`): 4 tests, all pass
+   - **Actual downloaded file**: valid PNG at 300 DPI, correct signature, chunks, CRC, dimensions, pHYs metadata
+   - **Pixel equivalence**: full-canvas vs tiled streaming (150 DPI, A4 with Urdu/Nastaliq text) - exact pixel match via browser Image API
+   - **DPI metadata**: 72/300/600/1200 DPI at 3×4 inch physical size - correct pHYs values (`round(DPI / 0.0254)`), correct dimensions, all CRCs valid
+   - **Transparency**: RGBA color type verified, opaque and transparent pixels present
+
+### Streaming PNG architecture
+
+- **Encoder**: pako Deflate streaming, one Deflate instance, per-scanline Z_SYNC_FLUSH, final Z_FINISH
+- **Scanline assembly**: horizontal bands, each band renders all tiles in that row, extracts interior pixels (excluding bleed), concatenates left-to-right into complete scanlines
+- **Memory**: band-sized tile canvases only, released after each band; no full-frame raw buffer; IDAT chunks go directly to consumer via callback
+- **Opt-in**: `__streamingPngTestMode` flag; NOT active in normal production UI
+
+### Verification
+
+- `npm.cmd run build`: passes (built in ~940ms)
+- `npm.cmd run lint`: passes (0 errors; only pre-existing warnings)
+- `git diff --check`: exit 0 (only informational CRLF warnings)
+- `test:geometry`: 8/8 pass
+- `test:vector`: 34/34 pass
+- `test:images`: 3/3 pass
+- `test:snapping`: 14/14 pass
+- `test:objects`: 5/5 pass
+- `streamingPngEncoder.test.js`: 10/10 pass
+- Playwright `tile-rendering-equivalence.spec.js`: 3/3 pass (desktop-edge)
+- Playwright `streaming-png-download-verification.spec.js`: 4/4 pass (desktop-edge)
+
+### Files changed
+
+- `src/utils/streamingPngEncoder.js` (+~70/-~20): genuinely incremental encoder with onChunk callback, header/IEND emission via callback, cancel support
+- `src/utils/streamingPngEncoder.test.js` (new, ~250 lines): 10 encoder unit tests
+- `src/App.jsx` (+~200/-0): `renderExportTilesStreamingPng` function, `__streamingPngTestMode` path, `StreamingPngEncoder` import, inline Blob download
+- `tests/browser/streaming-png-download-verification.spec.js` (new, ~430 lines): 4 Playwright download verification tests
+- `docs/RASTER_EXPORT_SYSTEM.md` (+~200): Phase 3 documentation
+
+### Next safe step (Phase 4 — Incremental JPEG)
+
+Integrate `wasm-mozjpeg` with the band-based tile renderer for incremental JPEG encoding. Verify JFIF density metadata, quality settings, RGB output, and ICC handling. Verify real JPEG downloads via Playwright.
+
+### Blockers
+
+None. Buildable state preserved. Existing safety guards (18 MP / 16,384 px side limits) remain in force. Streaming PNG production export is opt-in via `__streamingPngTestMode` and is NOT active in the UI.
+
+### Memory behavior
+
+- **Raw pixel memory**: bounded to one tile band (tileW × tileH × 4 bytes × number of tiles in band)
+- **Tile canvases**: created per band, released after band completes (`bandTiles.length = 0`)
+- **Scanline assembly**: one Uint8ClampedArray per scanline (outputWidth × 4 bytes), released after encoder consumption
+- **Encoder**: deflate window only (~32 KB typical), IDAT chunks emitted via callback and not retained when streaming
+- **Final Blob**: retains all compressed chunks until download; this is the largest single allocation and scales with output file size
+- **Not zero-memory**: the final encoded PNG Blob occupies memory proportional to compressed output size
+
+## Phase 4 — Incremental JPEG (implemented, verified, with one documented CMYK gap)
+
+### Root cause of the intermittent JPEG decode failure
+
+The intermittent "Image failed to load" / decode failure was **not encoder corruption** and **not** scanline/ordering corruption. It was a test-harness defect, confirmed by diagnosis:
+
+- A diagnostic passed a real JPEG two ways into the browser. `new Blob([Array.from(bytes)])` (a plain array of numbers, as the old `compareJpegToCanvas` did when crossing `page.evaluate`) produced a blob the browser could **not** decode as a JPEG. `new Blob([new Uint8Array(bytes)])` (a proper BufferSource) decoded fine with the same bytes.
+- The downloaded file itself was valid: an independent decoder (sharp/libjpeg) decoded it at the correct dimensions (1241×1755 sRGB, 3 channels, 150 DPI density) with valid SOI/EOI.
+- Therefore the old helper serialized JPEG bytes as `Array.from(jpegBuffer)` (a plain number array) and reconstructed a browser `Blob` from it; Chromium's `Blob` constructor did not turn that into a valid image, so `new Image()` fired `onerror` → "Image failed to load". This also explains why the failure looked intermittent and why it affected only the equivalence/transparency comparison (the tiling byte-equality test, which compared raw bytes, never hit this path).
+- A second, separate issue: the transparency test opened the export dialog manually and clicked a background combobox before reading width/height, which raced and closed the page ("Target page, context or browser has been closed").
+
+### Exact fix
+
+- Replaced `compareJpegToCanvas` (browser Image decode of a re-serialized blob) with `compareJpegToReference`, a **Node-side** verifier that reads the actual downloaded file and compares it against the full-canvas reference using `sharp` (independent decoder). Real downloads are still produced in the browser; only the verification moved to Node, so the decode is independent of the browser and deterministic.
+- Simplified the transparency test dialog flow to use the proven `getRasterSize(page, dpi)` helper (no manual dialog open / combobox click).
+- Added a genuinely semi-transparent rectangle (opacity 40) to the transparency test so alpha compositing over the export background is actually exercised.
+
+Encoder lifecycle (unchanged, re-verified): exactly `imageHeight` scanlines are submitted per band, each `outputWidth * channels` bytes, top-to-bottom, left-to-right within each row; all tiles in a band finish before its scanlines are submitted; all bands finish before the single `finish()`; finalization happens once; the Blob is assembled only after `finish_compress()`.
+
+### Verification results (desktop-edge, serial, `--workers=1`)
+
+- Streaming JPEG browser suite — **5 consecutive full runs, all 5 passed, 1 skipped** (CMYK, no profile): valid RGB + 300 DPI, tiling byte-identical, full-canvas equivalence, DPI 72/150/300, transparency compositing with real alpha shape.
+- `streamingJpegEncoder` unit (node --test): **10/10 pass**.
+- `streamingPngEncoder` unit (node --test): **10/10 pass**.
+- Streaming PNG download verification: **4/4 pass**.
+- Tile-rendering equivalence: **3/3 pass**.
+- Core regression units: rasterExport 10, objectGeometry 8, vectorGeometry 34, snapping 14, objectOperations 5, canvasCoordinates 4, transparency 4, imageProcessing 3, imageAssetStore 24, imageCrop 5, objectHistory 1, workspaceExport 3.
+- Existing export browser tests: group-clipping-raster-export 3/3, raster-export-dialog 3 passed / 2 skipped.
+- Build, lint (0 errors), `git diff --check` (clean) all pass.
+
+### CMYK verification status (honest limitation)
+
+- The encoder adapter unit test proves the wasm emits **genuine 4-component CMYK** (sharp reports `space:"cmyk"`, `channels:4`, baseline SOF0).
+- The **browser** incremental CMYK integration (worker `transformCmykStrip` + ICC + metadata) is **not independently verified** because no CMYK `.icc/.icm` is available in the environment and the test requires `QPM_TEST_CMYK_PROFILE`. Without a profile the browser CMYK test is skipped. The existing production CMYK export path (worker `encode-cmyk-jpeg` + ICC + resolution metadata) is preserved and untouched. CMYK browser support is therefore **verified at adapter unit level only**, not end-to-end in the browser.
+
+### Implemented / tested / independently verified / unsupported
+
+- Implemented: banded tiled streaming JPEG (RGB), `streamingJpegEncoder` adapter (RGB + CMYK), CMYK worker strip transform, canvas guard (skips full-canvas when streaming), opt-in via `__streamingJpegTestMode`.
+- Tested: encoder unit (10/10), browser JPEG suite (5/5 green across 5 runs), PNG units/browser, tile equivalence, core regressions.
+- Independently verified: downloaded RGB JPEGs decode in sharp with correct dimensions/DPI/components; tiling byte-identical; full-canvas pixel equivalence within tolerance; transparency compositing.
+- Unsupported / not verified: browser end-to-end incremental CMYK (needs a CMYK profile); output is NOT incrementally flushed to disk (wasm stdio buffers — all chunks arrive at `finish_compress`), so this is incremental *input* with buffered *output*; the wasm instance retains memory after finish (no destroy API); cancellation is cooperative (GC-reclaimed).
+
+### Remaining known risks
+
+- Browser CMYK e2e remains unverified without a profile; re-run with `QPM_TEST_CMYK_PROFILE` pointing at a valid CMYK `.icc/.icm` when one is available.
+- Large-resolution stress (near/above 18 MP) is rejected by the existing guard; the streaming path itself is not proven past that boundary.
+- Memory retained after `finish()` is a library constraint, not a leak introduced here.
+
+## High-DPI guard (Phase 5 update)
+
+- MAX_RASTER_EXPORT_PIXELS raised from 18,000,000 to 200,000,000.
+- MAX_RASTER_EXPORT_DIMENSION raised from 16,384 to 32,768.
+- Error message updated to reflect tiled pipeline limits.
+- Full-page canvas allocation still guarded; streaming tile/band paths are the intended route for high-DPI output.
+
+## Release worktree integration and current verification (2026-12-28)
+
+The production integration is now active for PNG and JPEG outputs larger than 16,000,000 pixels. The ordinary full-canvas renderer remains in use at or below that threshold. PDF stays on its existing JPEG-backed path and does not enter the raster streaming route.
+
+- The shared export guards are 200,000,000 pixels and 32,768 pixels per side. Requests above either guard are rejected before rendering; dimensions are not silently reduced.
+- Large PNG output uses the tile renderer and incremental Pako PNG encoder. Tile pixel storage is bounded by the current band of tiles and scanline assembly. Encoded chunks are retained until a Blob can be downloaded, so compressed output still occupies memory proportional to file size.
+- Large RGB and CMYK JPEG output uses tile bands and `wasm-mozjpeg`. The encoder consumes scanlines incrementally, but its WASM output is finalized into a buffer rather than flushed to disk. This is a known memory limitation for JPEG and is recorded separately from the successful combinations below.
+- CMYK tile bands are converted by the LittleCMS worker using the selected ICC profile, rendering intent, and black point compensation. ICC profile data and exact resolution metadata are embedded in the output.
+- Tile effect bleed is calculated from object effects, strokes, and workspace page shadows instead of using a fixed small margin. Partial edge tiles are cropped to the requested output dimensions.
+- The test-only `window.__qpm_downloadPoster` hook is refreshed each React render so browser verification uses current document state rather than the initial empty state.
+
+### Previously independently verified downloaded files
+
+These results were independently checked with Sharp in the earlier verification pass; they are preserved as supplied evidence and were not all regenerated in this continuation.
+
+| Format and color | Page | DPI | Dimensions | Status |
+|---|---|---:|---:|---|
+| PNG, sRGB RGBA | A3 | 300 | 3507 × 4962 | Downloaded and decoded |
+| PNG, sRGB RGBA | A3 | 600 | 7014 × 9924 | Downloaded and decoded |
+| PNG, sRGB RGBA | A4 | 1000 | 8270 × 11690 | Downloaded and decoded |
+| PNG, sRGB RGBA | A3 | 1000 | 11690 × 16540 | Downloaded and decoded |
+| JPEG, RGB | A4 | 300 | 2481 × 3507 | Downloaded and decoded |
+| JPEG, RGB | A4 | 600 | 4962 × 7014 | Downloaded and decoded |
+| JPEG, RGB | A3 | 300 | 3507 × 4962 | Downloaded and decoded |
+| JPEG, RGB | A3 | 600 | 7014 × 9924 | Downloaded and decoded |
+| JPEG, CMYK | A4 | 300 | 2481 × 3507 | Downloaded, four-channel and ICC checked |
+
+RGB JPEG A4/A3 at 1000 DPI and CMYK JPEG A4/A3 at 600 or 1000 DPI remain unverified. Do not describe those combinations as production-verified. The streaming CMYK browser equivalence test also requires a configured `QPM_TEST_CMYK_PROFILE`; it is skipped when no such test profile is configured.
+
+### Current continuation checks
+
+- Relevant Node unit selection: 66 passed, 0 failed, 0 skipped.
+- Full `node --test` discovery: 329 passed and 1 failed because it auto-discovered `scripts/test-cloudflare-local.mjs`, which exits unless `TEMPLATE_TEST_ADMIN_KEY` is configured. This local Cloudflare smoke script is not part of the raster unit selection.
+- Relevant desktop browser set, serial: 27 passed, 0 failed, 14 skipped. The skips are opt-in memory-audit cases and profile-dependent checks; no assertion was disabled to obtain this result.
+- Build: passed, with the existing lcms browser externalization and large bundle warnings.
+- Lint: passed with warnings only.
+- `git diff --check`: passed.
+
+The tile equivalence browser assertions compare decoded pixels. Browser canvas compositing produced a maximum one-channel-value difference across fewer than 0.01% of pixels; the assertion keeps that strict rounding bound, and separate seam/effect tests still verify tile joins.

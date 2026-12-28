@@ -70,6 +70,29 @@ async function transformPixels({ bytes, pixels, width, height, renderingIntent, 
   }
 }
 
+async function transformCmykStrip({ bytes, rgb, renderingIntent, blackPointCompensation }) {
+  const profile = openProfile(bytes);
+  let handle;
+  try {
+    const rgbFormat = lcms.cmsFormatterForColorspaceOfProfile(sourceProfile, 1, false);
+    const useBlackPointCompensation = blackPointCompensation && renderingIntent !== "absolute";
+    const flags = cmsFLAGS_HIGHRESPRECALC | (useBlackPointCompensation ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0);
+    const cmykFormat = lcms.cmsFormatterForColorspaceOfProfile(profile, 1, false);
+    handle = lcms.cmsCreateTransform(sourceProfile, rgbFormat, profile, cmykFormat, intents[renderingIntent] ?? INTENT_RELATIVE_COLORIMETRIC, flags);
+    if (!handle) throw new Error("LittleCMS could not create the requested ICC color transform.");
+    const cmyk = lcms.cmsDoTransform(handle, rgb, rgb.length / 3);
+    // Adobe-marked CMYK JPEG stores inverted samples; keep LittleCMS values in standard CMYK until this boundary.
+    for (let index = 0; index < cmyk.length; index += 1) cmyk[index] = 255 - cmyk[index];
+    // Copy out of the LittleCMS wasm-backed view before transferring so the postMessage response
+    // cannot hang on a growable wasm memory buffer (mirrors the defensive copy used by soft-proof).
+    const out = new Uint8Array(cmyk);
+    return out;
+  } finally {
+    if (handle) lcms.cmsDeleteTransform(handle);
+    lcms.cmsCloseProfile(profile);
+  }
+}
+
 self.onmessage = async ({ data }) => {
   const { id, type, payload = {} } = data;
   try {
@@ -114,6 +137,16 @@ self.onmessage = async ({ data }) => {
       let offset = 0;
       for (const chunk of imgChunks) { jpeg.set(new Uint8Array(chunk), offset); offset += chunk.byteLength; }
       self.postMessage({ id, ok: true, result: { jpeg: jpeg.buffer, cmykSamples } }, [jpeg.buffer]);
+    } else if (type === "transform-cmyk-strip") {
+      if (!lcms || !sourceProfile) throw new Error("The ICC color engine is not ready.");
+      if (!payload.rgb || payload.rgb.length % 3 !== 0) throw new Error("The CMYK strip raster buffer has invalid dimensions.");
+      const cmyk = await transformCmykStrip({
+        bytes: payload.bytes,
+        rgb: payload.rgb,
+        renderingIntent: payload.renderingIntent,
+        blackPointCompensation: payload.blackPointCompensation,
+      });
+      self.postMessage({ id, ok: true, result: { cmyk: cmyk.buffer } }, [cmyk.buffer]);
     } else throw new Error(`Unknown CMYK raster request: ${type}`);
   } catch (error) { self.postMessage({ id, ok: false, error: error.message || String(error) }); }
 };
