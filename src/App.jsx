@@ -1515,7 +1515,11 @@ const [snapGridEnabled, setSnapGridEnabled] = useState(true);
       const aspectRatio = imageCrop
         ? getCroppedImageAspectRatio(imageCrop, object.naturalWidth ?? 1, object.naturalHeight ?? 1)
         : (object.naturalWidth && object.naturalHeight ? object.naturalWidth / object.naturalHeight : null);
-      height = aspectRatio ? width / aspectRatio : ((object.height ?? 36) / 100) * dimensions.height;
+      // Prefer the explicitly stored page-space frame height over deriving it from
+      // the source image aspect ratio (Codex artwork-fidelity fix).
+      height = object.height != null
+        ? ((object.height) / 100) * dimensions.height
+        : (aspectRatio ? width / aspectRatio : ((object.height ?? 36) / 100) * dimensions.height);
     } else {
       height = ((object.height ?? 36) / 100) * dimensions.height;
     }
@@ -9882,7 +9886,11 @@ if (object?.gradientType === "ellipse") {
             const aspectRatio = object.crop
               ? getCroppedImageAspectRatio(object.crop, loaded.image.naturalWidth, loaded.image.naturalHeight)
               : loaded.image.height / loaded.image.width;
-            const height = width / aspectRatio;
+            // Prefer the explicitly stored page-space frame height over deriving it
+            // from the source image aspect ratio (Codex artwork-fidelity fix).
+            const height = object.height != null
+              ? ((object.height) / 100) * pageOutputHeight
+              : width / aspectRatio;
             context.save();
             context.translate(x, y);
           const _pX = (object.pivotX ?? 50) / 100;

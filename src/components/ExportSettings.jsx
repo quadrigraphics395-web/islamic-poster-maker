@@ -76,6 +76,12 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
     }
     catch (error) { return { error: error.message }; }
   }, [width, height, unit, dpi, format]);
+  useEffect(() => {
+    if (!iccProfiles.length) return;
+    setProfileId((current) => iccProfiles.some((profile) => profile.id === current)
+      ? current
+      : iccProfiles[0].id);
+  }, [iccProfiles]);
   const selectedProfileName = iccProfiles.find((profile) => profile.id === profileId)?.name;
 
   function changePreviewZoom(nextZoom, focalX = 0, focalY = 0) {
