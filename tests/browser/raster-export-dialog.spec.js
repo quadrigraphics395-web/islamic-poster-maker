@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+﻿import { expect, test } from "@playwright/test";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { instantiate as instantiateLcms } from "lcms-wasm";
@@ -105,7 +105,7 @@ async function addRasterSampleText(page) {
   if (!(await textSection.evaluate((element) => element.open))) await textSection.locator("summary").click();
   const textInput = page.locator("#poster-text");
   await expect(textInput).toBeVisible();
-  const sample = "Raster · \u0627\u0631\u062f\u0648 · \u0645\u0631\u062d\u0628\u0627";
+  const sample = "Raster · \u0627\u0631\u062f\u0648 Â· \u0645\u0631\u062d\u0628\u0627";
   await textInput.fill(sample);
   const fontSection = page.locator(".properties-panel details.text-section").filter({ has: page.locator("summary").filter({ hasText: /^Font$/ }) });
   if (!(await fontSection.evaluate((element) => element.open))) await fontSection.locator("summary").click();
@@ -168,6 +168,10 @@ test("raster export dialog previews artwork, switches format controls, converts 
   await expect(dialog.locator(".export-preview-heading span")).toContainText("1654 × 2340 px");
   await dpiInput.fill("900");
   await expect(dpiInput).toHaveValue("900");
+  const widthAt900 = Number(await dialog.getByRole("textbox", { name: "Export width" }).inputValue());
+  const heightAt900 = Number(await dialog.getByRole("textbox", { name: "Export height" }).inputValue());
+  await expect(dialog.locator(".export-preview-heading span")).toContainText(`${Math.round(widthAt900 * 900)} × ${Math.round(heightAt900 * 900)} px`);
+  await expect(dialog.locator(".export-validation")).toHaveCount(0);
   await expect(dialog.getByRole("alert")).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: "Export PNG", exact: true })).toBeEnabled();
   await dpiInput.fill("200");
@@ -216,6 +220,8 @@ test("raster export dialog previews artwork, switches format controls, converts 
   await expect(width).toHaveValue(documentWidth);
   await width.fill("20");
   await dialog.getByRole("spinbutton", { name: "Export resolution DPI" }).fill("600");
+  await expect(dialog.getByRole("alert")).toContainText("200,000,000 pixel");
+  await expect(dialog.getByRole("alert")).toContainText("32,768 px per-side");
   await expect(dialog.getByRole("alert")).toContainText("pixels exceeds the 200,000,000 pixel memory guard");
   await expect(dialog.getByRole("button", { name: "Export PNG", exact: true })).toBeDisabled();
   await width.fill(documentWidth);
@@ -440,7 +446,7 @@ test("downloaded CMYK JPEG is four-channel, LittleCMS-managed and embeds the sel
   await dialog.getByLabel("JPEG color mode").selectOption("cmyk");
   await expect(dialog.getByLabel("CMYK output ICC profile")).toHaveValue(/.+/);
   await expect(dialog.locator(".export-preview-image")).toBeVisible();
-  await expect(dialog.getByRole("status", { name: "Rendering preview…" })).toHaveCount(0);
+  await expect(dialog.getByRole("status", { name: "Rendering previewâ€¦" })).toHaveCount(0);
   await expect(dialog.getByText("CMYK soft proof on sRGB display", { exact: true })).toBeVisible();
   await dialog.getByLabel("JPEG matte color").fill("#00ff00");
   await dialog.getByRole("slider", { name: "JPEG quality" }).fill("100");
@@ -540,3 +546,31 @@ test("malformed CMYK ICC imports are rejected without replacing the selected val
   await expect(page.locator(".page-setup-color-status")).toContainText("ICC profile import failed");
   await expect(profileSelect).toHaveValue(selectedProfileId);
 });
+
+const laptopViewports = [
+  { width: 1366, height: 768 },
+  { width: 1440, height: 900 },
+  { width: 1536, height: 864 },
+  { width: 1920, height: 1080 },
+];
+
+for (const vp of laptopViewports) {
+  test(`export dialog shows DPI input and all settings at ${vp.width}×${vp.height} laptop viewport`, async ({ page }) => {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await openEditor(page);
+    const dialog = await openExport(page);
+    const dpiInput = dialog.getByRole("spinbutton", { name: "Export resolution DPI" });
+    await expect(dpiInput).toBeVisible();
+    await expect(dpiInput).toHaveValue("300");
+    const settingsPanel = dialog.locator(".export-settings-panel");
+    await expect(settingsPanel).toBeVisible();
+    await settingsPanel.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    const colorManagement = dialog.locator(".export-setting-group").filter({ hasText: "Color management" });
+    await expect(colorManagement).toBeVisible();
+    const exportButton = dialog.getByRole("button", { name: "Export PNG", exact: true });
+    await expect(exportButton).toBeVisible();
+    await expect(exportButton).toBeEnabled();
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).not.toBeVisible();
+  });
+}

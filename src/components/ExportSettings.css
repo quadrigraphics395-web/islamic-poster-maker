@@ -306,7 +306,7 @@
 
 .export-dialog-pro {
   width: min(1120px, 100%);
-  height: min(780px, calc(100vh - 24px));
+  height: min(780px, calc(100vh - 48px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
