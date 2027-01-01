@@ -1,5 +1,6 @@
 ﻿import { expect, test } from "@playwright/test";
 import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
 import sharp from "sharp";
 
 async function openEditor(page) {
@@ -92,6 +93,52 @@ test("A4 image frame stays aligned in export preview and downloaded PNG across e
   expect(downloaded[0].equals(downloaded[1])).toBe(true);
 });
 
+test("uncropped image export preserves source proportions inside a differently shaped frame", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-edge", "Image aspect-ratio verification runs in desktop Edge.");
+  test.setTimeout(120_000);
+  await openEditor(page);
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="226"><rect width="160" height="226" fill="#1263b5"/></svg>';
+  const sourceAspectRatio = 160 / 226;
+  await importProject(page, {
+    version: 1,
+    canvasSize: "ISO A4 Portrait",
+    objects: [{
+      id: "portrait-photo-in-wide-frame",
+      type: "image",
+      src: `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`,
+      naturalWidth: 160,
+      naturalHeight: 226,
+      x: 50,
+      y: 50,
+      width: 70,
+      height: 22,
+      opacity: 100,
+    }],
+  }, "portrait-photo-in-wide-frame.qpm");
+  await expect(page.locator('.canvas-art-object[data-object-id="portrait-photo-in-wide-frame"] img.canvas-image')).toBeVisible();
+  const { filePath, dialog } = await downloadPng(page, testInfo, "portrait-photo-contained.png", "300");
+  const { data, info } = await decodeImage(filePath);
+  let left = info.width;
+  let right = -1;
+  let top = info.height;
+  let bottom = -1;
+  for (let y = 0; y < info.height; y += 1) {
+    for (let x = 0; x < info.width; x += 1) {
+      const offset = (y * info.width + x) * info.channels;
+      if (data[offset] < 70 && data[offset + 1] > 60 && data[offset + 2] > 140 && data[offset + 3] > 240) {
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+        top = Math.min(top, y);
+        bottom = Math.max(bottom, y);
+      }
+    }
+  }
+  expect(right).toBeGreaterThan(left);
+  expect(bottom).toBeGreaterThan(top);
+  expect((right - left + 1) / (bottom - top + 1)).toBeCloseTo(sourceAspectRatio, 2);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+});
+
 test("cropped grouped image export keeps the saved frame on portrait and landscape pages", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop-edge", "Grouped/cropped byte verification runs in desktop Edge.");
   test.setTimeout(120_000);
@@ -103,6 +150,9 @@ test("cropped grouped image export keeps the saved frame on portrait and landsca
     { name: "landscape", canvasSize: "ISO A4 Landscape", width: 84, height: 82, crop: { x: 0.05, y: 0.25, width: 0.9, height: 0.5 } },
   ];
   for (const item of cases) {
+    if (item.canvasSize === "ISO A4 Landscape") {
+      page.once("dialog", (dialog) => dialog.accept());
+    }
     await importProject(page, {
       version: 1,
       canvasSize: item.canvasSize,
@@ -117,6 +167,7 @@ test("cropped grouped image export keeps the saved frame on portrait and landsca
         children: [{ id: "cropped-photo", type: "image", src, naturalWidth: 160, naturalHeight: 100, x: 50, y: 50, width: item.width, height: item.height, crop: item.crop, opacity: 100 }],
       }],
     }, `grouped-crop-${item.name}.qpm`);
+    await expect(page.getByLabel("Page size preset")).toHaveValue(item.canvasSize);
     await expect(page.locator('.canvas-control-object[data-object-id="cropped-photo"]')).toBeVisible();
     const { filePath } = await downloadPng(page, testInfo, `grouped-crop-${item.name}.png`, "300");
     const output = await decodeImage(filePath);
@@ -208,20 +259,40 @@ test("desktop export settings and custom DPI remain reachable at laptop and desk
   }
 });
 
-test("mobile CMYK profile import updates an already-open export dialog and verifies four-channel output", async ({ page }, testInfo) => {
+test("mobile CMYK profile import through Page Setup is available for JPEG export", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "mobile-edge-emulated", "Mobile CMYK workflow runs in mobile Edge emulation.");
   const profilePath = process.env.QPM_TEST_CMYK_PROFILE;
   test.skip(!profilePath, "Set QPM_TEST_CMYK_PROFILE to a real CMYK ICC profile for this end-to-end check.");
   test.setTimeout(120_000);
   await openEditor(page);
   const dialog = page.getByRole("dialog", { name: "Export poster" });
-  await page.locator('.editor-command-bar button[title="Export poster"]').click();
+  const fileMenu = page.locator("#editor-menu-project");
+  await fileMenu.locator("summary").click();
+  await fileMenu.getByRole("button", { name: "Export PNG", exact: true }).click();
   await dialog.getByRole("button", { name: "JPEG", exact: true }).click();
   await dialog.getByLabel("JPEG color mode").selectOption("cmyk");
-  await expect(dialog.getByRole("alert")).toContainText("No CMYK ICC profile is imported");
-  await page.locator('input[aria-label="Import CMYK ICC profile"]').setInputFiles(profilePath);
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
   await expect(dialog.getByLabel("CMYK output ICC profile")).toBeEnabled();
-  await expect(dialog.getByLabel("CMYK output ICC profile").locator("option").nth(1)).toHaveText(new RegExp(profilePath.split(/[\\/]/).at(-1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  await expect(dialog.getByLabel("CMYK output ICC profile").locator("option", { hasText: "built-in default" })).toHaveCount(1);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await fileMenu.locator("summary").click();
+  await fileMenu.getByRole("button", { name: "Document Properties / Page Setup", exact: true }).click();
+  const pageSetup = page.getByRole("dialog", { name: "Page Setup" });
+  await expect(pageSetup).toBeVisible();
+  page.once("dialog", (browserDialog) => browserDialog.accept());
+  await pageSetup.locator("#document-color-mode").selectOption("cmyk");
+  await page.locator('input[aria-label="Import CMYK ICC profile"]').setInputFiles(profilePath);
+  const expectedProfileId = createHash("sha256").update(await fs.readFile(profilePath)).digest("hex");
+  await expect(pageSetup.locator("#cmyk-icc-profile")).toHaveValue(expectedProfileId);
+  await expect(page.locator(".page-setup-color-status")).not.toContainText("ICC profile import failed");
+  await expect(pageSetup.locator("#cmyk-icc-profile").locator("option", { hasText: "built-in default" })).toHaveCount(1);
+  await pageSetup.getByRole("button", { name: "Close Page Setup" }).click();
+  await fileMenu.locator("summary").click();
+  await fileMenu.getByRole("button", { name: "Export PNG", exact: true }).click();
+  await dialog.getByRole("button", { name: "JPEG", exact: true }).click();
+  await dialog.getByLabel("JPEG color mode").selectOption("cmyk");
+  await expect(dialog.getByLabel("CMYK output ICC profile")).toBeEnabled();
+  await expect(dialog.getByLabel("CMYK output ICC profile")).toHaveValue(expectedProfileId);
   await expect(dialog.getByRole("button", { name: "Export JPG", exact: true })).toBeEnabled();
   await dialog.getByRole("spinbutton", { name: "Export resolution DPI" }).fill("72");
   const downloadPromise = page.waitForEvent("download");

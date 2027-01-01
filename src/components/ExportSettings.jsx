@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { calculateRasterDimensions, convertPhysicalDimension, MAX_JPEG_DPI, MAX_PNG_DPI } from "../utils/rasterExport.js";
+import { addJpegResolutionMetadata, addPngResolutionMetadata, addPngSrgbMetadata } from "../utils/rasterExport.js";
 import "./ExportSettings.css";
 
 const units = ["px", "in", "mm", "cm"];
+const PREVIEW_MAX_WIDTH = 1800;
+const PREVIEW_MAX_HEIGHT = 1300;
 
-function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, iccProfiles = [], documentWidthCss = 794, documentHeightCss = 1123 }) {
+function RasterExportSettings({ initialFormat, onExport, onClose, onCmykPreview, onProfileChange, iccProfiles = [], iccProfilesLoading = false, iccProfilesError = "", selectedProfileId = "", documentWidthCss = 794, documentHeightCss = 1123 }) {
   const unitDefault = "in";
   const [format, setFormat] = useState(initialFormat === "jpg" ? "jpg" : "png");
   const [unit, setUnit] = useState(unitDefault);
@@ -17,10 +20,10 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
   const [transparency, setTransparency] = useState(true);
   const [matte, setMatte] = useState("#ffffff");
   const [colorMode, setColorMode] = useState("rgb");
-  const [profileId, setProfileId] = useState(iccProfiles[0]?.id ?? "");
+  const [profileId, setProfileId] = useState(selectedProfileId || iccProfiles.find((profile) => profile.isDefault)?.id || iccProfiles[0]?.id || "");
   const [renderingIntent, setRenderingIntent] = useState("relative");
   const [blackPointCompensation, setBlackPointCompensation] = useState(true);
-  const [preview, setPreview] = useState("");
+  const [preview, setPreview] = useState(null);
   const [previewBusy, setPreviewBusy] = useState(true);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState("");
@@ -77,11 +80,15 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
     catch (error) { return { error: error.message }; }
   }, [width, height, unit, dpi, format]);
   useEffect(() => {
+    if (selectedProfileId && iccProfiles.some((profile) => profile.id === selectedProfileId)) {
+      setProfileId(selectedProfileId);
+      return;
+    }
     if (!iccProfiles.length) return;
     setProfileId((current) => iccProfiles.some((profile) => profile.id === current)
       ? current
-      : iccProfiles[0].id);
-  }, [iccProfiles]);
+      : (iccProfiles.find((profile) => profile.isDefault)?.id ?? iccProfiles[0].id));
+  }, [iccProfiles, selectedProfileId]);
   const selectedProfileName = iccProfiles.find((profile) => profile.id === profileId)?.name;
 
   function changePreviewZoom(nextZoom, focalX = 0, focalY = 0) {
@@ -174,10 +181,10 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
   useEffect(() => {
     const request = ++generation.current;
     if (dimensions.error) {
-      const invalidTimer = setTimeout(() => { setPreview(""); setPreviewSize(0); setPreviewBusy(false); }, 0);
+      const invalidTimer = setTimeout(() => { setPreview(null); setPreviewSize(0); setPreviewBusy(false); }, 0);
       return () => clearTimeout(invalidTimer);
     }
-    const scale = Math.min(1, 900 / dimensions.pixelWidth, 650 / dimensions.pixelHeight);
+    const scale = Math.min(1, PREVIEW_MAX_WIDTH / dimensions.pixelWidth, PREVIEW_MAX_HEIGHT / dimensions.pixelHeight);
     const previewWidth = Math.max(1, Math.round(dimensions.pixelWidth * scale));
     const previewHeight = Math.max(1, Math.round(dimensions.pixelHeight * scale));
     const timer = setTimeout(() => {
@@ -185,12 +192,43 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
       onExport(format, makeOptions(previewWidth, previewHeight), async (canvas) => {
         if (request !== generation.current) return;
         try {
-          const displayed = format === "jpg" && colorMode === "cmyk" && profileId && onSoftProof
-            ? await onSoftProof(canvas, profileId, renderingIntent, blackPointCompensation)
-            : canvas;
+          let blob;
+          if (format === "jpg" && colorMode === "cmyk" && profileId && onCmykPreview) {
+            blob = await onCmykPreview(canvas, profileId, renderingIntent, blackPointCompensation, quality / 100, Number(dpi));
+          } else if (format === "jpg") {
+            blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality / 100));
+            if (blob) {
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              blob = new Blob([addJpegResolutionMetadata(bytes, Number(dpi))], { type: "image/jpeg" });
+            }
+          } else {
+            blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+            if (blob) {
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              blob = new Blob([addPngSrgbMetadata(addPngResolutionMetadata(bytes, Number(dpi)))], { type: "image/png" });
+            }
+          }
+          if (!blob) throw new Error("The preview image could not be encoded.");
           if (request !== generation.current) return;
-          setPreview(displayed.toDataURL("image/png"));
-          displayed.toBlob((blob) => { if (request === generation.current) setPreviewSize(blob?.size ?? 0); }, "image/png");
+          const source = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error || new Error("The preview image could not be read."));
+            reader.readAsDataURL(blob);
+          });
+          if (request !== generation.current) return;
+          setPreview({
+            source,
+            key: request,
+            dpi: Number(dpi),
+            quality: format === "jpg" ? quality : null,
+            sourcePixels: `${dimensions.pixelWidth}x${dimensions.pixelHeight}`,
+            width: previewWidth,
+            height: previewHeight,
+            format: format === "jpg" ? "jpeg" : "png",
+            colorMode: format === "jpg" ? colorMode : "rgb",
+          });
+          setPreviewSize(blob.size);
           setPreviewBusy(false);
         } catch (error) {
           if (request === generation.current) { setResult(error.message); setPreviewBusy(false); }
@@ -200,7 +238,7 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
       }, true);
     }, 240);
     return () => clearTimeout(timer);
-  }, [format, width, height, unit, dpi, quality, transparency, matte, colorMode, profileId, renderingIntent, blackPointCompensation, dimensions.error, dimensions.pixelWidth, dimensions.pixelHeight, makeOptions, onExport, onSoftProof]);
+  }, [format, width, height, unit, dpi, quality, transparency, matte, colorMode, profileId, renderingIntent, blackPointCompensation, dimensions.error, dimensions.pixelWidth, dimensions.pixelHeight, makeOptions, onExport, onCmykPreview]);
 
   async function exportFile() {
     if (busyRef.current || dimensions.error) return;
@@ -208,7 +246,7 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
     setBusy(true);
     setResult("");
     try {
-      if (format === "jpg" && colorMode === "cmyk" && !profileId) throw new Error("Import a CMYK ICC profile in Page Setup before exporting CMYK JPEG.");
+      if (format === "jpg" && colorMode === "cmyk" && (!profileId || !iccProfiles.some((profile) => profile.id === profileId))) throw new Error("Import a CMYK ICC profile in Page Setup before exporting CMYK JPEG.");
       const exported = await new Promise((resolve, reject) => onExport(format, { ...makeOptions(dimensions.pixelWidth, dimensions.pixelHeight), onComplete: resolve }, null, reject));
       setResult(`Exported ${format.toUpperCase()} · ${exported?.size ? `${(exported.size / 1024 / 1024).toFixed(2)} MB` : "complete"}`);
     } catch (error) {
@@ -226,12 +264,12 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
         <section className="export-preview-column" aria-label="Export preview">
           <div className="export-preview-heading"><strong>{format === "jpg" && colorMode === "cmyk" && profileId ? "CMYK soft proof on sRGB display" : "Artwork preview"}</strong><span>{format.toUpperCase()} · {format === "jpg" && colorMode === "cmyk" ? `${selectedProfileName ?? "Choose a CMYK profile"} · ${renderingIntent}` : "RGB"} · {dimensions.error ? "Invalid size" : `${dimensions.pixelWidth} × ${dimensions.pixelHeight} px`}</span></div>
           <div className="export-preview-stage" ref={previewStageRef} data-preview-zoom={Math.round(zoom * 100)} data-preview-pan-x={pan.x} data-preview-pan-y={pan.y} onPointerDown={startPreviewPan} onPointerMove={movePreviewPan} onPointerUp={endPreviewPan} onPointerCancel={endPreviewPan} aria-label="Poster preview. Use the mouse wheel to zoom around the pointer and drag to pan.">
-            {preview && <img className="export-preview-image" src={preview} alt="Preview of the poster artwork to export" draggable="false" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />}
+            {preview && <img className="export-preview-image" src={preview.source} alt="Preview of the poster artwork to export" draggable="false" data-preview-render-key={preview.key} data-preview-dpi={preview.dpi} data-preview-quality={preview.quality ?? ""} data-preview-source-pixels={preview.sourcePixels} data-preview-pixels={`${preview.width}x${preview.height}`} data-preview-format={preview.format} data-preview-color-mode={preview.colorMode} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} />}
             {previewBusy && <div className="export-preview-loading" role="status">Rendering preview…</div>}
             {!preview && !previewBusy && <div className="export-preview-loading export-preview-error">{dimensions.error || "Preview could not be rendered."}</div>}
           </div>
           <div className="export-preview-tools"><button type="button" onClick={resetPreviewZoom}>Fit preview</button><button type="button" onClick={resetPreviewZoom}>100%</button><button type="button" onClick={() => changePreviewZoom(zoom / 1.2)}>Zoom out</button><button type="button" onClick={() => changePreviewZoom(zoom * 1.2)}>Zoom in</button><button type="button" onClick={() => changePreviewZoom(1.5)}>150%</button><span aria-live="polite">{Math.round(zoom * 100)}% · scroll to zoom</span></div>
-          <div className="export-summary"><strong>{format.toUpperCase()} · RGB{format === "jpg" ? ` · ${quality}% quality` : ` · ${transparency ? "transparent" : "opaque"}`}</strong><span>{dimensions.error ? dimensions.error : `${dimensions.pixelWidth} × ${dimensions.pixelHeight} px · ${Number(width).toFixed(2)} × ${Number(height).toFixed(2)} ${unit} · ${dpi} DPI`}</span><span>Approx. preview file size: {previewSize ? `${(previewSize / 1024).toFixed(0)} KB (scaled preview)` : "calculating…"}</span></div>
+          <div className="export-summary"><strong>{format.toUpperCase()} · {format === "jpg" && colorMode === "cmyk" ? "CMYK" : "RGB"}{format === "jpg" ? ` · ${quality}% quality` : ` · ${transparency ? "transparent" : "opaque"}`}</strong><span>{dimensions.error ? dimensions.error : `${dimensions.pixelWidth} × ${dimensions.pixelHeight} px · ${Number(width).toFixed(2)} × ${Number(height).toFixed(2)} ${unit} · ${dpi} DPI`}</span><span>Approx. preview file size: {previewSize ? `${(previewSize / 1024).toFixed(0)} KB (scaled preview)` : "calculating…"}</span></div>
         </section>
         <aside className="export-settings-panel" aria-label="Export settings">
           <fieldset className="export-setting-group"><legend>Format</legend><div className="export-format-switch" role="group" aria-label="Export format">{[["jpg", "JPEG"], ["png", "PNG"]].map(([value, label]) => <button key={value} type="button" aria-pressed={format === value} className={format === value ? "is-active" : ""} disabled={busy} onClick={() => setFormat(value)}>{label}</button>)}</div><p className="export-help">RGB color output using the browser’s native canvas encoder.</p></fieldset>
@@ -241,17 +279,19 @@ function RasterExportSettings({ initialFormat, onExport, onClose, onSoftProof, i
             {format === "jpg" ? <>
               <label className="export-control"><span>JPEG color mode</span><select aria-label="JPEG color mode" value={colorMode} disabled={busy} onChange={(event) => setColorMode(event.target.value)}><option value="rgb">RGB · sRGB</option><option value="cmyk">CMYK · ICC managed</option></select></label>
               {colorMode === "cmyk" && <>
-                <label className="export-control"><span>Output ICC profile</span><select aria-label="CMYK output ICC profile" value={profileId} disabled={busy || !iccProfiles.length} onChange={(event) => setProfileId(event.target.value)}><option value="">Choose imported CMYK profile</option>{iccProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></label>
-                {!iccProfiles.length && <p className="export-validation" role="alert">No CMYK ICC profile is imported. Import the printer’s profile in Page Setup. No profile is bundled.</p>}
+                <label className="export-control"><span>Output ICC profile</span><select aria-label="CMYK output ICC profile" value={profileId} disabled={busy || iccProfilesLoading || !iccProfiles.length} onChange={(event) => { setProfileId(event.target.value); onProfileChange?.(event.target.value); }}><option value="">Choose a CMYK profile</option>{iccProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}{profile.isDefault ? " · built-in default" : ""}</option>)}</select></label>
+                {iccProfilesLoading && <p className="export-help" role="status">Loading imported CMYK profiles…</p>}
+                {!iccProfilesLoading && iccProfilesError && <p className="export-validation" role="alert">CMYK profile storage or the built-in profile could not be loaded: {iccProfilesError}</p>}
+                {!iccProfilesLoading && !iccProfilesError && !iccProfiles.length && <p className="export-validation" role="alert">No CMYK profile is available. Retry loading the built-in profile or import a printer profile in Page Setup.</p>}
                 <details className="export-advanced"><summary>Advanced color controls</summary><label className="export-control"><span>Rendering intent</span><select aria-label="Export rendering intent" value={renderingIntent} disabled={busy} onChange={(event) => setRenderingIntent(event.target.value)}>{[["relative", "Relative colorimetric"], ["perceptual", "Perceptual"], ["saturation", "Saturation"], ["absolute", "Absolute colorimetric"]].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className="export-check"><input type="checkbox" checked={blackPointCompensation} disabled={busy || renderingIntent === "absolute"} onChange={(event) => setBlackPointCompensation(event.target.checked)} />Black point compensation</label></details>
-                <p className="export-help">CMYK JPEG uses the selected printer profile and embeds that exact profile. The preview is a soft proof approximation on an sRGB screen.</p>
+                <p className="export-help">The built-in CGATS21 CRPC4 profile is a general CMYK print reference. Choose your printer’s profile for a closer match to its paper and ink. The selected profile is embedded in the JPEG; the on-screen proof is an approximation.</p>
               </>}
               {colorMode === "rgb" && <p className="export-help">RGB JPEG uses the browser canvas encoder and its sRGB profile behavior. Quality and matte settings apply. DPI is written to JFIF metadata.</p>}
             </> : <p className="export-help">RGB/RGBA PNG uses standard sRGB metadata. Transparency is preserved when enabled; standard PNG export is not offered as CMYK. DPI is written to pHYs metadata.</p>}
           </fieldset>
         </aside>
       </div>
-      <footer className="export-dialog-footer"><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button type="button" className="export-dialog-primary" disabled={busy || Boolean(dimensions.error) || (format === "jpg" && colorMode === "cmyk" && !profileId)} onClick={exportFile}>{busy ? "Exporting…" : `Export ${format.toUpperCase()}`}</button></footer>
+      <footer className="export-dialog-footer"><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button type="button" className="export-dialog-primary" disabled={busy || Boolean(dimensions.error) || (format === "jpg" && colorMode === "cmyk" && (!profileId || !iccProfiles.some((profile) => profile.id === profileId)))} onClick={exportFile}>{busy ? "Exporting…" : `Export ${format.toUpperCase()}`}</button></footer>
       {result && <p className="export-result" role="status">{result}</p>}
       {busy && <p className="export-progress" role="status">Rendering {dimensions.pixelWidth} × {dimensions.pixelHeight} pixels at {dpi} DPI…</p>}
     </section>

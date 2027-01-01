@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useLayoutEffect, useMemo } from "react";
+﻿import { useState, useRef, useEffect, useLayoutEffect, useMemo } from "react";
 import { createPortal } from "react-dom";
 import "./App.css";
 import BackgroundRemover from "./components/BackgroundRemover.jsx";
@@ -34,6 +34,7 @@ import { getWorkspaceExportDimensions } from "./utils/workspaceExport.js";
 import { createSinglePageJpegPdf } from "./utils/pdfExport.js";
 import StreamingPngEncoder from "./utils/streamingPngEncoder.js";
 import mozjpegWasmUrl from "wasm-mozjpeg/mozjpeg.wasm?url";
+import defaultCmykProfileUrl from "./assets/icc/CGATS21_CRPC4.icc?url";
 import { createBrowserMozjpegLoader, createStreamingJpegEncoder } from "./utils/streamingJpegEncoder.js";
 import { pushHistoryEntry, restoreObjectSnapshot, serializeObjectSnapshot } from "./utils/objectHistory.js";
 import { collectImageRefsFromObjects, collectImageRefsFromProject, convertProjectRefsToDataUrls, ensureProjectAssetsLoaded, getImageAsset, materializeProjectDataUrls, persistProjectImageAssets, probeImageAssetDimensions, projectHasEmbeddedImages, pruneImageAssets, registerImageBlob, requestPersistentImageStorage, resolveDisplayImageSource, resolveImageSource, subscribeImageDerivatives } from "./utils/imageAssetStore.js";
@@ -915,6 +916,8 @@ function App() {
   const [printDpi, setPrintDpi] = useState(DEFAULT_PRINT_DPI);
   const [colorSettings, setColorSettings] = useState(() => createDocumentColorSettings());
   const [iccProfiles, setIccProfiles] = useState([]);
+  const [iccProfilesLoading, setIccProfilesLoading] = useState(true);
+  const [iccProfilesError, setIccProfilesError] = useState("");
   const [proofColors, setProofColors] = useState({});
   const [cmykDisplayColors, setCmykDisplayColors] = useState({});
   const [proofStatus, setProofStatus] = useState("RGB preview");
@@ -1163,7 +1166,44 @@ const [projectRecoveryReady, setProjectRecoveryReady] = useState(false);
 useEffect(() => {
   document.querySelector(".workspace-page-tabs .page-tab[aria-selected='true']")?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }, [currentPageId]);
-useEffect(() => { listIccProfiles().then(setIccProfiles).catch(() => {}); }, []);
+useEffect(() => {
+  let active = true;
+  async function loadIccProfiles() {
+    let profiles = [];
+    try {
+      profiles = await listIccProfiles();
+      let defaultProfile = profiles.find((profile) => profile.isDefault);
+      if (!defaultProfile) {
+        const response = await fetch(defaultCmykProfileUrl);
+        if (!response.ok) throw new Error("The built-in CMYK profile could not be downloaded.");
+        const bytes = await response.arrayBuffer();
+        await (await getCmykRasterClient()).request("validate-profile", { bytes });
+        defaultProfile = await saveIccProfile(new File([bytes], "General CMYK · CGATS21 CRPC4.icc", { type: "application/vnd.iccprofile" }), { isDefault: true });
+        profiles = await listIccProfiles();
+      }
+      if (!active) return;
+      setIccProfiles(profiles);
+      setIccProfilesError("");
+      let preferredProfileId = "";
+      try { preferredProfileId = window.localStorage.getItem("qadri-cmyk-profile-preference") || ""; } catch { /* Private browsing may block local preferences. */ }
+      setColorSettings((current) => ({
+        ...ensureDocumentColorSettings(current),
+        profileId: profiles.some((profile) => profile.id === current.profileId)
+          ? current.profileId
+          : (profiles.some((profile) => profile.id === preferredProfileId) ? preferredProfileId : defaultProfile.id),
+      }));
+    } catch (error) {
+      if (active) {
+        setIccProfiles(profiles);
+        setIccProfilesError(error.message || "Could not read or initialize CMYK profiles.");
+      }
+    } finally {
+      if (active) setIccProfilesLoading(false);
+    }
+  }
+  loadIccProfiles();
+  return () => { active = false; };
+}, []);
   useEffect(() => () => cmykRasterClientRef.current?.terminate(), []);
 useEffect(() => {
   proofRequestRef.current += 1;
@@ -3896,6 +3936,13 @@ function renderPageTabs(compact = false) {
     setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), mode, profileId: mode === "cmyk" ? current.profileId ?? null : null }));
   }
 
+  function rememberIccProfile(profileId) {
+    try {
+      if (profileId) window.localStorage.setItem("qadri-cmyk-profile-preference", profileId);
+      else window.localStorage.removeItem("qadri-cmyk-profile-preference");
+    } catch { /* Profile selection still works for the current session. */ }
+  }
+
   async function importCmykProfile(event) {
     const file = event.target.files?.[0];
     event.target.value = "";
@@ -3903,10 +3950,19 @@ function renderPageTabs(compact = false) {
     setProfileImportError("");
     try {
       const bytes = await file.arrayBuffer();
-      await (await getCmykRasterClient()).request("validate-profile", { bytes }, [bytes]);
+      // Keep the validated ArrayBuffer available for the in-memory cache; transferring it
+      // here detaches it before the import handler can cache it.
+      await (await getCmykRasterClient()).request("validate-profile", { bytes });
       const profile = await saveIccProfile(file);
-      profileBytesRef.current.set(profile.id, profile.bytes);
+      const savedProfile = await readIccProfile(profile.id);
+      if (!savedProfile?.bytes || savedProfile.bytes.byteLength !== bytes.byteLength) {
+        throw new Error("The validated profile could not be read back from local storage.");
+      }
+      profileBytesRef.current.set(profile.id, bytes);
       setIccProfiles(await listIccProfiles());
+      setIccProfilesError("");
+      setIccProfilesLoading(false);
+      rememberIccProfile(profile.id);
       setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), mode: "cmyk", profileId: profile.id }));
     } catch (error) { setProfileImportError(`ICC profile import failed · ${error.message}`); }
   }
@@ -9400,24 +9456,24 @@ if (object?.gradientType === "ellipse") {
     return cmykRasterClientRef.current;
   }
 
-  async function createCmykSoftProof(canvas, profileId, renderingIntent, blackPointCompensation) {
+  async function encodeCmykPreview(canvas, profileId, renderingIntent, blackPointCompensation, quality, dpi) {
     const record = await readIccProfile(profileId);
     if (!record?.bytes) throw new Error("The selected CMYK ICC profile is unavailable. Import it again in Page Setup.");
-    const image = canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height);
-    const pixels = image.data;
-    const result = await (await getCmykRasterClient()).request("soft-proof", {
+    const pixels = canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height).data;
+    const result = await (await getCmykRasterClient()).request("encode-cmyk-jpeg", {
       bytes: record.bytes,
       pixels,
       width: canvas.width,
       height: canvas.height,
       renderingIntent,
       blackPointCompensation,
+      quality: quality * 100,
     }, [pixels.buffer]);
-    const proofCanvas = document.createElement("canvas");
-    proofCanvas.width = canvas.width;
-    proofCanvas.height = canvas.height;
-    proofCanvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(result.pixels), canvas.width, canvas.height), 0, 0);
-    return proofCanvas;
+    const jpeg = addJpegIccProfile(
+      addJpegResolutionMetadata(new Uint8Array(result.jpeg), dpi),
+      record.bytes,
+    );
+    return new Blob([jpeg], { type: "image/jpeg" });
   }
 
   function downloadPoster(format, exportBackground, onRendered = null, onError = null, returnRenderedCanvas = false) {
@@ -9905,8 +9961,16 @@ if (object?.gradientType === "ellipse") {
             context.filter = imageFiltersToCss(object.imageFilters);
             applyGroupClip(context, object, groupClipMap, pageOutputWidth, pageOutputHeight);
             applyExportClip(context, object, width, height);
-            if (crop) context.drawImage(loaded.image, crop.x, crop.y, crop.width, crop.height, -width / 2, -height / 2, width, height);
-            else context.drawImage(loaded.image, -width / 2, -height / 2, width, height);
+            if (crop) {
+              context.drawImage(loaded.image, crop.x, crop.y, crop.width, crop.height, -width / 2, -height / 2, width, height);
+            } else {
+              // The editor uses object-fit: contain for uncropped photos. Keep the
+              // same source aspect ratio inside the saved resize frame on export.
+              const sourceAspectRatio = loaded.image.naturalWidth / loaded.image.naturalHeight;
+              const imageWidth = Math.min(width, height * sourceAspectRatio);
+              const imageHeight = Math.min(height, width / sourceAspectRatio);
+              context.drawImage(loaded.image, -imageWidth / 2, -imageHeight / 2, imageWidth, imageHeight);
+            }
             context.restore();
           }
         }
@@ -12355,7 +12419,7 @@ if (object?.gradientType === "ellipse") {
               <div className="page-setup-color-fields">
                 <label htmlFor="document-color-mode">Color mode<select id="document-color-mode" value={colorSettings.mode} onChange={(event) => changeDocumentColorMode(event.target.value)}><option value="rgb">RGB</option><option value="cmyk">CMYK soft proof</option></select></label>
                 {colorSettings.mode === "cmyk" && <>
-                  <label htmlFor="cmyk-icc-profile">CMYK ICC profile<select id="cmyk-icc-profile" value={colorSettings.profileId ?? ""} onChange={(event) => setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), profileId: event.target.value || null }))}><option value="" disabled>Choose a CMYK profile</option>{iccProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></label>
+                  <label htmlFor="cmyk-icc-profile">CMYK ICC profile<select id="cmyk-icc-profile" value={colorSettings.profileId ?? ""} onChange={(event) => { const profileId = event.target.value || null; rememberIccProfile(profileId); setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), profileId })); }}>{iccProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}{profile.isDefault ? " · built-in default" : ""}</option>)}</select></label>
                   <label htmlFor="cmyk-rendering-intent">Rendering intent<select id="cmyk-rendering-intent" value={colorSettings.renderingIntent} onChange={(event) => setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), renderingIntent: event.target.value }))}>{[["relative", "Relative colorimetric"], ["perceptual", "Perceptual"], ["saturation", "Saturation"], ["absolute", "Absolute colorimetric"]].map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>
                   <label htmlFor="cmyk-proofing-intent">Proofing intent<select id="cmyk-proofing-intent" value={colorSettings.proofingIntent} onChange={(event) => setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), proofingIntent: event.target.value }))}>{[["relative", "Relative colorimetric"], ["perceptual", "Perceptual"], ["saturation", "Saturation"], ["absolute", "Absolute colorimetric"]].map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>
                   <label className="effect-toggle"><input type="checkbox" checked={colorSettings.blackPointCompensation !== false} onChange={(event) => setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), blackPointCompensation: event.target.checked }))} />Black point compensation</label>
@@ -12486,8 +12550,12 @@ if (object?.gradientType === "ellipse") {
           <ExportSettings
             initialFormat={exportInitialFormat}
             onExport={downloadPoster}
-            onSoftProof={createCmykSoftProof}
+            onCmykPreview={encodeCmykPreview}
+            onProfileChange={(profileId) => { rememberIccProfile(profileId); setColorSettings((current) => ({ ...ensureDocumentColorSettings(current), profileId })); }}
             iccProfiles={iccProfiles}
+            iccProfilesLoading={iccProfilesLoading}
+            iccProfilesError={iccProfilesError}
+            selectedProfileId={colorSettings.profileId ?? ""}
             printResolution={Math.round(previewExportDimensions.effectiveDpi)}
             documentWidthCss={dimensions.width}
             documentHeightCss={dimensions.height}

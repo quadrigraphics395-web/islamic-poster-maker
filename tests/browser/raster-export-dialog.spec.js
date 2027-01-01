@@ -1,6 +1,7 @@
 ﻿import { expect, test } from "@playwright/test";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { instantiate as instantiateLcms } from "lcms-wasm";
 import sharp from "sharp";
 
@@ -184,7 +185,7 @@ test("raster export dialog previews artwork, switches format controls, converts 
   });
   expect(exportButtonReceivesTap).toBe(true);
   await stage.scrollIntoViewIfNeeded();
-  const stageScrollContainer = dialog.locator(".export-dialog-body");
+  const stageScrollContainer = dialog.locator(".export-settings-panel");
   const scrollBeforePreviewWheel = await stageScrollContainer.evaluate((element) => element.scrollTop);
   const zoomShotBounds = await stage.boundingBox();
   await page.mouse.move(zoomShotBounds.x + zoomShotBounds.width * 0.75, zoomShotBounds.y + zoomShotBounds.height * 0.7);
@@ -228,8 +229,10 @@ test("raster export dialog previews artwork, switches format controls, converts 
   await dialog.getByRole("spinbutton", { name: "Export resolution DPI" }).fill("300");
   await dialog.getByRole("button", { name: "JPEG", exact: true }).click();
   await dialog.getByLabel("JPEG color mode").selectOption("cmyk");
-  await expect(dialog.getByRole("alert")).toContainText("No CMYK ICC profile is imported");
-  await expect(dialog.getByRole("button", { name: "Export JPG", exact: true })).toBeDisabled();
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expect(dialog.getByLabel("CMYK output ICC profile")).toHaveValue(/.+/);
+  await expect(dialog.getByLabel("CMYK output ICC profile").locator("option", { hasText: "built-in default" })).toHaveCount(1);
+  await expect(dialog.getByRole("button", { name: "Export JPG", exact: true })).toBeEnabled();
   await dialog.getByRole("button", { name: "PNG", exact: true }).click();
   await expect(dialog.getByLabel("JPEG color mode")).toHaveCount(0);
   await expect(dialog.locator(".export-setting-group").filter({ hasText: "standard sRGB" })).toBeVisible();
@@ -536,7 +539,8 @@ test("malformed CMYK ICC imports are rejected without replacing the selected val
   const profileInput = page.locator('input[aria-label="Import CMYK ICC profile"]');
   await profileInput.setInputFiles(profilePath);
   const profileSelect = page.locator("#cmyk-icc-profile");
-  await expect(profileSelect).toHaveValue(/.+/);
+  const expectedProfileId = createHash("sha256").update(await fs.readFile(profilePath)).digest("hex");
+  await expect(profileSelect).toHaveValue(expectedProfileId);
   const selectedProfileId = await profileSelect.inputValue();
 
   const malformed = Buffer.alloc(128);
@@ -570,6 +574,55 @@ for (const vp of laptopViewports) {
     const exportButton = dialog.getByRole("button", { name: "Export PNG", exact: true });
     await expect(exportButton).toBeVisible();
     await expect(exportButton).toBeEnabled();
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).not.toBeVisible();
+  });
+}
+
+for (const vp of laptopViewports) {
+  test(`export settings panel scrolls independently at ${vp.width}×${vp.height}`, async ({ page }) => {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await openEditor(page);
+    const dialog = await openExport(page);
+    const settingsPanel = dialog.locator(".export-settings-panel");
+
+    // Panel must be a scroll container
+    const scrollMetrics = await settingsPanel.evaluate((el) => ({
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      overflow: getComputedStyle(el).overflow,
+    }));
+    expect(scrollMetrics.overflow).toBe("auto");
+
+    // Record scrollTop at top
+    await settingsPanel.evaluate((el) => { el.scrollTop = 0; });
+    const scrollTopAtZero = await settingsPanel.evaluate((el) => el.scrollTop);
+    expect(scrollTopAtZero).toBe(0);
+
+    // Only assert scrollable overflow when content exceeds viewport (1366x768)
+    if (scrollMetrics.scrollHeight > scrollMetrics.clientHeight) {
+      // Scroll to bottom
+      await settingsPanel.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      const scrollTopAtBottom = await settingsPanel.evaluate((el) => el.scrollTop);
+      expect(scrollTopAtBottom).toBeGreaterThan(0);
+    }
+
+    // Header remains visible
+    const header = dialog.locator(".export-dialog-header");
+    await expect(header).toBeVisible();
+
+    // Footer remains accessible
+    const exportButton = dialog.getByRole("button", { name: "Export PNG", exact: true });
+    await expect(exportButton).toBeVisible();
+    await expect(exportButton).toBeEnabled();
+
+    // DPI input reachable after scrolling back to top
+    await settingsPanel.evaluate((el) => { el.scrollTop = 0; });
+    const dpiInput = dialog.getByRole("spinbutton", { name: "Export resolution DPI" });
+    await expect(dpiInput).toBeVisible();
+    await expect(dpiInput).toHaveValue("300");
+
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(dialog).not.toBeVisible();
   });

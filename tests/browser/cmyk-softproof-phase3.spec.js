@@ -1,4 +1,6 @@
 import { test, expect } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 
 const CMYK_PROFILE = process.env.QPM_TEST_CMYK_PROFILE;
 
@@ -30,16 +32,18 @@ test.beforeEach(async ({ page }) => {
   await expect(page.locator(".poster-canvas")).toBeVisible();
 });
 
-test("CMYK mode without a profile asks for one and leaves RGB preview intact", async ({ page }) => {
+test("built-in CMYK profile soft-proofs without import and RGB restores source palette", async ({ page }) => {
   const dialog = await openPageSetup(page);
   await expect(dialog.locator("#document-color-mode")).toHaveValue("rgb");
   await expect(dialog.locator(".page-setup-color-status")).toContainText("RGB preview");
   expect(await redSwatchColor(page)).toBe("#e53935");
 
   await dialog.locator("#document-color-mode").selectOption("cmyk");
-  await expect(dialog.locator(".page-setup-color-status")).toContainText("Choose a CMYK ICC profile");
-  // Source palette color is unchanged while no profile is loaded.
-  expect(await redSwatchColor(page)).toBe("#e53935");
+  await expect(dialog.locator(".page-setup-color-status")).toContainText("ICC soft proof ready", { timeout: 20_000 });
+  await expect(dialog.locator("#cmyk-icc-profile")).toHaveValue(/.+/);
+  expect(await redSwatchColor(page)).not.toBe("#e53935");
+  await dialog.locator("#document-color-mode").selectOption("rgb");
+  await expect.poll(() => redSwatchColor(page)).toBe("#e53935");
 });
 
 test("imported CMYK profile soft-proofs palette preview only, RGB restores source colors", async ({ page }) => {
@@ -48,6 +52,8 @@ test("imported CMYK profile soft-proofs palette preview only, RGB restores sourc
   await dialog.locator("#document-color-mode").selectOption("cmyk");
 
   await page.locator('input[type="file"][aria-label="Import CMYK ICC profile"]').setInputFiles(CMYK_PROFILE);
+  const expectedProfileId = createHash("sha256").update(await readFile(CMYK_PROFILE)).digest("hex");
+  await expect(dialog.locator("#cmyk-icc-profile")).toHaveValue(expectedProfileId);
   await expect(dialog.locator(".page-setup-color-status")).toContainText("ICC soft proof ready", { timeout: 20000 });
   await expect(dialog.locator("#cmyk-icc-profile")).not.toHaveValue("");
 
